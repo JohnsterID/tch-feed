@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: write the values found at start back (only where a queue still holds ours) and remove the boot link. An
+# upgrade keeps the ports steered: the new postinst's start restores and applies again.
+if [ -n "${IPKG_INSTROOT:-}" ]; then
+	[ "$1" = upgrade ] || rm -f "$IPKG_INSTROOT/etc/rc.d/S20packet-steering"
+	exit 0
+fi
+[ "$1" = upgrade ] && exit 0
+/etc/init.d/packet-steering stop
+/etc/init.d/packet-steering disable
+exit 0

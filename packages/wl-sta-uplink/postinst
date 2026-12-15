@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The config is private (0600) and the secret directory exists (0700). Enables and starts nothing.
+R=$IPKG_INSTROOT
+RUN=/var/run/wl-sta-uplink
+CONF=$R/etc/config/wl-sta-uplink
+
+# YYYYMMDD of a version YYYY.MM.DD-N, or nothing (plain digits for test's -lt: no arithmetic, no octal)
+vdate() {
+	echo "$1" | sed -n 's/^\([0-9]\{4\}\)\.\([0-9]\{2\}\)\.\([0-9]\{2\}\)-.*/\1\2\3/p'
+}
+
+# An upgrade from 2026.12.06-2 to 2026.12.07-4 keeps a configured /etc/config/wl-sta-uplink (a changed conffile),
+# and with it those versions' explicit default tx_rate '0' (1 Mbit/s). 2026.12.08-1 made 24 the default; carry a
+# value of exactly 0 from such a version over to it, once, and say so. A later 0 is the user's choice and stays.
+if [ -z "$R" ] && [ -s "$RUN/upgrade-from" ]; then
+	old=$(cat "$RUN/upgrade-from")
+	rm -f "$RUN/upgrade-from"
+	d=$(vdate "$old")
+	TX0="^[[:space:]]*option[[:space:]][[:space:]]*tx_rate[[:space:]][[:space:]]*\('0'\|\"0\"\|0\)[[:space:]]*\$"
+	if [ -n "$d" ] && [ "$d" -lt 20261208 ] && grep -q "$TX0" "$CONF" 2>/dev/null; then
+		sed -i "s/$TX0/	option tx_rate '24'/" "$CONF"
+		m="upgrade from $old: tx_rate '0' (that version's default, 1 Mbit/s) changed to '24' (the default since 2026.12.08-1); for 0 again: uci set wl-sta-uplink.main.tx_rate=0, uci commit, wl-sta-uplink apply"
+		logger -t wl-sta-uplink "$m"
+		echo "wl-sta-uplink: $m" >&2
+	fi
+fi
+
+chmod 0600 "$CONF"
+mkdir -p "$R/etc/wl-sta-uplink" && chmod 0700 "$R/etc/wl-sta-uplink"
+[ -n "$R" ] && exit 0
+# an upgrade: prerm stopped the service; start it again if it is enabled, without the old version's backoff
+if [ -x /etc/init.d/wl-sta-uplink ] && /etc/init.d/wl-sta-uplink enabled; then
+	rm -f /var/run/wl-sta-uplink/fails
+	/etc/init.d/wl-sta-uplink start >/dev/null 2>&1
+	exit 0
+fi
+logger -t wl-sta-uplink "installed (disabled)"
+echo "wl-sta-uplink: installed, disabled. See /usr/share/doc/wl-sta-uplink/README, then 'wl-sta-uplink apply'." >&2
+exit 0

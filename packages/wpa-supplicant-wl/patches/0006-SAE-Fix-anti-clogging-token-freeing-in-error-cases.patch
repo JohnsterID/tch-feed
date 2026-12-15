@@ -1,0 +1,38 @@
+From 63acf6ea8a6805ae85bdeb530b99ea6eb42e74c2 Mon Sep 17 00:00:00 2001
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Sun, 29 Nov 2026 17:20:29 +0200
+Subject: [PATCH] SAE: Fix anti-clogging token freeing in error cases
+
+The cached anti-clogging token might end up being freed without the
+pointer being cleared in SAE message sequences that include an invalid
+Anti-Clogging Token Container element. That could result in use of freed
+heap memory and double freeing the pointer.
+
+Fix this by clearing the pointer immediately after the memory having
+been freed so that the following error cases do not leave the old
+pointer value in case the function returns before the pointer being
+reassigned to point to the next anti-clogging token.
+
+Thanks to Aymen T for discovering and reporting this.
+
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+(cherry picked from commit 3ef11a6c643bdf6bc8a4ffc684dca81700c451a0)
+---
+ wpa_supplicant/sme.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/wpa_supplicant/sme.c b/wpa_supplicant/sme.c
+index e799e4808..f3c7fc8bf 100644
+--- a/wpa_supplicant/sme.c
++++ b/wpa_supplicant/sme.c
+@@ -2777,6 +2777,7 @@ static int sme_sae_auth(struct wpa_supplicant *wpa_s, u16 auth_transaction,
+ 			return -1;
+ 		}
+ 		wpabuf_free(wpa_s->sme.sae_token);
++		wpa_s->sme.sae_token = NULL;
+ 		token_pos = data + sizeof(le16);
+ 		token_len = len - sizeof(le16);
+ 		h2e = wpa_s->sme.sae.h2e;
+-- 
+2.43.0
+

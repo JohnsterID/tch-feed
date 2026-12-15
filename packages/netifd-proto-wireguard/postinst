@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# netifd reads its protocol handlers, with the options each one declares, only when it starts; it runs the script by path
+# afterwards. After an earlier handler (wireguard-go's, or this package before 2026.12.14) it doesn't know "enabled".
+[ -n "$IPKG_INSTROOT" ] && exit 0
+P=$(ubus call network get_proto_handlers 2>/dev/null)
+if [ -z "$(echo "$P" | jsonfilter -e '@.wireguard' 2>/dev/null)" ]; then
+  echo "netifd doesn't know proto 'wireguard' yet: run '/etc/init.d/network restart' or reboot before using it."
+elif [ -z "$(echo "$P" | jsonfilter -e '@.wireguard.validate.enabled' 2>/dev/null)" ]; then
+  echo "netifd still has the previous 'wireguard' handler's options: until '/etc/init.d/network restart' or a reboot, 'enabled 0' doesn't take a running tunnel down."
+fi
+exit 0

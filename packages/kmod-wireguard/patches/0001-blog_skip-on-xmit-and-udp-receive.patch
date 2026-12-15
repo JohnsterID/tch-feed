@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 JohnsterID (changes to wireguard-linux-compat, which is GPL-2.0-only)
+# wireguard-linux-compat 1.0.20220627 (18fbcd6): keep WireGuard skbs off the Broadcom flow cache (v2)
+--- a/src/queueing.h
++++ b/src/queueing.h
+@@ -73,6 +73,29 @@
+ 	return real_protocol && skb->protocol == real_protocol;
+ }
+ 
++#if defined(CONFIG_BCM_KF_BLOG) && defined(CONFIG_BLOG)
++#include <linux/blog.h>
++/* Broadcom flow cache (Blog/fcache) on the stock DJA0230/DJA0231 20.3.c kernel.
++ * The physical RX driver attaches a Blog_t to skb->blog_p, and it survives
++ * skb_scrub_packet() (stock skips only l2_mode blogs), so without this the
++ * next blog_emit() (LAN/WAN enet xmit, or tcp_v4_rcv for router-local TCP)
++ * learns a flow whose RX key is one side of the tunnel and whose TX headers
++ * are the other, and forwards later packets past WireGuard's crypto. Drop
++ * the blog whenever an skb enters WireGuard, as stock esp4 does when it has
++ * no SPU offload.
++ * blog_skip() needs no blog_lock(); the reason only selects a skip counter.
++ */
++static inline void wg_blog_skip(struct sk_buff *skb)
++{
++	if (blog_ptr(skb))
++		blog_skip(skb, blog_skip_reason_unknown);
++}
++#else
++static inline void wg_blog_skip(struct sk_buff *skb)
++{
++}
++#endif
++
+ static inline void wg_reset_packet(struct sk_buff *skb, bool encapsulating)
+ {
+ 	const int pfmemalloc = skb->pfmemalloc;
+--- a/src/device.c
++++ b/src/device.c
+@@ -135,6 +135,7 @@
+ 	u32 mtu;
+ 	int ret;
+ 
++	wg_blog_skip(skb); /* before GSO segmentation and skb_share_check() */
+ 	if (unlikely(!wg_check_packet_protocol(skb))) {
+ 		ret = -EPROTONOSUPPORT;
+ 		net_dbg_ratelimited("%s: Invalid IP packet\n", dev->name);
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -319,6 +319,7 @@
+ 
+ 	if (unlikely(!sk))
+ 		goto err;
++	wg_blog_skip(skb); /* encap_rcv of both the IPv4 and IPv6 sockets */
+ 	wg = sk->sk_user_data;
+ 	if (unlikely(!wg))
+ 		goto err;

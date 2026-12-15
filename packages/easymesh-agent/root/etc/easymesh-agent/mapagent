@@ -1,0 +1,37 @@
+# easymesh-agent template for IOPSYS mapagent, rendered to /var/run/easymesh-agent/config/mapagent at start.
+# Radios, APs and stations come through wifimngr-tch; M2 results are applied by /lib/wifi/multiap. No backhaul
+# BSS yet; a wlclient bSTA gets a bsta section from the init script (main.bsta). brcm_setup '1' as IOPSYS
+# documents for Broadcom.
+config agent 'agent'
+	option enabled '1'
+	option debug '0'
+	option profile '@PROFILE@'
+	# 1 only when the stock hostapd has an event tee with the DPP GAS filter (the init decides at start)
+	option dpp_onboarding '@DPPOB@'
+	option brcm_setup '1'
+	option al_bridge '@ALIF@'
+	option netdev 'wl'
+	option island_prevention '0'
+	option resend_num '2'
+	# 1 with a bSTA (main.bsta): a backhaul BSS's credentials in an M2 also go to the bSTA (bsta_to_wireless)
+	option eth_onboards_wifi_bhs '@EOB@'
+	# association control state (map-agent's own block list and timers): tmpfs, gone at stop; the build default
+	# /etc/multiap/assoc_ctrl.json is on flash and would re-apply blocks after a reboot
+	option assoc_ctrl_file '/var/run/easymesh-agent/assoc_ctrl.json'
+
+config controller_select
+	option local '@LOCAL@'
+	option id 'auto'
+	option probe_int '20'
+	option retry_int '15'
+	option autostart '0'
+
+config ap
+	option ifname 'wl0'
+	option band '2'
+	option device 'wl0'
+
+config ap
+	option ifname 'wl1'
+	option band '5'
+	option device 'wl1'

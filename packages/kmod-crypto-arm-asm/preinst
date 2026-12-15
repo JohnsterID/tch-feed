@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Refuse any kernel but the two this module set was built for. Depends: pins them too, and opkg enforces that for
+# a package it takes from a feed; but when several local .ipk files are installed in one command, opkg 2020
+# installs a kmod that another named package depends on without checking the kmod's own Depends.
+# Keep the kernel from running modprobe while opkg unpacks: the stock modprobe (kmodloader) maps every .ko in /lib/modules
+# and crashes on one that is only partly written, and the firmware reboots on a core dump. The kernel runs it whenever a
+# program asks for an unknown network interface or iptables table. postinst switches it on again; the timer does if the
+# installation stops before that, also when the SSH session is closed in the middle (hence no HUP).
+guard() {
+	M=/proc/sys/kernel/modprobe T=/var/run/kmod-unpack
+	[ -z "${IPKG_INSTROOT:-}" ] && [ -w $M ] || return 0
+	echo $$ > $T
+	echo /bin/true > $M
+	(trap '' HUP; sleep 60; [ "$(cat $T 2>/dev/null)" = $$ ] && { echo /sbin/modprobe > $M; rm -f $T; }) </dev/null >/dev/null 2>&1 &
+}
+k=$(sed -n '/^Package: kernel$/,/^$/s/^Version: //p' "$IPKG_INSTROOT/usr/lib/opkg/status")
+case "$k" in
+  git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5|\
+  git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a) guard; exit 0 ;;
+esac
+echo "kmod-crypto-arm-asm: refused: the installed kernel package (${k:-none}) is not the 20.3.c MR21.1 or DJA0231 MR22.1 kernel this module set was built for" >&2
+exit 1

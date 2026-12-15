@@ -1,0 +1,336 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+#
+# easymesh-agent: the IOPSYS EasyMesh agent stack on a 20.3.c router:
+# a private ubusd, ieee1905d, wifimngr-tch serving wifi.* on that bus from the stock hostapd objects, optionally
+# mapcontroller (main.controller '1'), and mapagent, which calls the Homeware /lib/wifi/multiap to apply M2
+# results through Transformer. The stock multiap_agent and multiap_controller must be off.
+#
+# start: renders /etc/easymesh-agent/* into $RUN/config (the builds read their UCI files there and keep their
+#   deltas in $RUN/uci, never /etc/config or /tmp/.uci), then runs the daemons under procd, each waiting for
+#   what it needs (procd starts instances together; exec keeps comm = the daemon's name).
+# Core dumps: RLIMIT_CORE 1, so the kernel skips the piped core handler (which would reboot the router for a comm
+#   not in system.@coredump[0].reboot_exceptions); procd respawns the daemon instead.
+# stop: procd stops the daemons; $RUN goes. The radios keep what the last M2 applied (as with the stock agent).
+# DPP over Wi-Fi: start creates $DPP_GAS_FLAG, stop removes it (dpp_gas_flag_on).
+START=99
+USE_PROCD=1
+
+RUN=/var/run/easymesh-agent        # must equal the build's H1B_DIR (UCI_CONFDIR / IEEE1905_CONFFILE_PATH)
+LIB=/usr/lib/easymesh-agent
+ETC=/etc/easymesh-agent
+SOCK=$RUN/ubus.sock
+TAG=easymesh-agent
+DPP_GAS_FLAG=/var/run/dhd_event_tee.dpp_gas	# read by dhd_event_tee.so in the stock hostapd (hostapd-tee)
+TEE_SO=/usr/lib/dhd_event_tee.so
+
+log() { logger -t $TAG "$*"; }
+
+# literal replacement of @NAME@ tokens from exported variables (values may hold / & \ and quotes); a single quote
+# becomes '\'' so a UCI option stays one word. $1 template, $2 output, then NAME... (exported variables of that name)
+render() {
+	local src=$1 dst=$2
+	shift 2
+	TOKENS="$*" awk '
+	function rep(s, tok, val,   i, out) {
+		out = ""
+		while ((i = index(s, tok)) > 0) { out = out substr(s, 1, i - 1) val; s = substr(s, i + length(tok)) }
+		return out s
+	}
+	BEGIN { q = sprintf("%c", 39); n = split(ENVIRON["TOKENS"], t, " ")
+		for (k = 1; k <= n; k++) val[t[k]] = rep(ENVIRON[t[k]], q, q "\\" q q) }
+	{ for (k = 1; k <= n; k++) $0 = rep($0, "@" t[k] "@", val[t[k]]); print }' "$src" > "$dst"
+}
+
+# $1's SSID and its access point's key from the stock wireless config (the controller's default credentials)
+stock_ssid() { uci -q get wireless.$1.ssid; }
+stock_key() {
+	local ap
+	ap=$(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.iface='$1'$/\1/p" | head -1)
+	[ -n "$ap" ] && uci -q get wireless.$ap.wpa_psk_key
+}
+
+# 0 when $1 (an SSID) and $2 (a key) are usable WPA2-PSK credentials
+cred_ok() {
+	case ${#2} in [89]|[1-5][0-9]|6[0-3]) ;; *) log "controller key: 8-63 characters needed"; return 1 ;; esac
+	[ -n "$1" ] && [ ${#1} -le 32 ] || { log "controller SSID: 1-32 characters needed"; return 1; }
+}
+
+# the agent's bsta section for $1 (band $2, device $3). A wlclient backhaul STA of that name with an SSID and a
+# secret is given as onboarded (SSID, AKM, pinned BSSID; never the key), so map-agent manages it from the start.
+bsta_section() {
+	local s f e b
+	printf "\nconfig bsta\n\toption ifname '%s'\n\toption band '%s'\n\toption device '%s'\n\toption enabled '1'\n" "$1" "$2" "$3"
+	[ "$(uci -q get wlclient.main.ifname)" = "$1" ] && [ "$(uci -q get wlclient.main.backhaul)" = 1 ] || return 0
+	s=$(uci -q get wlclient.main.ssid)
+	f=$(uci -q get wlclient.main.secret_file)
+	[ -n "$s" ] && [ -s "${f:-/etc/wlclient/psk}" ] || return 0
+	case "$(uci -q get wlclient.main.key_mgmt)" in
+	WPA-PSK | "") e=psk2 ;;
+	SAE) e=sae ;;
+	"WPA-PSK SAE" | "SAE WPA-PSK") e=sae-mixed ;;
+	*) return 0 ;;
+	esac
+	printf "\toption onboarded '1'\n\toption ssid '%s'\n\toption encryption '%s'\n" "$(printf '%s' "$s" | sed "s/'/'\\\\''/g")" "$e"
+	b=$(uci -q get wlclient.main.bssid | tr 'A-F' 'a-f')
+	case "$b" in
+	[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) printf "\toption bssid '%s'\n" "$b" ;;
+	esac
+}
+
+# the agent's dpp_chirp section for bSTA $1 (band $2, device $3): map-agent as the DPP Enrollee of an unonboarded
+# bSTA chirps (Presence Announcements) on the channels $4 (validated by the caller)
+chirp_section() {
+	local c
+	printf "\nconfig dpp_chirp\n\toption ifname '%s'\n\toption device '%s'\n\toption band '%s'\n\toption type 'qrcode'\n" "$1" "$3" "$2"
+	for c in $4; do printf "\tlist channel '%s'\n" "$c"; done
+}
+
+# 1 when $1's stock access point doesn't broadcast its SSID (public 0), else 0: the controller's "hidden" per band,
+# so the BSS Advanced Configuration in its M2 re-applies what is there
+stock_hidden() {
+	local ap
+	ap=$(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.iface='$1'$/\1/p" | head -1)
+	[ -n "$ap" ] && [ "$(uci -q get wireless.$ap.public)" = 0 ] && echo 1 || echo 0
+}
+
+# the agent's radio sections from the capability file ($1, written by $LIB/radio-caps): map-agent puts each radio's
+# encryption list into its M1 authentication flags (the controller then sends only what the radio can do, or the
+# teardown bit) and derives its default AKM and cipher suites from it
+radio_sections() {
+	local r band e m
+	for r in wl0 wl1; do
+		e=$(sed -n "s/^$r encryption //p" "$1")
+		[ -n "$e" ] || continue
+		band=2; [ $r = wl1 ] && band=5
+		printf "\nconfig radio\n\toption device '%s'\n\toption band '%s'\n" $r $band
+		for m in $e; do printf "\tlist encryption '%s'\n" "$m"; done
+		# Profile-1/2 bSTA disallowed is run (bsta-disallow) and reported (map-agent) only on such a radio
+		grep -qx "$r bsta_disallow 1" "$1" && printf "\toption bsta_disallow '1'\n"
+	done
+}
+
+stock_busy() { # 0 when the stock EasyMesh is enabled or running
+	[ "$(uci -q get multiap.agent.enabled)" = 1 ] || [ "$(uci -q get multiap.controller.enabled)" = 1 ] ||
+		pidof multiap_agent multiap_controller > /dev/null
+}
+
+# 0 when the stock wifi-conductor runs on its own (/etc/init.d/wifi-conductor, wifi_conductor.global.enabled, image
+# default 0). It steers and blocks clients itself (BTM, and hostapd's dynamic ACL deny list, which wifimngr-tch's
+# association control also uses), so it would fight map-agent. Its other form runs inside the stock
+# multiap_controller (wifi_conductor.global.multiap_enabled, read at that daemon's start by
+# /lib/wifi-conductor/libwifi-conductor-uci-to-procd-env); stock_busy already refuses while multiap runs, so the
+# package never writes wifi_conductor (no Transformer mapping or commit/apply rule exists for it).
+conductor_busy() {
+	[ "$(uci -q get wifi_conductor.global.enabled)" = 1 ] || pidof wifi-conductor > /dev/null
+}
+
+# the APs with the stock band steering on (hostapd [BS]: bandsteer_id names a bsN group whose state isn't 0, the
+# rule of bandsteerhelper.lua), which steers with BTM and the same dynamic ACL
+bandsteer_aps() {
+	local s id st
+	for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-ap$/\1/p"); do
+		id=$(uci -q get wireless.$s.bandsteer_id)
+		case "$id" in bs[0-9]*) ;; *) continue ;; esac
+		st=$(uci -q get wireless.$id.state)
+		[ "$st" = 0 ] || printf '%s ' "$s"
+	done
+}
+
+# DPP over Wi-Fi: the stock hostapd's GAS server answers an Enrollee's DPP GAS Initial Request with status 59
+# (advertisement protocol not supported) within a millisecond, before the Configuration Response that map-agent
+# relays, and the Enrollee gives up (disassembly f0f852aa). While
+# $DPP_GAS_FLAG exists, dhd_event_tee.so (hostapd-tee 2026.10.27-1 or later, loaded at hostapd's start) keeps those
+# requests and their comebacks from hostapd and still copies them to wifimngr-tch. Logs when the running hostapd
+# can't do that. EASYMESH_PROC: tests only.
+# The running hostapd's event tee, for DPP over Wi-Fi: none, replaced (a deleted mapping), old (no DPP GAS filter)
+# or ok
+tee_dpp_state() {
+	local hp maps
+	hp=$(cat /var/run/hostapd.pid 2> /dev/null)
+	[ -n "$hp" ] && maps=$(grep dhd_event_tee "${EASYMESH_PROC:-/proc}/$hp/maps" 2> /dev/null | head -n 1)
+	case "$maps" in
+	"") echo none ;;
+	*"(deleted)"*) echo replaced ;;
+	*) grep -q dhd_event_tee.dpp_gas $TEE_SO 2> /dev/null && echo ok || echo old ;;
+	esac
+}
+
+dpp_gas_flag_on() {
+	touch $DPP_GAS_FLAG
+	case "$1" in
+	none) log "dhd_event_tee.so (hostapd-tee) is not loaded in hostapd: hostapd will answer DPP configuration requests over Wi-Fi (GAS status 59)" ;;
+	replaced) log "hostapd runs a replaced dhd_event_tee.so: restart hostapd (/etc/init.d/hostapd restart) to load hostapd-tee's current one" ;;
+	old) log "dhd_event_tee.so predates the DPP GAS filter: hostapd will answer DPP configuration requests over Wi-Fi (GAS status 59); install hostapd-tee 2026.10.27-1 or later and restart hostapd" ;;
+	esac
+}
+
+start_service() {
+	local enabled controller profile almac bridge ssid keyfile debug logdir v1 v2 v3 b s2 k2 s5 k5 oc oa bsta bband bdev bopt
+	local chirp c n tee dppob gate
+	config_load easymesh_agent
+	config_get_bool enabled main enabled 0
+	[ "$enabled" = 1 ] || { rm -rf $RUN; rm -f $DPP_GAS_FLAG; return 0; }
+	config_get_bool controller main controller 1
+	config_get profile main profile 2
+	config_get almac main almac
+	config_get bridge main al_bridge br-lan
+	config_get ssid main ssid
+	config_get keyfile main key_file
+	config_get debug main debug 0
+	config_get logdir main logdir
+	config_get bsta main bsta
+	config_get bband main bsta_band 5
+	config_get bdev main bsta_device wl1
+	config_get chirp main dpp_chirp_channel
+
+	if stock_busy; then
+		log "the stock EasyMesh (multiap) is enabled or running; turn it off first. Not starting"
+		return 1
+	fi
+	if conductor_busy; then
+		log "the stock wifi-conductor is enabled or running; it steers and blocks clients itself. Stop it (/etc/init.d/wifi-conductor stop; wifi_conductor.global.enabled 0) first. Not starting"
+		return 1
+	fi
+	b=$(bandsteer_aps)
+	[ -n "$b" ] && log "stock band steering is on for ${b% }; it also steers clients (BTM and the hostapd ACL). Turn it off in the GUI while map-agent steers"
+	case "$profile" in 1|2|3) ;; *) log "main.profile must be 1, 2 or 3"; return 1 ;; esac
+	[ -n "$almac" ] || almac=$(uci -q get multiap.controller.macaddress)
+	almac=$(echo "$almac" | tr 'A-F' 'a-f')
+	case "$almac" in
+	[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+	*) log "no AL MAC (main.almac or multiap.controller.macaddress)"; return 1 ;;
+	esac
+	[ -d /sys/class/net/$bridge/bridge ] || { log "$bridge is not a bridge"; return 1; }
+	for b in ieee1905d mapagent; do [ -x $LIB/$b ] || { log "missing $LIB/$b"; return 1; }; done
+	[ "$controller" = 1 ] && { [ -x $LIB/mapcontroller ] || { log "missing $LIB/mapcontroller"; return 1; }; }
+	[ -x /usr/sbin/wifimngr-tch ] || { log "missing /usr/sbin/wifimngr-tch"; return 1; }
+	# wifimngr-tch's install gate at every start: an upgrade over firmware it hasn't been run with installs with a
+	# warning (a refused upgrade would make opkg lose the file lists), and the firmware can change after install
+	gate=$(sh /usr/lib/wifimngr-tch/gate.sh check 2>&1) || { log "${gate:-wifimngr-tch gate failed}; not starting"; return 1; }
+	[ -n "$gate" ] && log "$gate"
+	[ -x /lib/wifi/multiap ] || { log "missing /lib/wifi/multiap"; return 1; }
+	if [ -n "$bsta" ]; then	# a wlclient backhaul STA (its wpa_supplicant ctrl socket in /var/run/wlclient)
+		case "$bsta" in *[!a-z0-9_]*) log "main.bsta: a-z, 0-9 and _ only"; return 1 ;; esac
+		[ ${#bsta} -le 15 ] || { log "main.bsta: 15 characters at most"; return 1; }
+		case "$bband:$bdev" in 2:wl0|5:wl1) ;; *) log "main.bsta_band/bsta_device: 2/wl0 or 5/wl1"; return 1 ;; esac
+		bopt="-b $bsta"
+	fi
+	if [ -n "$chirp" ]; then	# DPP chirp channels for the bSTA (a list or space separated)
+		if [ -z "$bsta" ]; then
+			log "main.dpp_chirp_channel needs main.bsta; no dpp_chirp section"; chirp=
+		else
+			n=0
+			case "$chirp" in *[!0-9\ ]*) chirp=x ;; esac	# digits and spaces only (no glob or quote reaches the loop)
+			for c in $chirp; do
+				case "$c" in [1-9] | [1-9][0-9] | 1[0-9][0-9]) ;; *) c=0 ;; esac
+				[ "$c" -ge 1 ] && [ "$c" -le 196 ] || { log "main.dpp_chirp_channel: channel numbers 1-196 only"; return 1; }
+				n=$((n + 1))
+			done
+			[ $n -le 16 ] || { log "main.dpp_chirp_channel: 16 channels at most"; return 1; }
+		fi
+	fi
+
+	rm -rf $RUN
+	mkdir -p $RUN/config $RUN/uci && chmod 700 $RUN
+	if [ "$controller" = 1 ]; then
+		s2=${ssid:-$(stock_ssid wl0)}
+		s5=${ssid:-$(stock_ssid wl1)}
+		if [ -n "$keyfile" ]; then k2=$(cat "$keyfile" 2> /dev/null); k5=$k2; else k2=$(stock_key wl0); k5=$(stock_key wl1); fi
+		cred_ok "$s2" "$k2" && cred_ok "$s5" "$k5" || { rm -rf $RUN; return 1; }
+		(umask 077; export SSID2="$s2" KEY2="$k2" SSID5="$s5" KEY5="$k5" PROFILE="$profile" \
+		 HID2="$(stock_hidden wl0)" HID5="$(stock_hidden wl1)"
+		 render $ETC/mapcontroller $RUN/config/mapcontroller SSID2 KEY2 SSID5 KEY5 PROFILE HID2 HID5)
+		k2=; k5=
+	fi
+	# map-agent claims DPP onboarding (Profile-2 AP Capability) only when this hostapd can relay a Wi-Fi Enrollee's
+	# DPP frames to it: an event tee with the DPP GAS filter (patch 24's dpp_onboarding; decided at this start)
+	tee=$(tee_dpp_state); dppob=0
+	[ "$tee" = ok ] && dppob=1
+	(umask 077; export ALMAC="$almac" ALIF="$bridge" PROFILE="$profile" LOCAL="$controller" EOB=0 DPPOB=$dppob
+	 [ -n "$bsta" ] && EOB=1
+	 $LIB/radio-caps > $RUN/radio-caps
+	 render $ETC/ieee1905 $RUN/config/ieee1905 ALMAC ALIF
+	 render $ETC/mapagent $RUN/config/mapagent ALIF PROFILE LOCAL EOB DPPOB
+	 radio_sections $RUN/radio-caps >> $RUN/config/mapagent
+	 [ -n "$bsta" ] && bsta_section "$bsta" "$bband" "$bdev" >> $RUN/config/mapagent
+	 [ -n "$bsta" ] && [ -n "$chirp" ] && chirp_section "$bsta" "$bband" "$bdev" "$chirp" >> $RUN/config/mapagent
+	 render $ETC/network $RUN/config/network ALIF
+	 cp $ETC/wireless $RUN/config/wireless)
+
+	[ "$debug" -ge 1 ] 2> /dev/null && v1=-vvv
+	[ "$debug" -ge 2 ] 2> /dev/null && v2=-dd
+	[ "$debug" -ge 3 ] 2> /dev/null && v3=-vvvv
+	if [ -n "$logdir" ]; then
+		case "$logdir" in /tmp/*|/var/*) ;; *) log "main.logdir must be under /tmp or /var (tmpfs)"; rm -rf $RUN; return 1 ;; esac
+		mkdir -p "$logdir" && chmod 700 "$logdir"
+		oc="-o $logdir/mapcontroller.log"; oa="-o $logdir/mapagent.log"
+	fi
+	dpp_gas_flag_on "$tee"
+
+	procd_open_instance ubusd
+	procd_set_param command /sbin/ubusd -s $SOCK
+	procd_set_param respawn 3600 5 5
+	procd_close_instance
+
+	procd_open_instance ieee1905d
+	procd_set_param command /bin/sh -c "n=0; while [ ! -S $SOCK ] && [ \$n -lt 20 ]; do sleep 1; n=\$((n+1)); done; \
+exec $LIB/ieee1905d -s $SOCK -p $RUN/ieee1905d.pid $v2"
+	procd_set_param limits core="1"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	procd_open_instance wifimngr
+	procd_set_param command /bin/sh -c "n=0; while [ ! -S $SOCK ] && [ \$n -lt 20 ]; do sleep 1; n=\$((n+1)); done; \
+exec /usr/sbin/wifimngr-tch -S $SOCK -K $RUN/radio-caps -A $RUN/ifalias $bopt"
+	procd_set_param limits core="1"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stderr 1
+	procd_close_instance
+
+	if [ "$controller" = 1 ]; then
+		procd_open_instance mapcontroller
+		procd_set_param command /bin/sh -c "n=0; until ubus -s $SOCK -t 1 list ieee1905 > /dev/null 2>&1 || [ \$n -ge 30 ]; \
+do sleep 1; n=\$((n+1)); done; exec $LIB/mapcontroller -s $SOCK -d $v1 $oc"
+		procd_set_param limits core="1"
+		procd_set_param respawn 3600 5 5
+		procd_set_param stdout 1
+		procd_set_param stderr 1
+		procd_close_instance
+	fi
+
+	# Profile-1/2 bSTA disallowed on the radios that can
+	if grep -q ' bsta_disallow 1$' $RUN/radio-caps; then
+		procd_open_instance bsta-disallow
+		procd_set_param command $LIB/bsta-disallow watch
+		procd_set_param respawn 3600 5 5
+		procd_close_instance
+	fi
+
+	# the agent needs ieee1905 and the wifi.* objects (wifimngr-tch waits up to 60 s for hostapd's)
+	procd_open_instance mapagent
+	procd_set_param env PATH=$LIB/bin:/usr/sbin:/usr/bin:/sbin:/bin MULTIAP_CONFDIR=$RUN/config MULTIAP_SAVEDIR=$RUN/uci
+	procd_set_param command /bin/sh -c "n=0; until { ubus -s $SOCK -t 1 list ieee1905 && ubus -s $SOCK -t 1 list 'wifi.ap.*'; } \
+> /dev/null 2>&1 || [ \$n -ge 90 ]; do sleep 1; n=\$((n+1)); done; exec $LIB/mapagent -s $SOCK -d ${v3:-$v1} $oa"
+	procd_set_param limits core="1"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+	log "started (controller $controller, profile $profile, AL $almac on $bridge, DPP onboarding $dppob); radio capabilities: $(sed -n 's/ encryption / /p' $RUN/radio-caps | tr '\n' ';')"
+}
+
+service_stopped() {
+	# the bSTA-disallowed bits bsta-disallow set stay in the dongle until hostapd's next bring-up: undo them
+	[ -f $RUN/bsta-disallow.state ] && $LIB/bsta-disallow clear
+	rm -rf $RUN
+	rm -f $DPP_GAS_FLAG
+	rm -f /var/run/multiap/multiap.backhaul	# the uplink file map-agent reads back (written by multiap-bsta)
+}
+
+service_triggers() {
+	procd_add_reload_trigger easymesh_agent
+}

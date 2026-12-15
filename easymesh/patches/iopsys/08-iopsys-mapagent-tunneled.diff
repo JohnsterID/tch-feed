@@ -1,0 +1,114 @@
+IOPSYS map-agent and map-controller (055ca033; apply after iopsys-mapagent-cred-hooks.diff, in the order of
+easymesh/patches/series). Ours. Written 1 Nov 2026, from a draft of 26 Oct 2026.
+- map-agent agent_tlv.c agent_gen_tunneled(): reserve the frame's own length. The fixed cmdu_reserve_tlv(frm, 1024)
+  passed for any frame while 1024 octets were free, and the memcpy then wrote a frame longer than the room left
+  (1476 octets after the Source Info and Tunneled Message Type TLVs in a 1500-octet CMDU) past the buffer before
+  cmdu_put_tlv() checked it: a heap overflow. Such a frame now fails (rc -1, nothing sent).
+- map-agent agent_ubus_events.c check_protocol(): tunneled type 4 (TUN_MSG_ANQP_NBR_RPT, "ANQP request for Neighbor
+  Report") for a Public Action GAS Initial Request whose first Advertisement Protocol tuple is ANQP (0) and whose
+  ANQP Query List (Info ID 256) asks for the Neighbor Report (Info ID 272); every length is checked
+  (gas_is_anqp_nbr_req(), new). Was a TODO: ANQP requests were never tunneled. Other ANQP queries and DPP GAS
+  (vendor protocol 221) are not type 4.
+- map-controller cntlr_map.c handle_tunneled_message(): read the Tunneled Message Type from the TLV's data. It cast
+  the struct tlv itself, whose first octet is the TLV type 0xc1, so the tunneled_message event said "protocol 193"
+  for every frame (on a DJA0231, 26 Oct).
+--- a/map-agent/src/agent_tlv.c
++++ b/map-agent/src/agent_tlv.c
+@@ -2155,10 +2155,15 @@
+ 	struct tlv *t;
+ 	struct tlv_tunneled *data;
+ 
+-	if ((!frame_body) || (frame_len <= 0))
++	if ((!frame_body) || (frame_len <= 0) || (frame_len > 0xffff))
+ 		return -1;
+ 
+-	t = cmdu_reserve_tlv(frm, 1024);
++	/* tch-feed patch (tunneled length): reserve the frame's own length. The
++	 * fixed 1024 passed for any frame while 1024 octets were free, and the
++	 * memcpy below then wrote a longer frame past the end of the CMDU
++	 * buffer (1500 octets) before cmdu_put_tlv() checked the length.
++	 */
++	t = cmdu_reserve_tlv(frm, (uint16_t)frame_len);
+ 	if (!t)
+ 		return -1;
+ 
+--- a/map-agent/src/agent_ubus_events.c
++++ b/map-agent/src/agent_ubus_events.c
+@@ -342,6 +342,47 @@
+ 	return pvid;
+ }
+ 
++/* tch-feed patch (tunneled anqp): BODY/BLEN is a Public Action GAS Initial Request
++ * body (category, action, dialog token, Advertisement Protocol element, query
++ * length, query). True when the first Advertisement Protocol tuple is ANQP (0)
++ * and the query holds an ANQP Query List (Info ID 256) that asks for the
++ * Neighbor Report (Info ID 272). DPP GAS (vendor protocol 221) is not ANQP.
++ * All lengths are checked against BLEN; IEEE 802.11 9.4.2.92, 9.4.5.
++ */
++static bool gas_is_anqp_nbr_req(const uint8_t *body, int blen)
++{
++	int qlen, q, end, id, elen, i;
++
++	/* element 108, length >= 2, tuple: query response info, protocol ID */
++	if (blen < 7 || body[3] != 0x6c || body[4] < 2 || body[6] != 0x00)
++		return false;
++
++	q = 5 + body[4];			/* query request length */
++	if (q + 2 > blen)
++		return false;
++	qlen = body[q] | (body[q + 1] << 8);
++	q += 2;
++	end = q + qlen;
++	if (end > blen)
++		return false;
++
++	while (q + 4 <= end) {
++		id = body[q] | (body[q + 1] << 8);
++		elen = body[q + 2] | (body[q + 3] << 8);
++		q += 4;
++		if (q + elen > end)
++			return false;
++		if (id == 256) {		/* ANQP Query List */
++			for (i = 0; i + 1 < elen; i += 2) {
++				if ((body[q + i] | (body[q + i + 1] << 8)) == 272)
++					return true;
++			}
++		}
++		q += elen;
++	}
++	return false;
++}
++
+ static void check_protocol(const char *framestr, uint8_t *protocol)
+ {
+ 	uint8_t *frame;
+@@ -380,9 +421,12 @@
+ 			*protocol = 0x03;
+ 	}
+ 
+-	/* TODO:check the action frame category &
+-	 * type for ANQP.
++	/* tch-feed patch (tunneled anqp): type 4 is "ANQP request for Neighbor
++	 * Report" (TUN_MSG_ANQP_NBR_RPT)
+ 	 */
++	if (category == 0x04 && action == 0x0a &&
++	    gas_is_anqp_nbr_req(frame + offset, len - offset))
++		*protocol = 0x04;
+ 
+ out:
+ 	free(frame);
+--- a/map-controller/src/cntlr_map.c
++++ b/map-controller/src/cntlr_map.c
+@@ -3644,7 +3644,11 @@
+ 		return -1;
+ 	}
+ 
+-	tuntype = (struct tlv_tunnel_msg_type *)tv[TUNNELED_MESSAGE_TUNNELED_MSG_TYPE_IDX][0];
++	/* tch-feed patch (tunneled protocol): the type is the TLV's first data
++	 * octet; the struct tlv itself starts with the TLV type (0xc1), so the
++	 * tunneled_message event said "protocol 193" for every frame
++	 */
++	tuntype = (struct tlv_tunnel_msg_type *)tv[TUNNELED_MESSAGE_TUNNELED_MSG_TYPE_IDX][0]->data;
+ 	while (num < TLV_MAXNUM && tv[TUNNELED_MESSAGE_TUNNELED_MSG_IDX][num]) {
+ 		struct tlv *tlv;
+ 		uint8_t *frame = NULL;

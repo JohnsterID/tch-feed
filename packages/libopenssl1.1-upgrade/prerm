@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: unbind now (lazily), restart nginx on the stock pair, drop the boot hook; other consumers switch back at
+# the next reboot. Upgrade: nothing (the running consumers keep their pair; opkg replaces files by new inodes).
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+/etc/init.d/libopenssl1.1-upgrade revert ||
+	echo "libopenssl1.1-upgrade: the libraries stay bound until the next reboot, which is stock (the boot hook is removed)" >&2
+/etc/init.d/libopenssl1.1-upgrade disable
+exit 0

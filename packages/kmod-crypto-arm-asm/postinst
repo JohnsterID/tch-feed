@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Load the modules now (boot loads them from /etc/modules.d, long before /etc/init.d/pcrypt). A cipher or hash of
+# higher priority makes the kernel unregister every template instance built on the generic one (crypto_alg_tested ->
+# crypto_remove_spawns), pcrypt's instances among them; an SA already using one keeps working until it ends. If
+# kmod-crypto-pcrypt had instances, its start creates them again, now over the assembler code. On an upgrade a loaded
+# module stays loaded until the next boot (the modules carry no srcversion to compare); say so.
+# preinst kept the kernel from running modprobe while the .ko files were written
+[ -z "${IPKG_INSTROOT:-}" ] && [ -f /var/run/kmod-unpack ] && { echo /sbin/modprobe > /proc/sys/kernel/modprobe; rm -f /var/run/kmod-unpack; }
+[ -n "$IPKG_INSTROOT" ] && exit 0
+had=
+[ -x /usr/sbin/pcrypt-inst ] && had=$(/usr/sbin/pcrypt-inst list 2>/dev/null)
+new= failed= loaded=
+for f in aes-arm sha1-arm sha256-arm ghash-arm; do
+  m=$(echo $f | tr - _)
+  if grep -q "^$m " /proc/modules; then
+    loaded=1
+  elif insmod /lib/modules/4.1.52/$f.ko; then
+    new=1
+  else
+    failed=1
+    echo "kmod-crypto-arm-asm: insmod $f failed; see dmesg" >&2
+  fi
+done
+[ "${PKG_UPGRADE:-0}" = 1 ] && [ -n "$loaded" ] &&
+  echo "kmod-crypto-arm-asm: loaded modules stay the previous version until the next boot."
+[ -z "$new" ] && exit 0
+if [ -n "$had" ] && [ -x /etc/init.d/pcrypt ]; then
+  /etc/init.d/pcrypt start || echo "kmod-crypto-arm-asm: pcrypt instances: see logread -e pcrypt" >&2
+fi
+[ -z "$failed" ] &&
+  echo "kmod-crypto-arm-asm: IPsec SAs set up from now on use the ARM assembler AES/SHA/GHASH (re-establish existing ones to use it)."
+exit 0

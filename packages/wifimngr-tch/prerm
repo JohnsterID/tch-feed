@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Release the association-control blocks a wifimngr-tch instance left in hostapd: its runtime entries on the stock
+# dynamic ACL deny list, named in /var/run/wifimngr-tch/blocks (the user's wireless ACL is never touched). A running
+# instance releases its own on SIGTERM; easymesh-agent (which depends on this package) stops its instance first.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+/etc/init.d/wifimngr-tch stop 2> /dev/null
+/usr/sbin/wifimngr-tch -C 2> /dev/null
+exit 0

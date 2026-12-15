@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 06:56:27 +1100
+Subject: [PATCH 31/33] dhcpv6-ia: replace unprintable characters of a client's
+ host name
+
+glibc's dn_expand() writes them as \\DDD, musl's leaves them as they are.
+---
+ src/dhcpv6-ia.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/dhcpv6-ia.c b/src/dhcpv6-ia.c
+index 0c5713f..023ead0 100644
+--- a/src/dhcpv6-ia.c
++++ b/src/dhcpv6-ia.c
+@@ -1218,8 +1218,12 @@ ssize_t dhcpv6_ia_handle_IAs(uint8_t *buf, size_t buflen, struct interface *ifac
+ 			memcpy(fqdn_buf, odata, olen);
+ 			fqdn_buf[olen++] = 0;
+ 
+-			if (dn_expand(&fqdn_buf[1], &fqdn_buf[olen], &fqdn_buf[1], hostname, sizeof(hostname)) > 0)
++			if (dn_expand(&fqdn_buf[1], &fqdn_buf[olen], &fqdn_buf[1], hostname, sizeof(hostname)) > 0) {
+ 				hostname_len = strcspn(hostname, ".");
++				for (size_t i = 0; i < hostname_len; ++i)
++					if (hostname[i] <= ' ' || hostname[i] > '~')
++						hostname[i] = '?';
++			}
+ 		} else if (otype == DHCPV6_OPT_RECONF_ACCEPT)
+ 			accept_reconf = true;
+ 		else if (otype == DHCPV6_OPT_RAPID_COMMIT && hdr->msg_type == DHCPV6_MSG_SOLICIT)
+-- 
+2.43.0
+

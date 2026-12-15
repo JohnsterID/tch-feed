@@ -1,0 +1,15 @@
+Package: wpa-supplicant-wl
+Version: 2.11-7
+Architecture: arm_cortex-a9
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://w1.fi/releases/wpa_supplicant-2.11.tar.gz with packages/wpa-supplicant-wl/patches and packages/wpa-supplicant-wl/src (driver_wl.c, wpa_supplicant.config); https://github.com/JohnsterID/openssl-1.1.1-continued/releases/download/carry/1.1.1zj-jz2/openssl-1.1.1zj-jz2.tar.gz (static libcrypto); musl 1.2.3 (static)
+SourceDateEpoch: 1797033600
+License: BSD-3-Clause AND OpenSSL AND SSLeay AND MIT AND GPL-3.0-or-later
+Section: net
+Priority: optional
+Description: wpa_supplicant 2.11 with the Broadcom wl private-ioctl backend (-Dwl), static.
+ Static wpa_supplicant, wpa_cli and wpa_passphrase (musl, arm_cortex-a9) with a -Dwl driver backend for Broadcom's wl
+ drivers, which have no cfg80211: WPA2-PSK and WPA3-SAE client, protected management frames, and the event device of
+ kmod-wl-sta (driver_param evsrc=dev). libcrypto is the openssl-1.1.1-continued 1.1.1zj-jz2 release, linked
+ statically, so the package needs no shared OpenSSL. Three upstream fixes made after 2.11 are included. Installs to
+ /usr/sbin and starts nothing; wl-sta-uplink runs it.

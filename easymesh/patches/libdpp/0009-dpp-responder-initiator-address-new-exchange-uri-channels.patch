@@ -1,0 +1,657 @@
+libdpp: Responder answers the Initiator's address, new exchange after a failed configuration, URI channel list (ours)
+
+Against iopsys libdpp c59e005ff15d07b2e524a46ee5a144edda59bbdc with patches/libdpp/0003-0008 applied (apply it
+after them). lib/*.c and lib/*.h are LGPL-2.1 (libdpp LICENSE); this change is ours and is under the same licence.
+Written 30 Oct 2026. Not offered upstream. Goes with patches/iopsys/06-iopsys-mapagent-dpp-enrollee.diff
+(map-agent), which uses the two new calls.
+
+What (on a DJA0231, 30 Oct):
+- dpp_create_responder_instance() keys the Responder (map-agent's Enrollee) by ff:ff:ff:ff:ff:ff and the peer
+  never learns the Initiator's address; the state machine hands peer_macaddr to the TX callback, so the
+  Authentication Response and the GAS Configuration Request went to ff:ff:ff:ff:ff:ff (no ACK or retry on the
+  air, and the STA path that BGDFS refuses). wifimngr-tch 2026.10.30-1 substituted the exchange's peer.
+- After a failed configuration the Responder never answered again: the Configurator (hostap: "Unsupported
+  wi-fi_tech", DPP-CONF-FAILED) sent no Configuration Response, and the Responder stayed in PROVISIONING. Its
+  timer only reaches the caller as DPP_EVENT_TIMEOUT, which map-agent does not feed back; the AUTHENTICATING
+  timeout branch sat behind an RX_FRAME-only test; PROVISIONING's six 10 s waits (no resend) would have ended in
+  TERMINATED with a NULL address. A failed Configuration Response (e.g. 0008's CONFIGURE_FAILURE) leaves
+  TERMINATED, whose handler took the next event (the next Authentication Request) only to reset the state.
+- dpp_gen_uri() had a 16-octet buffer for "C:<list>;" (one or two channels).
+
+Change:
+- dpp_sm_create_rx_event(ctx, key, src, len, frame) (LIBDPP_HAVE_RX_SRC): an RX_FRAME event carrying the
+  transmitter. A Responder that accepts an Authentication Request with a known unicast transmitter records it
+  (peer->initiator_addr); its frames and callbacks then name that address (responder_dst()), and
+  dpp_lookup_peer() finds a Responder by it after the key, so callers that look the peer up by the callback's
+  address (map-agent's private data, the AUTHENTICATED trigger) still find it. Frames of the running exchange
+  from another transmitter are ignored. dpp_sm_create_event() (no transmitter) behaves as before: frames go to
+  the key. Initiators (map-controller) are unchanged.
+- An Authentication Request during an exchange (AUTHENTICATING, AUTHENTICATED, PROVISIONING): the same octets as
+  the accepted one = a retransmission or duplicate (the Response is sent again while AUTHENTICATING); a
+  different one from the same Initiator (or from an unnamed transmitter) starts a new exchange at once; another
+  station's is ignored until the exchange ends. dpp_responder_new_exchange() frees what an earlier exchange left
+  (M.x, N.x, L.x, k1/k2/ke/bk, the Initiator's protocol key, the Response and the Configuration Request).
+- The Responder's timer is handled by its state machine (dpp_sm_timer_cb() before the callback): no Confirm,
+  trigger or Configuration Response within 10 s -> AWAITING, with BAD_AUTH or PROVISIONED_FAIL to the caller. A
+  failed Configuration Response goes straight to AWAITING (PROVISIONED_FAIL), so the first Authentication Request
+  after it is answered; TERMINATED, if reached, hands the event that found it to AWAITING. PROVISIONED stops the
+  timer.
+- dpp_bootstrap_set_chan_list(bi, "124/149,...") (LIBDPP_HAVE_URI_CHAN_LIST): rebuilds own bootstrapping info's
+  URI with that channel list (checked: digits "opclass/channel", comma separated; NULL or "" = no C:); the key and
+  both hashes stay the same, so a Presence Announcement built earlier stays valid. dpp_gen_uri() holds 155
+  octets of channel list (16 entries) and leaves a longer one out instead of cutting it.
+
+--- a/lib/dpp_api.c
++++ b/lib/dpp_api.c
+@@ -952,7 +952,10 @@
+ int dpp_gen_uri(int argc, char **argv, char **out)
+ {
+ 	struct getopt_option opt = {0};
+-	char chanstr[16] = {0};
++	/* tch-feed 0009: was 16, which held one or two channels ("C:81/1,115/36;")
++	 * and cut a longer list; 16 channels "ooo/ccc," fit
++	 */
++	char chanstr[160] = {0};
+ 	char macstr[32] = {0};
+ 	char verstr[32] = {0};
+ 	char keystr[256] = {0};
+@@ -968,6 +971,10 @@
+ 		switch (ch) {
+ 		case 'C':
+ 			//channel = opt.value;
++			if (strlen(opt.value) + 4 > sizeof(chanstr)) {
++				pr_debug("%s: channel list too long, left out\n", __func__);
++				break;
++			}
+ 			len += 3 + strlen(opt.value);	/* C:...; */
+ 			snprintf(chanstr, sizeof(chanstr), "C:%s;", opt.value);
+ 			pr_debug("chanstr: %s\n", chanstr);
+@@ -1378,6 +1385,63 @@
+ 	return b->uri;
+ }
+ 
++/* tch-feed 0009: the URI's channel list from the agent's chirp channels (map-agent
++ * gave "C:81/1,115/36" whatever it chirped on, DJA0231, 30 Oct). The
++ * list is outside the bootstrapping key hash, so the key, both hashes and a
++ * Presence Announcement built earlier stay valid.
++ */
++int dpp_bootstrap_set_chan_list(struct dpp_bootstrap_info *b, const char *chan_list)
++{
++	char *argv[10] = {0};
++	char list[156];
++	char *uri = NULL;
++	const char *p;
++	int argc = 0;
++
++	if (!b || !b->own || !b->pk)
++		return -1;
++
++	if (chan_list && *chan_list) {
++		/* "opclass/channel" entries, comma separated */
++		int digits = 0, slash = 0;
++
++		if (strlen(chan_list) >= sizeof(list))
++			return -1;
++		for (p = chan_list; *p; p++) {
++			if (*p >= '0' && *p <= '9') {
++				if (++digits > 3)
++					return -1;
++			} else if (*p == '/' && digits && !slash) {
++				slash = 1;
++				digits = 0;
++			} else if (*p == ',' && digits && slash) {
++				slash = 0;
++				digits = 0;
++			} else {
++				return -1;
++			}
++		}
++		if (!digits || !slash)
++			return -1;
++		snprintf(list, sizeof(list), "%s", chan_list);
++		argv[argc++] = (char *)"-C";
++		argv[argc++] = list;
++	}
++	argv[argc++] = (char *)"-V";
++	argv[argc++] = (char *)"2";
++	argv[argc++] = (char *)"-B";
++	argv[argc++] = (char *)"1";
++	argv[argc++] = (char *)"-K";
++	argv[argc++] = b->pk;
++
++	if (dpp_gen_uri(argc, argv, &uri) || !uri)
++		return -1;
++
++	free(b->uri);
++	b->uri = uri;
++	return 0;
++}
++
+ 
+ static int dpp_derive_kid(void *key, char **kid)
+ {
+@@ -2107,6 +2171,64 @@
+ 	return e;
+ }
+ 
++void *dpp_sm_create_rx_event(void *ctx, uint8_t *peer_macaddr, const uint8_t *src,
++			     size_t event_len, uint8_t *event_data)
++{
++	struct dpp_sm_event *e;
++
++	e = dpp_sm_create_event(ctx, peer_macaddr, DPP_EVENT_RX_FRAME,
++				event_len, event_data);
++	if (e && src && !hwaddr_is_zero((uint8_t *)src)) {
++		memcpy(e->src, src, 6);
++		e->has_src = 1;
++	}
++
++	return e;
++}
++
++/* tch-feed 0009: drop what an earlier exchange of this Responder left (secrets,
++ * keys, frames), before it takes a new Authentication Request
++ */
++void dpp_responder_new_exchange(struct dpp_peer *peer)
++{
++	if (!peer || peer->initiator)
++		return;
++
++	if (peer->Mx) {
++		memset(peer->Mx, 0, peer->Mx_len);
++		free(peer->Mx);
++		peer->Mx = NULL;
++	}
++	peer->Mx_len = 0;
++	if (peer->Nx) {
++		memset(peer->Nx, 0, peer->Nx_len);
++		free(peer->Nx);
++		peer->Nx = NULL;
++	}
++	peer->Nx_len = 0;
++	if (peer->Lx) {
++		memset(peer->Lx, 0, peer->Lx_len);
++		free(peer->Lx);
++		peer->Lx = NULL;
++	}
++	peer->Lx_len = 0;
++	memset(peer->k1, 0, sizeof(peer->k1));
++	memset(peer->k2, 0, sizeof(peer->k2));
++	memset(peer->ke, 0, sizeof(peer->ke));
++	memset(peer->bk, 0, sizeof(peer->bk));
++	ecc_key_free(peer->peer_protocol_key);
++	peer->peer_protocol_key = NULL;
++	free(peer->auth_response);
++	peer->auth_response = NULL;
++	peer->auth_response_len = 0;
++	free(peer->config_request);
++	peer->config_request = NULL;
++	peer->config_request_len = 0;
++	peer->auth_success = 0;
++	peer->auth_status = DPP_STATUS_OK;
++	peer->conf_status = DPP_STATUS_OK;
++}
++
+ struct dpp_peer *dpp_alloc_peer(struct dpp_context *ctx)
+ {
+ 	struct dpp_peer *peer;
+@@ -2251,6 +2373,7 @@
+ 		free(peer->config_request);
+ 	if (peer->config_response)
+ 		free(peer->config_response);
++	free(peer->rx_auth_req);
+ 
+ 
+ 
+@@ -2284,6 +2407,15 @@
+ 			return p;
+ 	}
+ 
++	/* tch-feed 0009: a Responder (keyed ff:ff:ff:ff:ff:ff) by the Initiator's
++	 * address it learned: its callbacks name that address
++	 */
++	list_for_each_entry(p, &ctx->peerlist, list) {
++		if (!p->initiator && p->initiator_addr_set &&
++		    !memcmp(p->initiator_addr, macaddr, 6))
++			return p;
++	}
++
+ 	return NULL;
+ }
+ 
+--- a/lib/dpp_api.h
++++ b/lib/dpp_api.h
+@@ -508,6 +508,18 @@
+         int connect_on_tx_status;
+ 	uint8_t *map_peer_pub_key;
+ 	size_t map_peer_pub_key_len;
++
++	/* tch-feed 0009, Responder: the Initiator's address, learned from the
++	 * Authentication Request it accepted (dpp_sm_create_rx_event()); the
++	 * peer stays keyed by peer_macaddr (ff:ff:ff:ff:ff:ff), the state
++	 * machine's frames go to this address, and dpp_lookup_peer() also finds
++	 * the peer by it. rx_auth_req: that request, to tell a retransmission
++	 * from a new exchange.
++	 */
++	int initiator_addr_set;
++	uint8_t initiator_addr[6];
++	uint8_t *rx_auth_req;
++	size_t rx_auth_req_len;
+ };
+ 
+ struct dpp_context {
+@@ -552,6 +564,8 @@
+ struct dpp_peer *dpp_create_initiator_instance(struct dpp_context *ctx);
+ struct dpp_peer *dpp_create_responder_instance(struct dpp_context *ctx);
+ 
++/* tch-feed 0009: clear what an earlier exchange of Responder peer left */
++void dpp_responder_new_exchange(struct dpp_peer *peer);
+ int dpp_set_peer_private_data(void *ctx, uint8_t *peer_macaddr, void *priv);
+ void *dpp_get_peer_private_data(void *ctx, uint8_t *peer_macaddr);
+ 
+@@ -567,6 +581,15 @@
+ void *dpp_sm_create_event(void *ctx, uint8_t *peer_macaddr, int event_type,
+ 			size_t event_len, uint8_t *event_data);
+ 
++/* tch-feed 0009: an RX_FRAME event for the peer keyed peer_macaddr, with the
++ * frame's transmitter src (NULL: unknown, as dpp_sm_create_event()). A
++ * Responder learns the Initiator's address from the Authentication Request it
++ * accepts and ignores frames of that exchange from other stations.
++ */
++#define LIBDPP_HAVE_RX_SRC	1
++void *dpp_sm_create_rx_event(void *ctx, uint8_t *peer_macaddr, const uint8_t *src,
++			     size_t event_len, uint8_t *event_data);
++
+ 
+ uint8_t *dpp_get_bootstrap_pubkey_hash(struct dpp_bootstrap_info *bs, uint16_t *outlen);
+ int dpp_read_bootstrap_keys(const char *file, struct dpp_bootstrap_info *bs);
+@@ -586,6 +609,12 @@
+ /* function dumps bootstrap info in console */
+ void dpp_print_bootstrap_info(struct dpp_bootstrap_info *b);
+ char *dpp_get_bootstrap_uri(struct dpp_bootstrap_info *b);
++/* tch-feed 0009: rebuild own bootstrapping info b's URI with the channel list
++ * chan_list ("opclass/channel[,opclass/channel...]", NULL or "" = none). The
++ * key, and so the bootstrapping and chirp key hashes, stay the same.
++ */
++#define LIBDPP_HAVE_URI_CHAN_LIST	1
++int dpp_bootstrap_set_chan_list(struct dpp_bootstrap_info *b, const char *chan_list);
+ 
+ 
+ int dpp_parse_uri(const char *uri, int *argc, char **argv);
+--- a/lib/dpp_sm.c
++++ b/lib/dpp_sm.c
+@@ -11,6 +11,7 @@
+ #include <stdio.h>
+ #include <stdarg.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include <easy/easy.h>
+ #include <wifidefs.h>
+@@ -364,6 +365,115 @@
+ 	return 0;
+ }
+ 
++/* tch-feed 0009: where a Responder's frames go: the Initiator's address once it
++ * accepted an Authentication Request from a known transmitter, else the key
++ * (ff:ff:ff:ff:ff:ff). Callbacks get this address as smac.
++ */
++static uint8_t *responder_dst(struct dpp_peer *peer)
++{
++	return peer->initiator_addr_set ? peer->initiator_addr : peer->peer_macaddr;
++}
++
++/* tch-feed 0009: back to AWAITING (no timer pending), so the next Authentication
++ * Request starts a new exchange
++ */
++static void responder_reset(struct dpp_sm *m)
++{
++	m->sent = 0;
++	m->state = DPP_RESPONDER_STATE_AWAITING;
++	timer_del(&m->t);
++}
++
++/* tch-feed 0009: a frame of the running exchange from another transmitter */
++static int responder_other_src(struct dpp_peer *peer, struct dpp_sm_event *event)
++{
++	return event->has_src && peer->initiator_addr_set &&
++	       memcmp(event->src, peer->initiator_addr, 6);
++}
++
++static int responder_is_auth_req(struct dpp_sm_event *event)
++{
++	return event->type == DPP_EVENT_RX_FRAME && event->data && event->len > 1 &&
++	       dpp_get_frame_type(event->data + 1, event->len - 1) == DPP_PA_AUTHENTICATION_REQ;
++}
++
++static int responder_same_auth_req(struct dpp_peer *peer, struct dpp_sm_event *event)
++{
++	return peer->rx_auth_req && peer->rx_auth_req_len == event->len &&
++	       !memcmp(peer->rx_auth_req, event->data, event->len);
++}
++
++HANDLER(DPP_RESPONDER_STATE_AWAITING);
++
++/* tch-feed 0009: an Authentication Request while an exchange runs (AUTHENTICATING,
++ * AUTHENTICATED, PROVISIONING). The same octets as the request of this
++ * exchange: a retransmission (our Response was lost) or a duplicate; the
++ * Response is sent again while AUTHENTICATING, else ignored. A different
++ * request from the same Initiator (or from a transmitter the caller didn't
++ * name): a new exchange, so a Configurator that gave up (no Configuration
++ * Response, DPP-CONF-FAILED, DJA0231, 30 Oct) can start again at once. Another
++ * station's request is ignored until the exchange ends or times out.
++ * Returns 1 when it handled the event.
++ */
++static int responder_auth_req_in_exchange(void *ctx, struct dpp_sm *m, struct dpp_sm_event *event, int *ret)
++{
++	struct dpp_context *c = (struct dpp_context *)ctx;
++	struct dpp_peer *peer = (struct dpp_peer *)m->data;
++
++	if (!responder_is_auth_req(event))
++		return 0;
++
++	if (responder_other_src(peer, event)) {
++		pr_debug("%s: Authentication Request from " MACFMT " during the exchange with " MACFMT
++			 ", ignored\n", __func__, MAC2STR(event->src), MAC2STR(peer->initiator_addr));
++		*ret = 0;
++		return 1;
++	}
++
++	if (responder_same_auth_req(peer, event)) {
++		*ret = 0;
++		if (m->state == DPP_RESPONDER_STATE_AUTHENTICATING && peer->auth_response && c->cb) {
++			pr_debug("%s: Authentication Request again, Authentication Response sent again\n", __func__);
++			m->event = DPP_EVENT_TX_FRAME;
++			*ret = c->cb(ctx, responder_dst(peer), m->event, peer->auth_response,
++				     peer->auth_response_len);
++		} else {
++			pr_debug("%s: Authentication Request again (state %d), ignored\n", __func__, m->state);
++		}
++		return 1;
++	}
++
++	pr_debug("%s: new Authentication Request in state %d: new exchange\n", __func__, m->state);
++	responder_reset(m);
++	*ret = handle_DPP_RESPONDER_STATE_AWAITING(ctx, m, event);
++	return 1;
++}
++
++/* tch-feed 0009: the Responder's timer (dpp_sm_timer_cb()): no Authentication
++ * Confirm, trigger or Configuration Response in time. Back to AWAITING and
++ * tell the caller (BAD_AUTH, or PROVISIONED_FAIL while provisioning).
++ * Before, the timer only reached the caller as DPP_EVENT_TIMEOUT, which
++ * map-agent does not feed back, so a lost or missing Configuration Response
++ * kept the Responder in PROVISIONING until the stack restarted.
++ */
++static int responder_timeout(void *ctx, struct dpp_sm *m)
++{
++	struct dpp_context *c = (struct dpp_context *)ctx;
++	struct dpp_peer *peer = (struct dpp_peer *)m->data;
++	int st = m->state;
++
++	if (st != DPP_RESPONDER_STATE_AUTHENTICATING && st != DPP_RESPONDER_STATE_AUTHENTICATED &&
++	    st != DPP_RESPONDER_STATE_PROVISIONING)
++		return 0;
++
++	pr_debug("%s: no answer in state %d, back to AWAITING\n", __func__, st);
++	responder_reset(m);
++	m->event = st == DPP_RESPONDER_STATE_PROVISIONING ? DPP_EVENT_PROVISIONED_FAIL : DPP_EVENT_BAD_AUTH;
++	if (c->cb)
++		c->cb(ctx, responder_dst(peer), m->event, NULL, 0);
++	return 0;
++}
++
+ HANDLER(DPP_RESPONDER_STATE_AWAITING)
+ {
+ 	struct dpp_context *c = (struct dpp_context *)ctx;
+@@ -394,8 +504,25 @@
+ 
+ 	pr_debug("%s: event = %d, frame = %p, len = %zu\n", __func__, m->event, frame, framelen);
+ 
++	/* tch-feed 0009: nothing of an earlier exchange carries over */
++	dpp_responder_new_exchange(peer);
++
+ 	ret = dpp_process_auth_request(ctx, smac, frame, framelen);
+ 	if (!ret) {
++		/* tch-feed 0009: answer the Initiator, not ff:ff:ff:ff:ff:ff */
++		if (event->has_src && hwaddr_is_ucast(event->src)) {
++			memcpy(peer->initiator_addr, event->src, 6);
++			peer->initiator_addr_set = 1;
++			pr_debug("%s: Initiator " MACFMT "\n", __func__, MAC2STR(peer->initiator_addr));
++		} else {
++			peer->initiator_addr_set = 0;
++		}
++		free(peer->rx_auth_req);
++		peer->rx_auth_req = malloc(framelen);
++		if (peer->rx_auth_req)
++			memcpy(peer->rx_auth_req, frame, framelen);
++		peer->rx_auth_req_len = peer->rx_auth_req ? framelen : 0;
++
+ 		if (peer->auth_response) {
+ 			free(peer->auth_response);
+ 			peer->auth_response = NULL;
+@@ -411,7 +538,7 @@
+ 			pr_debug("=====> State %d\n", m->state);
+ 			m->event = DPP_EVENT_TX_FRAME;
+ 			if (c->cb) {
+-				ret = c->cb(ctx, peer->peer_macaddr, m->event,
++				ret = c->cb(ctx, responder_dst(peer), m->event,
+ 					    peer->auth_response,
+ 					    peer->auth_response_len);
+ 				if (!ret) {
+@@ -459,25 +586,23 @@
+ 
+ 	pr_debug("%s:\n", __func__);
+ 
++	/* tch-feed 0009: the timeout was unreachable behind an RX_FRAME-only test */
++	if (event->type == DPP_EVENT_TIMEOUT)
++		return responder_timeout(ctx, m);
++
+ 	if (event->type != DPP_EVENT_RX_FRAME)
+ 		return 0;
+ 
+-	switch (event->type) {
+-	case DPP_EVENT_TIMEOUT:
+-		m->event = event->type;
+-		if (m->sent <= 5) {
+-			m->tmo = 10;
+-			m->sent++;
+-			timer_set(&sm->t, m->tmo * 1000);
+-		} else {
+-			m->sent = 0;
+-			m->state = DPP_RESPONDER_STATE_AWAITING;
+-			m->event = DPP_EVENT_BAD_AUTH;
+-			if (c->cb)
+-				c->cb(ctx, smac, m->event, NULL, 0);
+-		}
+-		break;
++	if (responder_auth_req_in_exchange(ctx, m, event, &ret))
++		return ret;
++
++	if (responder_other_src(peer, event)) {
++		pr_debug("%s: frame from " MACFMT ", not the Initiator, ignored\n", __func__,
++			 MAC2STR(event->src));
++		return 0;
++	}
+ 
++	switch (event->type) {
+ 	case DPP_EVENT_RX_FRAME:
+ 		{
+ 			m->event = event->type;
+@@ -503,22 +628,20 @@
+ 				m->event = DPP_EVENT_AUTHENTICATED;
+ 				pr_debug("=====> State %d\n", m->state);
+ 				if (c->cb) {
+-					ret = c->cb(ctx, peer->peer_macaddr, m->event, NULL, 0);
++					ret = c->cb(ctx, responder_dst(peer), m->event, NULL, 0);
+ 				}
+ 			} else {
+ 				switch (peer->auth_status) {
+ 				case DPP_STATUS_NOT_COMPATIBLE:
+ 				case DPP_STATUS_AUTH_FAILURE:
+-					m->sent = 0;
+-					m->state = DPP_RESPONDER_STATE_AWAITING;
++					responder_reset(m);
+ 					pr_debug("=====> State %d\n", m->state);
+ 					break;
+ 				default:
+-					m->sent = 0;
+-					m->state = DPP_RESPONDER_STATE_AWAITING;
++					responder_reset(m);
+ 					m->event = DPP_EVENT_BAD_AUTH;
+ 					if (c->cb)
+-						c->cb(ctx, smac, m->event, NULL, 0);
++						c->cb(ctx, responder_dst(peer), m->event, NULL, 0);
+ 
+ 					break;
+ 				}
+@@ -543,6 +666,12 @@
+ 	int ret;
+ 
+ 	pr_debug("%s:\n", __func__);
++	/* tch-feed 0009: no trigger in time, or a new Authentication Request */
++	if (event->type == DPP_EVENT_TIMEOUT)
++		return responder_timeout(ctx, m);
++	if (responder_auth_req_in_exchange(ctx, m, event, &ret))
++		return ret;
++
+ 	/* Trigger Event starts the provisioning for enrollee */
+ 	if (event->type != DPP_EVENT_TRIGGER)
+ 		return 0;
+@@ -563,7 +692,7 @@
+ 		pr_debug("=====> State %d\n", m->state);
+ 		m->event = DPP_EVENT_TX_FRAME;
+ 		if (c->cb) {
+-			ret = c->cb(ctx, peer->peer_macaddr,
++			ret = c->cb(ctx, responder_dst(peer),
+ 				    m->event,
+ 				    peer->config_request,
+ 				    peer->config_request_len);
+@@ -592,20 +721,12 @@
+ 	pr_debug("%s:\n", __func__);
+ 	switch (event->type) {
+ 	case DPP_EVENT_TIMEOUT:
+-		m->event = event->type;
+-		if (m->sent <= 5) {
+-			m->tmo = 10;
+-			m->sent++;
+-			timer_set(&sm->t, m->tmo * 1000);
+-		} else {
+-			m->sent = 0;
+-			m->state = DPP_RESPONDER_STATE_TERMINATED;
+-			m->event = DPP_EVENT_NO_PEER;
+-			if (c->cb)
+-				c->cb(ctx, NULL, m->event, NULL, 0);
+-		}
+-
+-		break;
++		/* tch-feed 0009: one Configuration Response wait (10 s), then a new
++		 * exchange may start; libdpp never resends its GAS request, so
++		 * the five further 10 s waits only kept it busy (and their end,
++		 * TERMINATED with a NULL address, was never reached)
++		 */
++		return responder_timeout(ctx, m);
+ 	case DPP_EVENT_RX_FRAME: {
+ 		m->event = event->type;
+ 		framelen = event->len;
+@@ -617,25 +738,39 @@
+ 
+ 		pr_debug("%s: event = %d, frame = %p, len = %zu\n", __func__, event->type, frame, framelen);
+ 
++		if (responder_auth_req_in_exchange(ctx, m, event, &ret))
++			return ret;
++
+ 		if (dpp_get_frame_type(frame + 1, framelen - 1) != WLAN_PA_GAS_INITIAL_RESP) {
+ 			pr_debug("%s: RX-Frame not GAS Initial Response\n", __func__);
+ 			return 0;
+ 		}
+ 
++		if (responder_other_src(peer, event)) {
++			pr_debug("%s: GAS Initial Response from " MACFMT ", not the Configurator, ignored\n",
++				 __func__, MAC2STR(event->src));
++			return 0;
++		}
++
+ 		ret = dpp_process_config_response(ctx, smac, frame, framelen);
++		timer_del(&m->t);
+ 		if (!ret) {
+ 			m->sent = 0;
+ 			m->state = DPP_RESPONDER_STATE_PROVISIONED;
+ 			pr_debug("=====> State %d\n", m->state);
+ 			m->event = DPP_EVENT_PROVISIONED;
+ 			if (c->cb)
+-				ret = c->cb(ctx, peer->peer_macaddr, m->event, NULL, 0);
++				ret = c->cb(ctx, responder_dst(peer), m->event, NULL, 0);
+ 		} else {
+-			m->sent = 0;
+-			m->state = DPP_RESPONDER_STATE_TERMINATED;
++			/* tch-feed 0009: straight back to AWAITING (was TERMINATED,
++			 * which took the next Authentication Request only to
++			 * reset); the caller hears PROVISIONED_FAIL once
++			 */
++			responder_reset(m);
++			pr_debug("=====> State %d (configuration failed)\n", m->state);
+ 			m->event = DPP_EVENT_PROVISIONED_FAIL;
+ 			if (c->cb)
+-				ret = c->cb(ctx, peer->peer_macaddr, m->event, NULL, 0);
++				ret = c->cb(ctx, responder_dst(peer), m->event, NULL, 0);
+ 		}
+ 	}
+ 	default:
+@@ -658,14 +793,18 @@
+ 	struct dpp_context *c = (struct dpp_context *)ctx;
+ 	struct dpp_sm *m = sm;
+ 	struct dpp_peer *peer = (struct dpp_peer *) m->data;
+-	uint8_t *smac = peer->peer_macaddr;
+ 
+-	m->sent = 0;
+-	m->state = DPP_RESPONDER_STATE_AWAITING;
++	responder_reset(m);
+ 	m->event = DPP_EVENT_BAD_AUTH;
+ 	if (c->cb)
+-		c->cb(ctx, smac, m->event, NULL, 0);
++		c->cb(ctx, responder_dst(peer), m->event, NULL, 0);
+ 
++	/* tch-feed 0009: the event that found the exchange over (after a failed
++	 * Configuration Response, e.g. CONFIGURE_FAILURE) is not lost: an
++	 * Authentication Request starts the next exchange at once
++	 */
++	if (event->type == DPP_EVENT_RX_FRAME)
++		return handle_DPP_RESPONDER_STATE_AWAITING(ctx, sm, event);
+ 
+ 	return 0;
+ }
+@@ -713,6 +852,21 @@
+ 
+ 	UNUSED(m);
+ 
++	/* tch-feed 0009: a Responder's state machine handles its own timeouts
++	 * (responder_timeout()), then the caller hears of it as before, with
++	 * the address its frames go to. Initiators unchanged.
++	 */
++	if (!peer->initiator) {
++		struct dpp_sm_event e = { .type = DPP_EVENT_TIMEOUT };
++		uint8_t dst[6];
++
++		dpp_sm_process(c, m, &e);
++		memcpy(dst, responder_dst(peer), 6);
++		if (c->cb)
++			c->cb(c, dst, DPP_EVENT_TIMEOUT, NULL, 0);
++		return;
++	}
++
+ 	c->cb(c, peer->peer_macaddr, DPP_EVENT_TIMEOUT, NULL, 0);
+ }
+ 
+--- a/lib/dpp_sm.h
++++ b/lib/dpp_sm.h
+@@ -16,6 +16,9 @@
+ 	int type;
+ 	size_t len;
+ 	uint8_t *data;
++	/* tch-feed 0009: the frame's transmitter (dpp_sm_create_rx_event()); has_src 0 = unknown */
++	int has_src;
++	uint8_t src[6];
+ };
+ 
+ struct dpp_sm_handler {

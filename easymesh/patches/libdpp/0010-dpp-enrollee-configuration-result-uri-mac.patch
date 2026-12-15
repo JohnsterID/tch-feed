@@ -1,0 +1,312 @@
+libdpp: the Enrollee sends the DPP Configuration Result; M: in own URI (ours)
+
+Against iopsys libdpp c59e005ff15d07b2e524a46ee5a144edda59bbdc with patches/libdpp/0003-0009 applied (apply it
+after them). lib/*.c and lib/*.h are LGPL-2.1 (libdpp LICENSE); this change is ours and is under the same licence.
+Written 31 Oct 2026. Not offered upstream. Goes with patches/iopsys/06-iopsys-mapagent-dpp-enrollee.diff
+(map-agent), which uses dpp_bootstrap_set_mac().
+
+What (found offline):
+- The Enrollee never sent a DPP Configuration Result: the send in dpp_process_config_response() was commented
+  out. A hostap Configurator that provisioned it (version 2) waited 2 s and ended with "Timeout while waiting for
+  Configuration Result" / DPP-CONF-FAILED although the Enrollee was configured.
+- Own URI had no M: (the bSTA's address), so Initiators sent a broadcast Authentication Request (no ACK or retry
+  on air; 3 of 9 arrived on a DJA0231).
+
+Change:
+- dpp_process_config_response(): as hostap's Enrollee (wpas_dpp_gas_resp_cb()), a Configuration Result is due
+  when the Configurator's protocol version (from its Authentication Request) and ours are 2 or later and the
+  Response's DPP Status was OK. Its status is OK when the Configuration Objects were taken, else CONFIG_REJECTED.
+  None after a failure status (e.g. CONFIGURE_FAILURE), CSR_NEEDED, or a Response that did not decrypt.
+- dpp_build_config_result() (new, dpp_api.h LIBDPP_HAVE_CONF_RESULT): as hostap's dpp_build_conf_result(): frame
+  type 11, Wrapped Data {DPP Status, E-nonce} with ke, AAD the OUI .. frame type octets, nothing before it.
+- dpp_sm.c, Responder PROVISIONING: the Result goes to the Configurator (the Initiator's address of 0009) through
+  the TX_FRAME callback right after the Response is processed, before PROVISIONED / PROVISIONED_FAIL. The flag is
+  cleared by dpp_responder_new_exchange().
+- dpp_bootstrap_set_mac() (new, LIBDPP_HAVE_URI_MAC): puts M:<12 hex digits> into own URI (or takes it out) and
+  keeps the present channel list; dpp_bootstrap_set_chan_list() keeps the M:. The key and both hashes stay.
+- Configurators (map-controller, lib/test/controller.c) are unchanged: their state machine ignores a Configuration
+  Result in FINISHED/TERMINATED, as before.
+
+--- a/lib/dpp_api.c
++++ b/lib/dpp_api.c
+@@ -1392,7 +1392,8 @@
+  */
+ int dpp_bootstrap_set_chan_list(struct dpp_bootstrap_info *b, const char *chan_list)
+ {
+-	char *argv[10] = {0};
++	char *argv[12] = {0};
++	char macstr[13];
+ 	char list[156];
+ 	char *uri = NULL;
+ 	const char *p;
+@@ -1427,6 +1428,13 @@
+ 		argv[argc++] = (char *)"-C";
+ 		argv[argc++] = list;
+ 	}
++	/* tch-feed 0010: keep an M: set by dpp_bootstrap_set_mac() */
++	if (b->uri_mac) {
++		snprintf(macstr, sizeof(macstr), "%02x%02x%02x%02x%02x%02x", b->macaddr[0], b->macaddr[1],
++			 b->macaddr[2], b->macaddr[3], b->macaddr[4], b->macaddr[5]);
++		argv[argc++] = (char *)"-M";
++		argv[argc++] = macstr;
++	}
+ 	argv[argc++] = (char *)"-V";
+ 	argv[argc++] = (char *)"2";
+ 	argv[argc++] = (char *)"-B";
+@@ -1442,6 +1450,41 @@
+ 	return 0;
+ }
+ 
++/* tch-feed 0010: M: in own URI, so an Initiator sends its Authentication Request
++ * unicast (acknowledged and retried on air; map-agent's single bSTA, section
++ * 6o). The URI is rebuilt with its present channel list.
++ */
++int dpp_bootstrap_set_mac(struct dpp_bootstrap_info *b, const uint8_t *mac)
++{
++	static const uint8_t zero[6];
++	char list[156] = {0};
++	const char *p;
++
++	if (!b || !b->own || !b->pk || !b->uri || strncmp(b->uri, "DPP:", 4))
++		return -1;
++
++	/* the present C: field, if any (fields start after "DPP:" or ';') */
++	for (p = b->uri + 4; *p; ) {
++		size_t n = strcspn(p, ";");
++
++		if (n > 2 && !strncmp(p, "C:", 2) && n - 2 < sizeof(list)) {
++			memcpy(list, p + 2, n - 2);
++			list[n - 2] = '\0';
++			break;
++		}
++		p += n + (p[n] == ';');
++	}
++
++	if (mac && memcmp(mac, zero, 6)) {
++		memcpy(b->macaddr, mac, 6);
++		b->uri_mac = 1;
++	} else {
++		memset(b->macaddr, 0, 6);
++		b->uri_mac = 0;
++	}
++	return dpp_bootstrap_set_chan_list(b, list[0] ? list : NULL);
++}
++
+ 
+ static int dpp_derive_kid(void *key, char **kid)
+ {
+@@ -2227,6 +2270,7 @@
+ 	peer->auth_success = 0;
+ 	peer->auth_status = DPP_STATUS_OK;
+ 	peer->conf_status = DPP_STATUS_OK;
++	peer->conf_result_due = 0;	/* tch-feed 0010 */
+ }
+ 
+ struct dpp_peer *dpp_alloc_peer(struct dpp_context *ctx)
+@@ -5960,6 +6004,7 @@
+ 		return -1;
+ 	}
+ 
++	peer->conf_result_due = 0;
+ 	if (dpp_conf_resp_rx(peer, frame + 19, framelen - 19) < 0) {
+ 		pr_debug("DPP: Configuration attempt failed\n");
+ 		goto fail;
+@@ -5992,26 +6037,89 @@
+ 
+ 	status = DPP_STATUS_OK;
+ fail:
++	/* tch-feed 0010: as hostap's Enrollee (wpas_dpp_gas_resp_cb()): a
++	 * Configuration Result when both sides are version 2 or later and the
++	 * Response's DPP Status was OK, with OK, or CONFIG_REJECTED when its
++	 * objects were not taken. Not after a failure status, CSR_NEEDED, or a
++	 * Response that did not decrypt (conf_status stays 255). The state
++	 * machine sends it (dpp_build_config_result()); hostap's Configurator
++	 * waits for it and ended with "Timeout while waiting for Configuration
++	 * Result" / DPP-CONF-FAILED before.
++	 */
++	if (peer->peer_version >= 2 && DPP_VERSION >= 2 &&
++	    peer->conf_status == DPP_STATUS_OK) {
++		peer->conf_result_due = 1;
++		peer->conf_result_status = status;
++		pr_debug("DPP: Configuration Result due (status %d)\n", status);
++	}
++
+ 	if (status != DPP_STATUS_OK) {
+ 		pr_debug("DPP CONF FAILED\n");
+ 		return -1;
+ 	}
+ 
+-	if (peer->peer_version >= 2 &&
+-	    peer->conf_status == DPP_STATUS_OK) {
+-		//pr_debug("DPP: Send DPP Configuration Result\n");
+-		pr_debug("DPP CONF SUCCESS VERSION >= 2\n");
++	if (peer->conf_result_due) {
++		/* This exchange will be terminated in the TX status handler */
++		peer->connect_on_tx_status = 1;
++	}
+ 
+-		//pr_debug("DPP_EVENT_TX dst=" MACSTR " freq=%u type=%d\n",
+-		//	MAC2STR(peer_macaddr), peer->curr_freq,
+-		//	DPP_PA_CONFIGURATION_RESULT);
++	return 0;
++}
+ 
++/* tch-feed 0010: DPP Configuration Result (Enrollee -> Configurator), as hostap's
++ * dpp_build_conf_result(): no attributes before Wrapped Data, which holds
++ * {DPP Status, E-nonce} with ke; AAD the OUI .. frame type octets.
++ */
++int dpp_build_config_result(struct dpp_context *ctx,
++			    uint8_t *peer_macaddr, enum dpp_status status,
++			    uint8_t **frame, size_t *framelen)
++{
++	uint8_t clear[5 + 4 + DPP_NONCE_LEN];
++	size_t clear_len, msg_len;
++	const uint8_t *addr[2];
++	size_t addrlen[2];
++	struct dpp_peer *peer;
++	uint8_t *msg, *pos;
+ 
+-		/* This exchange will be terminated in the TX status handler */
+-		peer->connect_on_tx_status = 1;
+-		return 0;
++	*frame = NULL;
++	*framelen = 0;
++	peer = dpp_lookup_peer(ctx, peer_macaddr);
++	if (!peer || !peer->curve_nonce_len || peer->curve_nonce_len > DPP_NONCE_LEN)
++		return -1;
++
++	pos = clear;
++	bufptr_put_le16(pos, DPP_ATTR_STATUS);
++	bufptr_put_le16(pos, 1);
++	bufptr_put_u8(pos, status);
++	bufptr_put_le16(pos, DPP_ATTR_ENROLLEE_NONCE);
++	bufptr_put_le16(pos, peer->curve_nonce_len);
++	bufptr_put(pos, peer->e_nonce, peer->curve_nonce_len);
++	clear_len = pos - clear;
++
++	msg_len = 8 + 4 + clear_len + AES_BLOCK_SIZE;
++	msg = dpp_alloc_frame(DPP_PA_CONFIGURATION_RESULT, msg_len);
++	if (!msg)
++		return -1;
++
++	pos = msg + 8;
++	addr[0] = msg + 2;
++	addrlen[0] = 3 + 1 + 1 + 1;
++	addr[1] = pos;
++	addrlen[1] = 0;
++	bufptr_put_le16(pos, DPP_ATTR_WRAPPED_DATA);
++	bufptr_put_le16(pos, clear_len + AES_BLOCK_SIZE);
++	if (AES_SIV_ENCRYPT(peer->ke, peer->curve_hash_len, clear, clear_len,
++			    2, addr, addrlen, pos)) {
++		memset(clear, 0, sizeof(clear));
++		free(msg);
++		return -1;
+ 	}
++	memset(clear, 0, sizeof(clear));
++	pr_debug("DPP: Configuration Result, status %d\n", status);
++	bufprintf("DPP: Configuration Result", msg, msg_len);
+ 
++	*frame = msg;
++	*framelen = msg_len;
+ 	return 0;
+ }
+ 
+--- a/lib/dpp_api.h
++++ b/lib/dpp_api.h
+@@ -258,6 +258,7 @@
+ 	uint8_t num_channel;
+ 	uint8_t version;
+ 	uint8_t supported_curves;
++	int uri_mac;	/* tch-feed 0010: own URI carries M: (macaddr) */
+ 	char *info;
+ 	unsigned int port;
+ 	int own;
+@@ -520,6 +521,14 @@
+ 	uint8_t initiator_addr[6];
+ 	uint8_t *rx_auth_req;
+ 	size_t rx_auth_req_len;
++
++	/* tch-feed 0010, Enrollee: a DPP Configuration Result is due for the last
++	 * Configuration Response (both versions >= 2 and its DPP Status OK),
++	 * with this status (OK, or CONFIG_REJECTED if its objects were not
++	 * taken); the state machine sends it before PROVISIONED/_FAIL
++	 */
++	int conf_result_due;
++	enum dpp_status conf_result_status;
+ };
+ 
+ struct dpp_context {
+@@ -615,6 +624,13 @@
+  */
+ #define LIBDPP_HAVE_URI_CHAN_LIST	1
+ int dpp_bootstrap_set_chan_list(struct dpp_bootstrap_info *b, const char *chan_list);
++/* tch-feed 0010: put the MAC address mac into own bootstrapping info b's URI
++ * ("M:" + 12 hex digits), or take it out (mac NULL or all zero). Like the
++ * channel list, it is outside the key hashes; dpp_bootstrap_set_chan_list()
++ * keeps it.
++ */
++#define LIBDPP_HAVE_URI_MAC	1
++int dpp_bootstrap_set_mac(struct dpp_bootstrap_info *b, const uint8_t *mac);
+ 
+ 
+ int dpp_parse_uri(const char *uri, int *argc, char **argv);
+@@ -697,5 +713,14 @@
+ 				uint8_t *peer_macaddr,
+ 				uint8_t *frame, size_t framelen);
+ 
++/* tch-feed 0010: the Enrollee's DPP Configuration Result for peer peer_macaddr:
++ * Wrapped Data {DPP Status status, E-nonce} with ke, as hostap's
++ * dpp_build_conf_result(). The caller frees *frame.
++ */
++#define LIBDPP_HAVE_CONF_RESULT	1
++int dpp_build_config_result(struct dpp_context *ctx,
++			    uint8_t *peer_macaddr, enum dpp_status status,
++			    uint8_t **frame, size_t *framelen);
++
+ void dpp_free(struct dpp_context *c);
+ #endif /* DPP_API_H */
+--- a/lib/dpp_sm.c
++++ b/lib/dpp_sm.c
+@@ -474,6 +474,34 @@
+ 	return 0;
+ }
+ 
++/* tch-feed 0010: the Enrollee's DPP Configuration Result, when
++ * dpp_process_config_response() found one due, to the Configurator (the
++ * Initiator's address), before PROVISIONED/PROVISIONED_FAIL reaches the
++ * caller (which may reconfigure the bSTA). One frame, no retry: the caller's
++ * send is acknowledged on unicast; hostap's Configurator waits 2 s.
++ */
++static void responder_send_conf_result(void *ctx, struct dpp_sm *m)
++{
++	struct dpp_context *c = (struct dpp_context *)ctx;
++	struct dpp_peer *peer = (struct dpp_peer *)m->data;
++	uint8_t *frame = NULL;
++	size_t framelen = 0;
++
++	if (!peer->conf_result_due)
++		return;
++	peer->conf_result_due = 0;
++	if (dpp_build_config_result(c, peer->peer_macaddr, peer->conf_result_status, &frame, &framelen) || !frame) {
++		pr_debug("%s: Configuration Result not built\n", __func__);
++		return;
++	}
++	pr_debug("%s: DPP Configuration Result (status %d) to " MACFMT "\n", __func__,
++		 peer->conf_result_status, MAC2STR(responder_dst(peer)));
++	m->event = DPP_EVENT_TX_FRAME;
++	if (c->cb)
++		c->cb(ctx, responder_dst(peer), m->event, frame, framelen);
++	free(frame);
++}
++
+ HANDLER(DPP_RESPONDER_STATE_AWAITING)
+ {
+ 	struct dpp_context *c = (struct dpp_context *)ctx;
+@@ -754,6 +782,7 @@
+ 
+ 		ret = dpp_process_config_response(ctx, smac, frame, framelen);
+ 		timer_del(&m->t);
++		responder_send_conf_result(ctx, m);	/* tch-feed 0010 */
+ 		if (!ret) {
+ 			m->sent = 0;
+ 			m->state = DPP_RESPONDER_STATE_PROVISIONED;

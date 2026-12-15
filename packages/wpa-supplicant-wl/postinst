@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Starts nothing. An upgrade replaces the files only (opkg unlinks each before writing the new one): a running
+# wpa_supplicant keeps the previous binary until the service that started it restarts, so say so.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+if pidof wpa_supplicant >/dev/null 2>&1; then
+	echo "wpa-supplicant-wl: a wpa_supplicant is running and keeps the previous binary until its service restarts" >&2
+	echo "wpa-supplicant-wl: (wl-sta-uplink: /etc/init.d/wl-sta-uplink restart)." >&2
+fi
+exit 0

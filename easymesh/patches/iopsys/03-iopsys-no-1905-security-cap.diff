@@ -1,0 +1,37 @@
+# Patch for IOPSYS map-agent and map-controller (apply with patch -p1 in the source copy's root): don't send the
+# 1905 Layer Security Capability TLV, whose values can only claim DPP/HMAC-SHA256/AES-SIV, none of which is wired up.
+# Build with -DLAB_ADVERTISE_1905_SECURITY to restore upstream behaviour.
+diff -ru a/map-agent/src/agent_tlv.c b/map-agent/src/agent_tlv.c
+--- a/map-agent/src/agent_tlv.c	2026-10-12 18:41:34.971973189 +1100
++++ b/map-agent/src/agent_tlv.c	2026-10-12 18:41:34.983834128 +1100
+@@ -4106,6 +4106,13 @@
+ 	struct tlv *t;
+ 	struct tlv_1905_security_cap *data;
+ 
++#ifndef LAB_ADVERTISE_1905_SECURITY
++	/* tch-feed patch (tch mesh, 12 Oct 2026): nothing implements 1905-layer security here (the MIC/AES-SIV and 1905
++	 * EAPOL code has no callers), and this TLV's values can only claim DPP + HMAC-SHA256 + AES-SIV (all 0x00),
++	 * so don't send it. */
++	(void)frm;
++	return 0;
++#endif
+ 	t = cmdu_reserve_tlv(frm, 10);
+ 	if (!t)
+ 		return -1;
+diff -ru a/map-controller/src/cntlr_tlv.c b/map-controller/src/cntlr_tlv.c
+--- a/map-controller/src/cntlr_tlv.c	2026-10-12 18:41:34.974989494 +1100
++++ b/map-controller/src/cntlr_tlv.c	2026-10-12 18:41:34.983987411 +1100
+@@ -2391,6 +2391,13 @@
+ 	struct tlv *t;
+ 	struct tlv_1905_security_cap *data;
+ 
++#ifndef LAB_ADVERTISE_1905_SECURITY
++	/* tch-feed patch (tch mesh, 12 Oct 2026): nothing implements 1905-layer security here (the MIC/AES-SIV and 1905
++	 * EAPOL code has no callers), and this TLV's values can only claim DPP + HMAC-SHA256 + AES-SIV (all 0x00),
++	 * so don't send it. */
++	(void)frm;
++	return 0;
++#endif
+ 	t = cmdu_reserve_tlv(frm, 10);
+ 	if (!t)
+ 		return -1;

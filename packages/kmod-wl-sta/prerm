@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Removal: refuse while wl_sta is still loaded (wl-sta-uplink depends on this package, so opkg removes it, and
+# its teardown unloads the module, first). An upgrade is not refused.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+if grep -q '^wl_sta ' /proc/modules; then
+	echo "kmod-wl-sta: wl_sta is loaded; stop whatever loaded it (/etc/init.d/wl-sta-uplink stop) or rmmod wl_sta first" >&2
+	exit 1
+fi
+exit 0

@@ -1,0 +1,21 @@
+--- a/drivers/net/bonding/bond_3ad.c
++++ b/drivers/net/bonding/bond_3ad.c
+@@ -1125,6 +1125,18 @@
+ 		case AD_RX_DEFAULTED:
+ 			__update_default_selected(port);
+ 			__record_default(port);
++			/* kmod-bonding-bcm patch (1 Nov 2026): the
++			 * Partner Admin state above has a long timeout, so a defaulted
++			 * port fell back to the slow periodic rate (one LACPDU per 30 s).
++			 * After an LACP outage both ends could then be defaulted and
++			 * slow, and the port rejoined only at the next 30 s LACPDU.
++			 * With lacp_rate fast, keep transmitting at the fast rate while
++			 * defaulted, as if Partner_Admin_Port_State.LACP_Timeout were
++			 * Short, so the partner's first LACPDU after the outage is
++			 * answered within a second.
++			 */
++			if (port->actor_oper_port_state & AD_STATE_LACP_TIMEOUT)
++				port->partner_oper.port_state |= AD_STATE_LACP_TIMEOUT;
+ 			port->sm_vars |= AD_PORT_MATCHED;
+ 			port->actor_oper_port_state &= ~AD_STATE_EXPIRED;
+ 			break;

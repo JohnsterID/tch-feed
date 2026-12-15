@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+rm -rf /etc/odhcpd-upgrade /var/run/odhcpd-upgrade
+rmdir /usr/lib/odhcpd-upgrade /usr/share/licenses/odhcpd-upgrade /usr/share/licenses 2>/dev/null
+exit 0

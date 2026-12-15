@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?David=20H=C3=A4rdeman?= <david@hardeman.nu>
+Date: Wed, 25 Nov 2026 23:42:34 +0000
+Subject: [PATCH 23/33] dhcpv6-ia: ignore address changes while the interface
+ is down
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When an interface stops running, its DHCPv6 leases are freed, including
+the border lease at the end of ia_assignments. Address changes are still
+handled, though, and handle_addrlist_change() takes the last entry of
+the now empty list as the border lease, i.e. the list head inside
+struct interface, and writes its assigned_subnet_id. That overwrites
+other fields of the interface (on x86_64 half of the oaddrs4 pointer,
+which is freed on the next IPv4 address change).
+
+This happens when IPv6 addresses change while the interface has no
+carrier (e.g. a new delegated prefix while nothing is plugged into it),
+or when an interface is taken down without removing its IPv4 address
+first.
+
+Ignore address changes while the interface has no border lease.
+
+Fixes: 4b38e6b ("config: fix feature for enabling service only when interface RUNNING")
+Signed-off-by: David Härdeman <david@hardeman.nu>
+Link: https://github.com/openwrt/odhcpd/pull/451
+Signed-off-by: Robert Marko <robimarko@gmail.com>
+(cherry picked from commit 378047065483746c9ee5a9aacb96082d5b54bd91)
+---
+ src/dhcpv6-ia.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/dhcpv6-ia.c b/src/dhcpv6-ia.c
+index d7122cc..447fc80 100644
+--- a/src/dhcpv6-ia.c
++++ b/src/dhcpv6-ia.c
+@@ -104,6 +104,9 @@ static void dhcpv6_netevent_cb(unsigned long event, struct netevent_handler_info
+ 
+ 	switch (event) {
+ 	case NETEV_ADDR6LIST_CHANGE:
++		/* Skip interfaces without a border lease, i.e. not running */
++		if (list_empty(&iface->ia_assignments))
++			break;
+ 		handle_addrlist_change(info);
+ 		break;
+ 	default:
+-- 
+2.43.0
+

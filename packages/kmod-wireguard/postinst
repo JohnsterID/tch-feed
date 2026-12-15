@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Load the module now (boot loads it from /etc/modules.d). On an upgrade the old module stays loaded while
+# wireguard interfaces use it; say so when the loaded code differs from the installed file.
+# preinst kept the kernel from running modprobe while the .ko files were written
+[ -z "${IPKG_INSTROOT:-}" ] && [ -f /var/run/kmod-unpack ] && { echo /sbin/modprobe > /proc/sys/kernel/modprobe; rm -f /var/run/kmod-unpack; }
+[ -n "$IPKG_INSTROOT" ] && exit 0
+ko=/lib/modules/4.1.52/wireguard.ko
+if ! grep -q '^wireguard ' /proc/modules; then
+  insmod $ko || echo "kmod-wireguard: insmod failed; see dmesg" >&2
+else
+  new=$(grep -o 'srcversion=[0-9A-F]*' $ko 2>/dev/null | cut -d= -f2)
+  old=$(cat /sys/module/wireguard/srcversion 2>/dev/null)
+  [ -n "$new" ] && [ "$new" != "$old" ] &&
+    echo "kmod-wireguard: the running module is the previous version; reboot (or bring the wireguard interfaces down, rmmod wireguard, insmod $ko) to use the new one."
+fi
+exit 0

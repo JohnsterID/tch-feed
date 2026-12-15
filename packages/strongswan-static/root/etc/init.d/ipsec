@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# strongswan-static: procd runs starter in the foreground (through run-starter, which first ends a charon left
+# behind by a starter that died) and respawns it; starter runs and supervises charon. Configuration:
+# /etc/ipsec.conf, /etc/ipsec.secrets, /etc/strongswan.conf, /etc/strongswan.d. stop returns once starter and charon
+# have exited (charon deletes its SAs and policies first); reload re-reads ipsec.conf and ipsec.secrets without
+# dropping established SAs (ipsec reload alone re-reads only ipsec.conf: a key written after the start was not used).
+
+START=90
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/lib/strongswan-static/run-starter
+	procd_set_param respawn
+	procd_set_param term_timeout 15
+	procd_close_instance
+}
+
+service_stopped() {
+	/usr/lib/strongswan-static/run-starter reap
+}
+
+reload_service() {
+	/usr/sbin/ipsec reload
+	/usr/sbin/ipsec rereadsecrets
+}

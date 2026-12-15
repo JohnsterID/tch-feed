@@ -1,0 +1,280 @@
+IOPSYS map-agent (055ca033; apply after iopsys-mapagent-dpp-enrollee.diff, in the order of easymesh/patches/series).
+Ours. Written 1 Nov 2026.
+- agent.c agent_exec_platform_scripts(): libeasy chrCmd runs "/lib/wifi/multiap <arg>" through popen (sh -c).
+  An argument outside [A-Za-z0-9 ._:@+-] is refused and logged by its first word only; agent_reset's fixed
+  "reset > /dev/null 2>&1 &" is the one call that keeps the shell. MULTIAP_SCRIPT (default /lib/wifi/multiap)
+  lets a host test point both paths at a stand-in.
+- agent.c agent_exec_platform_argv() (new, agent.h): the script with an argv array through fork + execv, no
+  shell; logs the action and the interface only; returns atoi() of the first 15 bytes of stdout as before.
+- agent.c agent reload: set_ap_ssid and set_ap_psk passed the controller's SSID and key unquoted into the sh -c
+  command line (an SSID with ';' ran as root; the key was on the warn-level log line and on the command line).
+  Both now use agent_exec_platform_argv(). Reached only with CHECK_PARTIAL_WIFI_RELOAD (IOPSYS's partial reload,
+  agent_map.c sets AGENT_RECONFIG_REASON_AP_CRED only there); this build does not define it, so this is defence
+  in depth here and the fix for builds that do.
+- Key logging: config.c (WSC apply, bSTA, both MLD paths, three "setting value key" lines), agent.c (reconfig
+  psk) and agent_map.c (apconf key different) log the key's length, never the key.
+--- a/map-agent/src/agent.c
++++ b/map-agent/src/agent.c
+@@ -19,6 +19,7 @@
+ #include <easy/utils.h>
+ #include <easymesh.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <i1905_wsc.h>
+ #include <inttypes.h>
+ #include <json-c/json_object.h>
+@@ -36,6 +37,8 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/types.h>
++#include <sys/wait.h>
+ #include <ubusmsg.h>
+ #include <uci.h>
+ #include <unistd.h>
+@@ -135,12 +138,120 @@
+ 	}
+ }
+ 
++/* tch-feed patch (platform script quoting): agent_exec_platform_scripts() hands
++ * "/lib/wifi/multiap <arg>" to libeasy chrCmd (popen, so sh -c). Its callers
++ * pass fixed words, interface names and MAC addresses only; set_ap_ssid and
++ * set_ap_psk passed the controller's SSID and passphrase there unquoted (an
++ * SSID with ';' ran as root, and the key was on the logged command line). The
++ * credential hooks now go through agent_exec_platform_argv() (fork + execv,
++ * no shell), and anything else outside [A-Za-z0-9 ._:@+-] is refused here.
++ */
++#ifndef MULTIAP_SCRIPT
++#define MULTIAP_SCRIPT "/lib/wifi/multiap"
++#endif
++
++static bool platform_arg_is_plain(const char *arg)
++{
++	const char *p;
++
++	/* agent_reset's own background call, the only one that needs the shell */
++	if (!strcmp(arg, "reset > /dev/null 2>&1 &"))
++		return true;
++
++	for (p = arg; *p; p++) {
++		if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
++		    (*p >= '0' && *p <= '9') || strchr(" ._:@+-", *p))
++			continue;
++		return false;
++	}
++	return true;
++}
++
+ int agent_exec_platform_scripts(const char *arg)
+ {
+ 	char buf[16] = {0};
++	const char *sp;
++
++	if (!platform_arg_is_plain(arg)) {
++		sp = strchr(arg, ' ');
++		err("%s: refused %.*s: argument outside [A-Za-z0-9 ._:@+-]\n",
++		    __func__, sp ? (int)(sp - arg) : 32, arg);
++		return -1;
++	}
++
++	warn(MULTIAP_SCRIPT " %s\n", arg);
++	chrCmd(buf, sizeof(buf), MULTIAP_SCRIPT " %s", arg);
++	return atoi(buf);
++}
++
++/* MULTIAP_SCRIPT ARGV[0] ARGV[1] ... without a shell. Logs ARGV[0] and ARGV[1]
++ * only (the action and its interface; later arguments can be an SSID or a
++ * key). Returns atoi() of the first 15 bytes of the script's stdout, as
++ * agent_exec_platform_scripts(), or -1 when it could not be run.
++ */
++int agent_exec_platform_argv(const char *const argv[])
++{
++	char *args[8] = { (char *) MULTIAP_SCRIPT };
++	char buf[16] = {0};
++	size_t len = 0;
++	int fd[2], n, st;
++	pid_t pid;
++	char c;
++
++	for (n = 0; argv[n]; n++) {
++		/* argv[n] goes to args[n + 1], the NULL to args[n + 2] */
++		if (n + 2 >= (int) ARRAY_SIZE(args)) {
++			err("%s: %s: too many arguments\n", __func__, argv[0]);
++			return -1;
++		}
++		args[n + 1] = (char *) argv[n];
++	}
++	args[n + 1] = NULL;
++	if (!n)
++		return -1;
++
++	warn(MULTIAP_SCRIPT " %s %s (%d more argument(s) not logged)\n",
++	     argv[0], n > 1 ? argv[1] : "", n > 2 ? n - 2 : 0);
++
++	if (pipe2(fd, O_CLOEXEC))
++		return -1;
++
++	pid = fork();
++	if (pid < 0) {
++		close(fd[0]);
++		close(fd[1]);
++		return -1;
++	}
++	if (pid == 0) {
++		/* async-signal-safe calls only: map-agent links pthreads.
++		 * dup2() onto itself keeps O_CLOEXEC: clear it then.
++		 */
++		if (fd[1] == STDOUT_FILENO) {
++			if (fcntl(fd[1], F_SETFD, 0) < 0)
++				_exit(127);
++		} else if (dup2(fd[1], STDOUT_FILENO) < 0) {
++			_exit(127);
++		}
++		execv(args[0], args);
++		_exit(127);
++	}
++	close(fd[1]);
++
++	/* read to EOF as pclose() would, keep the first 15 bytes */
++	for (;;) {
++		n = read(fd[0], &c, 1);
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n <= 0)
++			break;
++		if (len < sizeof(buf) - 1)
++			buf[len++] = c;
++	}
++	close(fd[0]);
++
++	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
++		;
+ 
+-	warn("/lib/wifi/multiap %s\n", arg);
+-	chrCmd(buf, sizeof(buf), "/lib/wifi/multiap %s", arg);
+ 	return atoi(buf);
+ }
+ 
+@@ -4351,21 +4462,26 @@
+ 			struct netif_ap *ap = NULL;
+ 
+ 			list_for_each_entry(ap, &re->aplist, list) {
+-				char cmd[512] = {};
+-
+ 				if (!ap->cfg)
+ 					continue;
+ 
++				/* tch-feed patch (platform script quoting): the
++				 * controller's SSID and key as single argv
++				 * entries, never through sh -c
++				 */
+ 				if (ap->reconfig_reason & AGENT_AP_RECONFIG_SSID) {
++					const char *argv[] = { "set_ap_ssid", ap->ifname, ap->cfg->ssid, NULL };
++
+ 					dbg("%s apconf reconfig ssid %s\n", ap->ifname, ap->cfg->ssid);
+-					snprintf(cmd, sizeof(cmd), "set_ap_ssid %s %s", ap->ifname, ap->cfg->ssid);
+-					agent_exec_platform_scripts(cmd);
++					agent_exec_platform_argv(argv);
+ 				}
+ 
+ 				if (ap->reconfig_reason & AGENT_AP_RECONFIG_PSK) {
+-					dbg("%s apconf reconfig psk %s\n", ap->ifname, ap->cfg->key);
+-					snprintf(cmd, sizeof(cmd), "set_ap_psk %s %s", ap->ifname, ap->cfg->key);
+-					agent_exec_platform_scripts(cmd);
++					const char *argv[] = { "set_ap_psk", ap->ifname, ap->cfg->key, NULL };
++
++					dbg("%s apconf reconfig psk (%zu characters, not logged)\n",
++					    ap->ifname, strlen(ap->cfg->key));
++					agent_exec_platform_argv(argv);
+ 				}
+ 
+ 				ap->reconfig_reason = 0;
+--- a/map-agent/src/agent.h
++++ b/map-agent/src/agent.h
+@@ -948,6 +948,7 @@
+ extern void run_agent(void *opts);
+ 
+ int agent_exec_platform_scripts(const char *arg);
++int agent_exec_platform_argv(const char *const argv[]);
+ struct node *agent_find_node(struct agent *c, uint8_t *almac);
+ struct node *agent_alloc_node(struct agent *a, uint8_t *almac);
+ struct node *agent_add_node(struct agent *a, uint8_t *almac);
+--- a/map-agent/src/agent_map.c
++++ b/map-agent/src/agent_map.c
+@@ -2843,8 +2843,8 @@
+ 				}
+ 
+ 				if (strcmp(ap->cfg->key, (char *) out.key)) {
+-					agnt_dbg(LOG_APCFG, "[%s, %s] apconf key different %s vs %s - RECONFIG_PSK\n", radio->name, ifname,
+-						(char *) out.key, ap->cfg->key);
++					/* tch-feed patch (key logging): no keys */
++					agnt_dbg(LOG_APCFG, "[%s, %s] apconf key different - RECONFIG_PSK\n", radio->name, ifname);
+ 					ap->reconfig_reason |= AGENT_AP_RECONFIG_PSK;
+ 				}
+ 
+--- a/map-agent/src/config.c
++++ b/map-agent/src/config.c
+@@ -995,7 +995,8 @@
+ 	agnt_dbg(LOG_APCFG, "  - SSID            : %s\n", ssid);
+ 	agnt_dbg(LOG_APCFG, "  - AUTH_TYPE       : 0x%04x\n", out->auth_type);
+ 	agnt_dbg(LOG_APCFG, "  - ENCRYPTION_TYPE : 0x%04x\n", out->enc_type);
+-	agnt_dbg(LOG_APCFG, "  - NETWORK_KEY     : %s\n", network_key);
++	/* tch-feed patch (key logging): the length only */
++	agnt_dbg(LOG_APCFG, "  - NETWORK_KEY     : (%zu characters, not logged)\n", strlen(network_key));
+ 	agnt_dbg(LOG_APCFG, "  - MAPIE_EXTENSION : 0x%02x\n", out->mapie);
+ 	agnt_dbg(LOG_APCFG, "  - BAND            : %s\n", band_str);
+ 	agnt_dbg(LOG_APCFG, "  - ENABLED        : %d\n", exts->enabled);
+@@ -1564,7 +1565,7 @@
+ 	dbg("Applying map-agent BSTA configuration:\n");
+ 	dbg("  - ID              : %d\n", id);
+ 	dbg("  - SSID            : %s\n", ssid);
+-	dbg("  - NETWORK_KEY     : %s\n", key);
++	dbg("  - NETWORK_KEY     : (%zu characters, not logged)\n", key ? strlen(key) : 0);
+ 
+ 	pkg = uci_load_pkg(&ctx, "mapagent");
+ 	if (!pkg)
+@@ -1619,7 +1620,7 @@
+ 	}
+ 
+ 	if (key && strlen(key)) {
+-		dbg("%s: setting value key:%s\n", __func__, key);
++		dbg("%s: setting value key (%zu characters, not logged)\n", __func__, strlen(key));
+ 		set_value(ctx, pkg, section, "key", key, UCI_TYPE_STRING);
+ 		strncpy((char *) bk->key, key, 64);
+ 		updated = true;
+@@ -1672,7 +1673,7 @@
+ 	warn("Applying map-agent MLD configuration:\n");
+ 	warn("  - ID              : %d\n", id);
+ 	warn("  - SSID            : %s\n", ssid);
+-	warn("  - NETWORK_KEY     : %s\n", key);
++	warn("  - NETWORK_KEY     : (%zu characters, not logged)\n", key ? strlen(key) : 0);
+ 	warn("  - TYPE            : %s\n", typestr);
+ 	warn("  - VLANID          : %d\n", vlanid);
+ 
+@@ -1725,7 +1726,7 @@
+ 	}
+ 
+ 	if (key && strlen(key)) {
+-		dbg("%s: setting value key:%s\n", __func__, key);
++		dbg("%s: setting value key (%zu characters, not logged)\n", __func__, strlen(key));
+ 		set_value(ctx, pkg, section, "key", key, UCI_TYPE_STRING);
+ 		strncpy((char *) mld->key, key, 64);
+ 	}
+@@ -1773,7 +1774,7 @@
+ 	warn("Applying wireless MLD configuration:\n");
+ 	warn("  - ID              : %d\n", id);
+ 	warn("  - SSID            : %s\n", ssid);
+-	warn("  - NETWORK_KEY     : %s\n", key);
++	warn("  - NETWORK_KEY     : (%zu characters, not logged)\n", key ? strlen(key) : 0);
+ 	warn("  - MODE            : %s\n", mode);
+ 
+ 
+@@ -1818,7 +1819,7 @@
+ 		set_value(ctx, pkg, section, "ssid", ssid, UCI_TYPE_STRING);
+ 	}
+ 	if (key && strlen(key)) {
+-		dbg("%s: setting value key:%s\n", __func__, key);
++		dbg("%s: setting value key (%zu characters, not logged)\n", __func__, strlen(key));
+ 		set_value(ctx, pkg, section, "key", key, UCI_TYPE_STRING);
+ 	}
+ 

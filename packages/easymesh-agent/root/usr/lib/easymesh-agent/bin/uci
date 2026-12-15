@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# uci for map-agent's PATH (easymesh-agent). map-agent's uci_reload_services("wireless") runs a bare
+# `uci commit wireless` before /lib/wifi/multiap wireless_reload (IOPSYS map-agent config.c; mapagent 1d38ce89 the function at 0x44930
+# holds both strings, disassembly). The CLI has no idea of the agent's own UCI directory, so on Homeware that commit would
+# write whatever is pending for the system's wireless in /tmp/.uci (a GUI or hand edit not yet applied) into
+# /etc/config/wireless. The agent commits its own view itself (libuci, $MULTIAP_CONFDIR), so the bare commit is
+# dropped here; every other uci command runs the stock binary unchanged.
+if [ "$#" = 2 ] && [ "$1" = commit ] && [ "$2" = wireless ]; then
+	logger -t multiap-tch "dropped map-agent's bare 'uci commit wireless' (system /tmp/.uci left as it is)"
+	exit 0
+fi
+exec /sbin/uci "$@"

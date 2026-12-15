@@ -1,0 +1,17 @@
+dropbearkey: keep the line format "Fingerprint: HASH VALUE".
+
+2019.78 printed "Fingerprint: sha1!! 18:da:...". Newer versions print "Fingerprint: SHA256:HRJN...", one word after the
+colon. The SSH page of the router's web interface (tch-gui-unhide, rpc.gui.ssh) reads the fingerprint as what follows
+the second word, and would show the last character only.
+
+--- a/src/dropbearkey.c
++++ b/src/dropbearkey.c
+@@ -429,7 +429,7 @@ static void printpubkey(sign_key * key, int keytype, const char * comment, int c
+ 	}
+ 
+ 	fp = sign_key_fingerprint(buf_getptr(buf, len), len);
+-	printf("Fingerprint: %s\n", fp);
++	printf("Fingerprint: sha256 %s\n", fp);
+ 
+ 	m_free(fp);
+ 	buf_free(buf);

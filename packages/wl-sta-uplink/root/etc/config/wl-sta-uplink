@@ -1,0 +1,38 @@
+# wl-sta-uplink: a Wi-Fi uplink on the 2.4 GHz radio through kmod-wl-sta (see /usr/share/doc/wl-sta-uplink/README).
+# Set the options, put the passphrase in secret_file (0600), then run `wl-sta-uplink apply`.
+config wl-sta-uplink 'main'
+	option enabled '0'
+	# the router's 2.4 GHz radio (the only one the module supports); the uplink AP must be on its channel
+	option radio 'wl0'
+	option ssid ''
+	# required: the module joins this BSSID only
+	option bssid ''
+	# WPA-PSK, or SAE (WPA3; the uplink AP must offer it)
+	option key_mgmt 'WPA-PSK'
+	option secret_file '/etc/wl-sta-uplink/psk'
+	# static IPv4 (group frames such as DHCP broadcasts are not received): address, mask, gateway, DNS
+	option ipaddr ''
+	option netmask '255.255.255.0'
+	option gateway ''
+	option dns ''
+	# backup: network.wlsta (static, metric below) in the wan zone, managed by `wl-sta-uplink apply`;
+	# manual: network and firewall are left to you
+	option uplink 'backup'
+	option metric '20'
+	# The settings below are commented out at their defaults, so a later version's default applies unless you set
+	# one (uci set wl-sta-uplink.main.NAME=VALUE; uci commit drops these comments).
+	# a unicast ping to the gateway (or to keepalive_host, an IPv4 address on the uplink that answers pings, for a
+	# gateway that does not) every N seconds while connected (0 = off); after this many in a row without an answer
+	# in 2 s, 10 more pings may be answered up to 30 s late; without one reply the link is restarted
+	# option keepalive '20'
+	# option keepalive_fails '3'
+	# option keepalive_host ''
+	# restart the link after N seconds without a connection (the supplicant keeps retrying until then)
+	# option restart_after '300'
+	# an uplink AP that is simply gone is searched for instead (status "searching"); after N seconds of that the
+	# module is loaded again without counting a failure, in case the module is what hears nothing (0 = never)
+	# option search_reload '1800'
+	# the rate of the data frames the router sends to the uplink AP, in Mbit/s (1 2 5.5 11 6 9 12 18 24 36 48 54);
+	# a frame the AP does not acknowledge is sent again at 6 and then 1 Mbit/s. 0 = always the lowest basic rate
+	# (1 Mbit/s), which limits the upload to about 1 Mbit/s and takes far more of the radio's time
+	# option tx_rate '24'

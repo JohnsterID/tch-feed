@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+"""Offline test of the easymesh-agent traffic-separation apply (r2-ts-wired: /usr/lib/easymesh-agent/ts.sh +
+ts-plan.lua, wired in by /lib/wifi/multiap's `ts` dispatch) in a stock 20.3.c MR21.1 root: the stock BusyBox ash, uci
+and Lua under qemu-arm (tests/pkgroot.py), with recorders for bcmswconfig/mdkshell (switch state per unit, as the stock
+bcmswconfig acts), ebtables (stateful, one stock FORWARD rule seeded),
+the init scripts and apply-rollback (the real helper's static `check` of every batch, then uci batch + commit +
+the reload lines). One scenario runs the real apply-rollback.sh end to end (start, status, cancel).
+
+Checks: the gate (ts_wired 0 = the old log line); map-agent's call shapes; the UCI each action produces on a
+gateway and a satellite, against what the tch-gui-unhide VLAN helper writes for the same VLAN (its Lua run against a
+uci-backed stand-in for Transformer); idempotence (a repeated burst applies nothing); keep none / cleanup giving the
+pre-TS files byte for byte, with the SF2 unit 1 out of VLAN mode (the bcmsw_ext trap); refusals (bad input, no
+backhaul port, GUI VLANs on, overlapping subnet, pending changes, a failed reload check); ebtables in our own chain
+only; the debounced detached applier (one transaction for a burst); stock sh -n and Lua parsing.
+The GUI comparison needs tch-gui-unhide's src/common/lan/www/lua/ethernet-vlan_helper.lua (--gui-helper, or
+TGU_VLAN_HELPER in the environment); without it that one check is skipped with a note.
+Usage: ts_wired.py --rootfs ROOTFS [--pkg packages/easymesh-agent] [--gui-helper FILE]   (run.py calls run())
+"""
+import argparse, os, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import pkgroot
+
+REPO = pkgroot.REPO
+PKGS4 = ("network", "firewall", "dhcp", "wireless")
+# tch-gui-unhide's VLAN helper (src/common/lan/www/lua/ethernet-vlan_helper.lua), for the GUI comparison
+GUI_HELPER = os.environ.get("TGU_VLAN_HELPER", "")
+
+# a stock-shaped DJA0231 MR21.1 network config (board.d/02_network + uci-defaults tch_0020/0030; a DJA0231's
+# 9dbe9487 file without its PPP defaults)
+NETWORK = """config interface 'loopback'
+	option ifname 'lo'
+	option proto 'static'
+	option ipaddr '127.0.0.1'
+	option netmask '255.0.0.0'
+
+config globals 'globals'
+	option default_ps '0'
+
+config interface 'lan'
+	option type 'bridge'
+	option ifname 'eth0 eth1 eth2 eth3'
+	option proto 'static'
+	option netmask '255.255.255.0'
+	option ip6assign '64'
+	option ip6hint '0'
+	option force_link '1'
+	option rpfilter '1'
+	list pppoerelay ''
+	option ipaddr '192.168.0.1'
+
+config switch
+	option name 'bcmsw'
+	option reset '1'
+	option enable_vlan '0'
+
+config interface 'Guest1'
+	option proto 'static'
+	option ip6assign '64'
+	option ip6hint '1'
+	option netmask '255.255.255.128'
+	option ipaddr '192.168.2.126'
+	option ifname 'wl0_1'
+	option force_link '1'
+	option rpfilter '1'
+
+config interface 'Guest1_5GHz'
+	option proto 'static'
+	option ip6assign '64'
+	option ip6hint '2'
+	option netmask '255.255.255.128'
+	option ipaddr '192.168.2.254'
+	option ifname 'wl1_1'
+	option force_link '1'
+	option rpfilter '1'
+
+config interface 'wan6'
+	option proto 'dhcpv6'
+	option ifname 'eth4'
+
+config interface 'wan'
+	option proto 'dhcp'
+	option metric '1'
+	option ifname 'eth4'
+"""
+
+FAKE_LOGGER = '#!/bin/sh\nshift 2 2>/dev/null\necho "$*" >> /tmp/w/log\n'
+
+# switch state per unit in /tmp/w/sw.state ("UNIT enable|disable"), commands in /tmp/w/sw.log
+SWSTATE = r"""setst() { grep -v "^$1 " /tmp/w/sw.state 2>/dev/null > /tmp/w/sw.state.n; echo "$1 $2" >> /tmp/w/sw.state.n; mv /tmp/w/sw.state.n /tmp/w/sw.state; }
+"""
+FAKE_BCMSWCONFIG = "#!/bin/sh\n# recorder for the stock bcmswconfig (disassembly: reset reaches unit 0 only; load skips anonymous switch sections)\n" + SWSTATE + r"""
+case "$1" in
+reset) echo "reset" >> /tmp/w/sw.log; setst 0 disable ;;
+load)
+	for s in $(uci -q show network | sed -n 's/^network\.\([A-Za-z0-9_]*\)=switch$/\1/p'); do
+		t=$(uci -q get network.$s.type) || t=$s
+		[ "$t" = bcmsw ] || continue
+		u=$(uci -q get network.$s.unit) || u=0
+		if [ "$(uci -q get network.$s.enable_vlan)" = 1 ]; then m=enable; else m=disable; fi
+		echo "$u:switch vlan $m" >> /tmp/w/sw.log; setst $u $m
+		for v in $(uci -q show network | sed -n 's/^network\.\([^=]*\)=switch_vlan$/\1/p'); do
+			[ "$(uci -q get network.$v.device)" = "$s" ] || continue
+			echo "$u:vlan $(uci -q get network.$v.vlan) $(uci -q get network.$v.ports)" >> /tmp/w/sw.log
+		done
+	done ;;
+esac
+exit 0
+"""
+FAKE_MDKSHELL = "#!/bin/sh\n" + SWSTATE + r"""echo "mdkshell $*" >> /tmp/w/sw.log
+case "$*" in *:switch\ vlan\ disable) setst "${1%%:*}" disable ;; esac
+exit 0
+"""
+FAKE_INIT = r"""#!/bin/sh
+echo "%s $1" >> /tmp/w/init.log
+[ "%s" = network ] && [ "$1" = reload ] && { /usr/bin/bcmswconfig reset; /usr/bin/bcmswconfig load network; }
+exit 0
+"""
+# stateful filter-table chains in /tmp/w/eb/<chain>; every call in /tmp/w/eb.log
+FAKE_EBTABLES = r"""#!/bin/sh
+d=/tmp/w/eb; mkdir -p $d; echo "$*" >> /tmp/w/eb.log
+[ "$1" = -t ] && shift 2
+op=$1; ch=$2; shift 2; f=$d/$ch
+case $op in
+-N) [ -f $f ] && { echo "Chain $ch already exists." >&2; exit 255; }; : > $f ;;
+-X) [ -f $f ] || exit 255; grep -q -- "-j $ch\$" $d/* && { echo "chain $ch is referenced" >&2; exit 255; }; rm $f ;;
+-F) [ -f $f ] || exit 255; : > $f ;;
+-L) [ -f $f ] || exit 255; cat $f ;;
+-A) [ -f $f ] || exit 255; echo "$*" >> $f ;;
+-I) [ -f $f ] || exit 255; case "$1" in [0-9]*) shift ;; esac; { echo "$*"; cat $f; } > $f.n; mv $f.n $f ;;
+-D) [ -f $f ] || exit 255; n=$(grep -n -x -F -- "$*" $f | head -1 | cut -d: -f1); [ -n "$n" ] || exit 255; sed -i "${n}d" $f ;;
+esac
+exit 0
+"""
+# Flow Cache control: every call in /tmp/w/fc.log
+FAKE_FCCTL = r"""#!/bin/sh
+echo "$*" >> /tmp/w/fc.log
+exit 0
+"""
+# iptables/ip6tables recorder: user chains of the filter table in /tmp/w/ipt.<name> as `-N <chain>` lines (seeded
+# by the test); -S lists them, -X deletes one (fails when it is absent), everything else is only logged
+FAKE_IPT = r"""#!/bin/sh
+n=${0##*/}; f=/tmp/w/ipt.$n
+echo "$n $*" >> /tmp/w/ipt.log
+[ "$1" = -t ] && { tab=$2; shift 2; } || tab=filter
+[ "$tab" = filter ] || exit 0
+case "$1" in
+-S) [ -f "$f" ] && cat "$f"; exit 0 ;;
+-X) grep -qx -- "-N $2" "$f" 2>/dev/null || exit 1
+    grep -vx -- "-N $2" "$f" > "$f.n"; mv "$f.n" "$f" ;;
+esac
+exit 0
+"""
+# apply-rollback stand-in: the real helper's static checks, then the batch, commits and reload lines at once
+FAKE_AR = r"""#!/bin/sh
+A=/tmp/w/ar; mkdir -p $A
+REAL=/usr/lib/easymesh-agent/apply-rollback.sh
+case "$1" in
+start)
+	shift; c=""; I=""
+	while getopts i:p:b:r:t:c:I: o; do case $o in i) id=$OPTARG ;; p) pk=$OPTARG ;; b) b=$OPTARG ;; r) r=$OPTARG ;;
+		t) t=$OPTARG ;; c) c=$OPTARG ;; I) I=$OPTARG ;; esac; done
+	echo "start pkgs=[$pk] t=$t c=$c I=$I" >> $A/calls
+	out=$($REAL check "$b" "$r" $pk 2>&1) || { echo "$out"; echo "state=invalid"; echo "check-failed $out" >> $A/calls; exit 2; }
+	mkdir -p $A/$id; cp $b $A/$id/batch; cp $r $A/$id/reload; echo "$pk" > $A/$id/pkgs; cat $b >> $A/batches
+	for p in $pk; do cp /etc/config/$p $A/$id/$p.bak; done
+	uci batch < $b 2> $A/$id/uci.err
+	if [ -s $A/$id/uci.err ]; then for p in $pk; do uci revert $p; done; echo failed_batch > $A/$id/state
+		echo "state=failed_batch"; echo "uci-error $(cat $A/$id/uci.err)" >> $A/calls; exit 4; fi
+	for p in $pk; do uci commit $p; done
+	while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $r
+	if [ -f /tmp/w/ar-fail ]; then
+		for p in $pk; do cp $A/$id/$p.bak /etc/config/$p; done
+		while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $r
+		echo failed_route_check > $A/$id/state
+	else echo reloaded > $A/$id/state; fi
+	echo "id=$id"; echo "state=armed"; echo "token=tok-$id"; exit 0 ;;
+status) echo "id=$2"; echo "state=$(cat $A/$2/state)" ;;
+cancel) [ "$3" = "tok-$2" ] || exit 2; echo confirmed > $A/$2/state; echo "cancel" >> $A/calls; echo "state=confirmed" ;;
+rollback-now)
+	for p in $(cat $A/$2/pkgs); do cp $A/$2/$p.bak /etc/config/$p; done
+	while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $A/$2/reload
+	echo rolled_back > $A/$2/state; echo "rollback-now" >> $A/calls; echo "state=rolled_back" ;;
+esac
+"""
+
+# a uci-backed stand-in for Transformer's uci.* mapping (datamodel) and the GUI's helper modules, to run the
+# tch-gui-unhide VLAN helper's add_switch / add_vlan / fix_ifnames as its pages do
+GUI_FAKES = {
+    "datamodel.lua": r"""
+local uci = require("uci")
+local c = uci.cursor()
+local M = {}
+local function split(p)
+  local cfg, typ, sec, opt = p:match("^uci%.([^%.]+)%.([^%.]+)%.@([^%.]+)%.?(.*)$")
+  return cfg, typ, sec, opt
+end
+function M.get(...)
+  local r = {}
+  for i, p in ipairs({ ... }) do
+    local v
+    local rcfg, rsec = p:match("^rpc%.network%.interface%.@([^%.]+)%.type$"), nil
+    if rcfg then
+      local s = c:get_all("network", rcfg)
+      v = s and ((rcfg:match("^wan") or rcfg == "wwan") and "wan" or (rcfg == "loopback" and "local" or "lan"))
+    else
+      local cfg, typ, sec, opt = split(p)
+      if cfg and opt ~= "" then
+        local x = c:get(cfg, sec, opt)
+        if type(x) == "table" then x = table.concat(x, " ") end
+        -- Transformer gives "" for an unset option of an existing section
+        if x == nil and c:get(cfg, sec) then x = "" end
+        v = x
+      elseif cfg then v = c:get(cfg, sec) and "" or nil end
+    end
+    if v == nil then return nil end
+    r[i] = { value = v }
+  end
+  return r
+end
+function M.getPN(p, _)
+  local cfg, typ, sec = p:match("^uci%.([^%.]+)%.([^%.]+)%.@([^%.]+)%.$")
+  if cfg then return c:get(cfg, sec) and { { path = p } } or nil end
+  cfg, typ = p:match("^uci%.([^%.]+)%.([^%.]+)%.$")
+  local r = {}
+  c:foreach(cfg, typ, function(s) r[#r + 1] = { path = ("uci.%s.%s.@%s."):format(cfg, typ, s[".name"]) } end)
+  return r
+end
+function M.set(p, v)
+  if type(p) == "table" then for k, x in pairs(p) do M.set(k, x) end return true end
+  local cfg, typ, sec, opt = split(p)
+  if opt == "_key" then return true end
+  if v == "" then c:delete(cfg, sec, opt) else c:set(cfg, sec, opt, v) end
+  return true
+end
+function M.add(p, name)
+  local cfg, typ = p:match("^uci%.([^%.]+)%.([^%.]+)%.$")
+  if name then c:set(cfg, name, typ); return name end
+  return c:add(cfg, typ)
+end
+function M.apply() c:commit("network"); c = uci.cursor() end
+return M
+""",
+    "proxy_helper.lua": 'local p = require("datamodel")\nreturn { set = function(a, b) return p.set(a, b) end, '
+                        'add = function(a) return p.add(a) end }\n',
+    "split.lua": 'return { split = function(s, sep) local t = {} for w in (s .. sep):gmatch("(.-)" .. sep) do '
+                 'if w ~= "" then t[#t + 1] = w end end return t end }\n',
+    "web/content_helper.lua": "return { getMatchedContent = function() return {} end, getExactContent = function() end }\n",
+    "web/uimessage_helper.lua": "return { pushMessage = function() end }\n",
+    "tch/logger.lua": "return { new = function() return { notice = function() end, error = function() end } end }\n",
+}
+GUI_RUN = r"""
+string.untaint = string.untaint or function(s) return s end
+T = function(s) return s end
+local h = dofile("/tmp/w/gui/ethernet-vlan_helper.lua")
+local proxy = require("datamodel")
+-- the VLAN page: "Enable VLANs" (add_switch, then fix_ifnames), then a new VLAN 20 with port 3 tagged (onAdd)
+h.add_switch("0")
+h.fix_ifnames({ { value = "0" } }, "1")
+local key = proxy.add("uci.network.switch_vlan.")
+h.onAdd()(nil, { vlan = "20", p3 = "t" })
+"""
+
+
+def run(rootfs, pkg, rep, gui_helper=None):
+    p = pkgroot.Root(rootfs)
+    try:
+        _run(p, pkg, rep, gui_helper or GUI_HELPER)
+    finally:
+        if os.environ.get("TS_WIRED_KEEP"):   # debugging: keep the root and print where it is
+            print("kept root: " + p.base)
+        else:
+            p.close()
+
+
+def _run(p, pkg, rep, gui_helper):
+    subprocess.run(["cp", "-a", os.path.join(pkg, "root") + "/.", p.root], check=True)
+    bindir = os.path.join(p.work, "bin")
+    os.makedirs(bindir)
+    for name, text, mode in (("logger", FAKE_LOGGER, 0o755), ("ebtables", FAKE_EBTABLES, 0o755), ("fake-ar", FAKE_AR, 0o755),
+                             ("fcctl", FAKE_FCCTL, 0o755),
+                             ("iptables", FAKE_IPT, 0o755), ("ip6tables", FAKE_IPT, 0o755)):
+        open(os.path.join(bindir, name), "w").write(text)
+        os.chmod(os.path.join(bindir, name), mode)
+    for rel, text in (("usr/bin/bcmswconfig", FAKE_BCMSWCONFIG), ("usr/bin/mdkshell", FAKE_MDKSHELL)):
+        os.remove(p.path(rel))
+        open(p.path(rel), "w").write(text)
+        os.chmod(p.path(rel), 0o755)
+    for svc in ("network", "firewall", "dnsmasq", "hostapd"):
+        os.remove(p.path("etc/init.d/" + svc))
+        open(p.path("etc/init.d/" + svc), "w").write(FAKE_INIT % (svc, svc))
+        os.chmod(p.path("etc/init.d/" + svc), 0o755)
+    open(p.path("etc/config/network"), "w").write(NETWORK)
+    pre = {c: open(p.path("etc/config/" + c), "rb").read() for c in PKGS4}
+    w = lambda n: os.path.join(p.work, n)
+
+    def rd(n):
+        return open(w(n)).read() if os.path.exists(w(n)) else ""
+
+    def files_equal_pre():
+        return [c for c in PKGS4 if open(p.path("etc/config/" + c), "rb").read() != pre[c]]
+
+    # the AL bridge, and the netdevs whose Flow Cache flows ts.sh flushes (it skips names absent from sysfs)
+    SYS = ["--tmpfs", "/sys", "--dir", "/sys/class/net/br-lan", "--dir", "/sys/class/net/wl1_1",
+           "--dir", "/sys/class/net/eth3.20"]
+    ENV = ("export PATH=/tmp/w/bin:$PATH EASYMESH_TS_SYNC=1 EASYMESH_TS_AR=/tmp/w/bin/fake-ar "
+           "EASYMESH_TS_EBTABLES=/tmp/w/bin/ebtables EASYMESH_TS_FCCTL=/tmp/w/bin/fcctl "
+           "EASYMESH_TS_IPTABLES=/tmp/w/bin/iptables EASYMESH_TS_IP6TABLES=/tmp/w/bin/ip6tables PRIMARY_VID=1; ")
+    M = "/lib/wifi/multiap ts "
+    TS = "/usr/lib/easymesh-agent/ts.sh "
+
+    def sh(script, extra=SYS, env=ENV, timeout=300):
+        return p.sh(env + script, extra=extra, timeout=timeout)
+
+    def reset_logs():
+        for n in ("log", "sw.log", "init.log", "eb.log", "fc.log"):
+            if os.path.exists(w(n)):
+                os.remove(w(n))
+
+    def cfg(settings):
+        rc, o = sh("for c in easymesh_agent; do :; done; " + "; ".join("uci set easymesh_agent.main.%s" % s for s in settings)
+                   + "; uci commit easymesh_agent")
+        return o
+
+    def ts_show():
+        rc, o = sh("for c in network firewall dhcp wireless; do uci -q show $c; done | "
+                   "grep -E '^(network|firewall|dhcp)\\.(ts_|bcmsw_ext)|^network\\.lan\\.ifname|^network\\.Guest1(_5GHz)?\\.ifname"
+                   "|^wireless\\.wl1_1\\.network|^wireless\\.wl0\\.network|^dhcp\\.(guest|main)\\.interface'")
+        return o
+
+    BURST = (M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; "
+             + M + "isolate_ap del 1 1 2 wl0; " + M + "isolate_wds_to_ap del wl0 wds+; " + M + "isolate_ap add 1 20 5 wl1_1; "
+             + M + "isolate_wds_to_mapports add wds+; " + M + "isolate_cross_wds add wds+ wds+")
+    # the ebtables seed: a rule another package owns in the stock FORWARD chain
+    os.makedirs(w("eb"))
+    open(w("eb/FORWARD"), "w").write("-p 0x888e -j DROP\n")
+    if os.environ.get("TS_WIRED_SETUP_ONLY"):
+        return
+
+    # --- syntax with the stock BusyBox and Lua; no applets the 20.3.c BusyBox lacks
+    rc, o = p.sh("sh -n /usr/lib/easymesh-agent/ts.sh && sh -n /lib/wifi/multiap && "
+                 "lua -e 'assert(loadfile(\"/usr/lib/easymesh-agent/ts-plan.lua\"))' && echo PARSE-OK")
+    rep.check("ts: stock sh -n ts.sh and multiap, stock Lua parses ts-plan.lua", "PARSE-OK" in o, o)
+    code = [l.split("#")[0] for l in open(os.path.join(pkg, "root/usr/lib/easymesh-agent/ts.sh")).read().splitlines()]
+    bad = [a for a in ("diff", "paste", "pkill", "setsid", "stat", "usleep", "uci -t") for l in code
+           if (" %s " % a) in (" " + l.replace("(", " ").replace("|", " ") + " ")]
+    rep.check("ts: ts.sh uses none of diff/paste/pkill/setsid/stat/usleep (absent on 20.3.c)", not bad, str(bad))
+    rep.check("ts: ts.sh never flushes a chain other than its own",
+              all("-F" not in l or '"$CHAIN"' in l for l in code if "$EB" in l))
+
+    # --- the gate: off by default -> the old log line, no state
+    reset_logs()
+    rc, o = sh(M + "create 1; echo rc=$?; ls /etc/easymesh-agent/ts 2>&1")
+    rep.check("ts gate: ts_wired 0 (default): logged as before, rc 0, no state",
+              "rc=0" in o and "No such file" in o and "ts create 1 (traffic separation not supported on Homeware yet)" in rd("log"),
+              o + rd("log"))
+    cfg(["ts_wired=1"])
+    reset_logs()
+    rc, o = sh("MULTIAP_TS=/nonexistent " + M + "create 1; echo rc=$?")
+    rep.check("ts gate: helper missing: the old log line", "rc=0" in o and "not supported" in rd("log"), o + rd("log"))
+
+    # --- refusals of bad input (no state is made)
+    reset_logs()
+    bad_calls = ["create 0", "create 4095", "create abc", "create 01", "create", "keep", "keep 1 x", "keep none 1",
+                 "isolate_ap add 1 20 6 wl1_1", "isolate_ap add 1 20 5 wl9", "isolate_ap add 1 20 5 'wl1_1;x'",
+                 "isolate_ap add 1 20 2 wl1_1", "isolate_ap mod 1 20 5 wl1_1", "isolate_ap add 1 0 5 wl1_1", "bogus"]
+    outs = []
+    for c in bad_calls:
+        rc, o = sh(TS + c + "; echo rc=$?")
+        outs.append((c, o.strip().splitlines()[-1] if o.strip() else ""))
+    rep.check("ts refusals: bad VIDs (0, 4095, abc, 01, none), bad keep, band 6, unknown/odd BSS names, band mismatch, "
+              "bad action, unknown command: rc 2 each", all(x == "rc=2" for _, x in outs), str(outs))
+    rc, o = sh("unset PRIMARY_VID; " + TS + "create 20; echo rc=$?; ls /etc/easymesh-agent/ts 2>&1")
+    rep.check("ts refusals: create without map-agent's PRIMARY_VID: rc 2, no state", "rc=2" in o and "No such file" in o, o)
+    rc, o = sh(TS + "keep none; echo rc=$?; " + TS + "isolate_ap add 1 20 5 wl1_1; echo rc=$?; ls /etc/easymesh-agent/ts 2>&1")
+    rep.check("ts: keep none / isolate_ap with no TS state: rc 0, nothing made", o.count("rc=0") == 2 and "No such file" in o, o)
+    rep.check("ts refusals left the four configs untouched", not files_equal_pre(), str(files_equal_pre()))
+    rc, o = sh(TS + "create 1; " + TS + "create 20; " + TS + "keep 1 20; echo rc=$?; " + TS + "teardown")
+    rep.check("ts: keep that removes nothing returns 0 to map-agent (was 1, seen on a DJA0231)", "rc=0" in o and not files_equal_pre(), o)
+
+    # --- no backhaul port configured: refused at apply time, nothing changed, state kept for a retry
+    reset_logs()
+    rc, o = sh(BURST + "; " + TS + "status")
+    rep.check("ts refused: no ts_backhaul_ports -> 'refused', configs unchanged",
+              "refused ts_backhaul_ports is empty" in o and not files_equal_pre() and not rd("ar/calls"), o + rd("log"))
+    sh(TS + "teardown")
+    rep.check("ts teardown after a refusal: state gone, configs unchanged",
+              not os.path.exists(p.path("etc/easymesh-agent/ts")) and not files_equal_pre())
+    for bad, why in (("eth4", "is not eth0..eth3"), ("eth9", "is not eth0..eth3"), ("lan1", "is not eth0..eth3")):
+        cfg(["ts_backhaul_ports=" + bad])
+        rc, o = sh(BURST + "; " + TS + "status; " + TS + "teardown")
+        rep.check("ts refused: ts_backhaul_ports %s" % bad, why in o and not files_equal_pre(), o)
+    rc, o = sh("uci set network.lan.ifname='eth0 eth1 eth2'; uci commit network; uci set easymesh_agent.main.ts_backhaul_ports=eth3; "
+               "uci commit easymesh_agent; " + BURST + "; " + TS + "status; " + TS + "teardown")
+    rep.check("ts refused: backhaul port not in the LAN bridge", "is not in network.lan.ifname" in o, o)
+    open(p.path("etc/config/network"), "w").write(NETWORK)
+
+    # --- GUI VLANs already on / leftover GUI switch_vlan sections: refused (TS doesn't merge with them)
+    for label, batch, want in (
+            ("VLAN mode on", "set network.bcmsw_ext=switch\nset network.bcmsw_ext.type=bcmsw\nset network.bcmsw_ext.unit=1\n"
+             "set network.bcmsw_ext.enable_vlan=1\n", "VLAN mode is already on"),
+            ("GUI switch_vlan left over", "set network.bcmsw_ext=switch\nset network.bcmsw_ext.type=bcmsw\n"
+             "set network.bcmsw_ext.enable_vlan=0\nadd network switch_vlan\nset network.@switch_vlan[-1].device=bcmsw_ext\n"
+             "set network.@switch_vlan[-1].vlan=10\nset network.@switch_vlan[-1].ports='1t 8t'\n", "GUI switch_vlan")):
+        open(w("b.uci"), "w").write(batch)
+        rc, o = sh("uci batch < /tmp/w/b.uci; uci commit network; cp /etc/config/network /tmp/w/net.gui; " + BURST + "; "
+                   + TS + "status; " + TS + "teardown; cmp /etc/config/network /tmp/w/net.gui && echo net-same")
+        rep.check("ts refused: %s; network left as the GUI had it" % label, want in o and "net-same" in o, o)
+        open(p.path("etc/config/network"), "w").write(NETWORK)
+
+    # --- the other writer of the switch model: a segments section (here a bond0-only segment, no switch_vlan for the
+    # GUI check to see) and lag enabled (its bond members leave br-lan): both refused, network/lag left as they were
+    for label, batch, want in (
+            ("a segments interface", "set network.seg_iot=interface\nset network.seg_iot.proto=static\n"
+             "set network.seg_iot.ipaddr=192.168.20.1\nset network.seg_iot.netmask=255.255.255.0\n",
+             "segments sections (network.seg_iot) exist"),
+            ("lag enabled", "set lag.global=lag\nset lag.global.enabled=1\n", "lag is enabled")):
+        open(w("b.uci"), "w").write(batch)
+        rc, o = sh("touch /etc/config/lag; uci batch < /tmp/w/b.uci; uci commit; cp /etc/config/network /tmp/w/net.gui; "
+                   + BURST + "; " + TS + "status; " + TS + "teardown; cmp /etc/config/network /tmp/w/net.gui && echo net-same; "
+                   "rm -f /etc/config/lag")
+        rep.check("ts refused: %s; network left as it was" % label, want in o and "net-same" in o, o)
+        open(p.path("etc/config/network"), "w").write(NETWORK)
+
+    # --- an overlapping gateway subnet (192.168.2.1/24 over the stock guest /25s)
+    rc, o = sh("uci set easymesh_agent.main.ts_gw_net=192.168; uci commit easymesh_agent; " + BURST.replace("20", "2") + "; "
+               + TS + "status; " + TS + "teardown; uci set easymesh_agent.main.ts_gw_net=10.0; uci commit easymesh_agent")
+    rep.check("ts refused: gateway subnet 192.168.2.1/24 overlaps Guest1 192.168.2.126/25",
+              "overlaps network.Guest1 192.168.2.126/25" in o and not files_equal_pre(), o)
+    # pending (uncommitted) changes in a package the batch touches
+    rc, o = sh("uci set firewall.@defaults[0].syn_flood=0; " + BURST + "; " + TS + "status; uci revert firewall; " + TS + "teardown")
+    rep.check("ts refused: uncommitted firewall changes pending", "uncommitted changes are pending for firewall" in o
+              and not files_equal_pre(), o)
+
+    # --- gateway: the burst map-agent sends
+    reset_logs()
+    rc, o = sh(BURST + "; " + TS + "status")
+    show = ts_show()
+    want_net = """network.lan.ifname='eth0.1 eth1.1 eth2.1 eth3.1'
+network.Guest1.ifname='wl0_1'
+network.bcmsw_ext=switch
+network.bcmsw_ext.name='bcmsw_ext'
+network.bcmsw_ext.reset='1'
+network.bcmsw_ext.enable_vlan='1'
+network.bcmsw_ext.jumbo='0'
+network.bcmsw_ext.qosimppauseenable='0'
+network.bcmsw_ext.type='bcmsw'
+network.bcmsw_ext.unit='1'
+network.ts_sw_1=switch_vlan
+network.ts_sw_1.device='bcmsw_ext'
+network.ts_sw_1.vlan='1'
+network.ts_sw_1.ports='0* 1* 2* 3* 8t'
+network.ts_sw_20=switch_vlan
+network.ts_sw_20.device='bcmsw_ext'
+network.ts_sw_20.vlan='20'
+network.ts_sw_20.ports='3t 8t'
+network.ts_20=interface
+network.ts_20.type='bridge'
+network.ts_20.ifname='eth3.20'
+network.ts_20.proto='static'
+network.ts_20.ipaddr='10.0.20.1'
+network.ts_20.netmask='255.255.255.0'
+network.ts_20.force_link='1'"""
+    open(w("gw-show.txt"), "w").write(show)
+    rep.check("ts gateway: network: bcmsw_ext as the GUI's add_switch, VLAN 1 untagged on every LAN port, VLAN 20 "
+              "tagged on eth3, lan on ethN.1, bridge ts_20 = eth3.20 at 10.0.20.1/24; wl1_1 left Guest1_5GHz's ifname",
+              "\n".join(l for l in show.splitlines() if l.startswith("network.")) == want_net, show)
+    rep.check("ts gateway: wireless.wl1_1.network ts_20 (the stock GUI's uci.wireless.wifi-iface.@<if>.network), wl0 "
+              "stays lan", "wireless.wl1_1.network='ts_20'" in show and "wireless.wl0.network='lan'" in show, show)
+    rep.check("ts gateway: firewall zone ts_20 (input DROP, forward REJECT) -> wan, DHCP/DNS/ICMP rules, the lan -> "
+              "gateway-address drop, no lan <-> ts_20 forward drops (they shadowed Firewall Rules exceptions)",
+              all(x in show for x in ("firewall.ts_20=zone", "firewall.ts_20.network='ts_20'", "firewall.ts_20.input='DROP'",
+                                      "firewall.ts_20.forward='REJECT'", "firewall.ts_20_fwd.dest='wan'",
+                                      "firewall.ts_20_dhcp.dest_port='67'", "firewall.ts_20_dns.proto='tcp udp'",
+                                      "firewall.ts_20_icmp.dest_ip='10.0.20.1'", "firewall.ts_lan_drop_20_gw.dest_ip='10.0.20.1'"))
+              and "firewall.ts_20_drop_lan" not in show and "firewall.ts_lan_drop_20=" not in show
+              and "firewall.ts_lan_drop_20." not in show, show)
+    rep.check("ts gateway: dhcp pool ts_20 on the guest dnsmasq instance, ts_20 on its interface list",
+              "dhcp.ts_20.instance='guest'" in show and "dhcp.ts_20.interface='ts_20'" in show
+              and "dhcp.guest.interface='Guest1' 'Guest1_5GHz' 'ts_20'" in show and "dhcp.main.interface='lan'" in show, show)
+    calls = rd("ar/calls")
+    rep.check("ts gateway: applied through apply-rollback (its static check passed): network firewall dhcp at the reload, "
+              "then network wireless for the isolate_ap that followed (SYNC mode: two transactions), both confirmed",
+              calls.count("start pkgs=[network firewall dhcp] ") == 1 and calls.count("start pkgs=[network wireless] ") == 1
+              and calls.count("cancel") == 2
+              and "check-failed" not in calls and "uci-error" not in calls, calls)
+    rep.check("ts gateway: reload lines as Transformer's commitapply (network, hostapd, firewall, dnsmasq)",
+              "network reload\nhostapd reload\nfirewall reload\ndnsmasq reload" in rd("init.log"), rd("init.log"))
+    rep.check("ts gateway: bcmswconfig load put unit 1 in VLAN mode with VLANs 1 and 20",
+              "1:switch vlan enable" in rd("sw.log") and "1:vlan 1 0* 1* 2* 3* 8t" in rd("sw.log")
+              and "1:vlan 20 3t 8t" in rd("sw.log") and "1 enable" in rd("sw.state"), rd("sw.log"))
+    eb = rd("eb/EM_TS")
+    rep.check("ts gateway: guest isolation in our own EM_TS chain (wl1_1 <-> eth3.20), one jump at the top of FORWARD, the "
+              "stock rule kept", eb == "-i wl1_1 -o eth3.20 -j DROP\n-i eth3.20 -o wl1_1 -j DROP\n"
+              and rd("eb/FORWARD") == "-j EM_TS\n-p 0x888e -j DROP\n", eb + rd("eb/FORWARD"))
+    rep.check("ts gateway: Flow Cache flows of the isolated BSS and its backhaul port flushed after the rules (on a DJA0231 "
+              "a busy flow learned before them bypassed EM_TS)",
+              "flush --if wl1_1" in rd("fc.log") and "flush --if eth3.20" in rd("fc.log"), rd("fc.log"))
+    rep.check("ts: Wi-Fi backhaul calls logged as no-ops", "isolate_wds_to_ap del wl0 wds+ (Wi-Fi backhaul isolation: not implemented"
+              in rd("log") and "isolate_cross_wds add wds+ wds+ (Wi-Fi" in rd("log"), rd("log"))
+    rep.check("ts: state on flash with the pre-TS snapshot (SHA256SUMS), last apply confirmed",
+              "confirmed" in o and os.path.isfile(p.path("etc/easymesh-agent/ts/pre/SHA256SUMS")), o)
+    gw_files = {c: open(p.path("etc/config/" + c), "rb").read() for c in PKGS4}
+
+    # --- idempotent: the same burst again applies nothing
+    rc, o = sh(BURST + "; " + TS + "status")
+    rep.check("ts idempotent: a repeated burst: no new transaction, 'unchanged', files byte-identical",
+              rd("ar/calls") == calls and "--- last\nunchanged" in o
+              and all(open(p.path("etc/config/" + c), "rb").read() == gw_files[c] for c in PKGS4), o + rd("ar/calls"))
+    rep.check("ts idempotent: EM_TS rebuilt, still one jump", rd("eb/EM_TS") == eb
+              and rd("eb/FORWARD") == "-j EM_TS\n-p 0x888e -j DROP\n", rd("eb/FORWARD"))
+    rc, o = sh(TS + "plan")
+    rep.check("ts plan: empty batch once applied", "changes 0" in o and "--- batch\n--- reload" in o, o)
+    # an older plan's lan <-> ts_20 forward drops (before 10 Nov 2026) are owned sections: the next plan deletes them
+    rc, o = sh("uci set firewall.ts_20_drop_lan=rule; uci set firewall.ts_20_drop_lan.src=ts_20; "
+               "uci set firewall.ts_20_drop_lan.dest=lan; uci set firewall.ts_20_drop_lan.target=DROP; "
+               "uci set firewall.ts_lan_drop_20=rule; uci set firewall.ts_lan_drop_20.src=lan; "
+               "uci set firewall.ts_lan_drop_20.dest=ts_20; uci set firewall.ts_lan_drop_20.target=DROP; "
+               "uci commit firewall; " + TS + "plan")
+    batch = o.split("--- batch", 1)[-1].split("--- reload", 1)[0]
+    rep.check("ts plan: an older plan's lan <-> ts_20 forward drops are deleted, nothing else changes",
+              sorted(l.strip() for l in batch.splitlines() if l.strip())
+              == ["delete firewall.ts_20_drop_lan", "delete firewall.ts_lan_drop_20"], o)
+    open(p.path("etc/config/firewall"), "wb").write(gw_files["firewall"])
+
+    # --- the GUI's own VLAN helper for the same VLAN (VLANs on, VLAN 20 tagged on port 3)
+    if gui_helper and os.path.isfile(gui_helper):
+        os.makedirs(w("gui/web"))
+        os.makedirs(w("gui/tch"))
+        for n, t in GUI_FAKES.items():
+            open(w("gui/" + n), "w").write(t)
+        subprocess.run(["cp", gui_helper, w("gui/ethernet-vlan_helper.lua")], check=True)
+        open(w("gui/run.lua"), "w").write(GUI_RUN)
+        open(w("net.pre"), "wb").write(pre["network"])
+        rc, o = sh("cp /etc/config/network /tmp/w/net.ts; cp /tmp/w/net.pre /etc/config/network; "
+                   "LUA_PATH='/tmp/w/gui/?.lua;;' lua /tmp/w/gui/run.lua && echo GUI-OK; uci -q show network > /tmp/w/net.gui.show; "
+                   "cp /tmp/w/net.ts /etc/config/network")
+        gui = rd("net.gui.show")
+
+        def proj(text, ts):
+            lines = text.splitlines()
+            sw = sorted(l.split("=", 1)[1] for l in lines if l.startswith("network.bcmsw_ext."))
+            vl = {}
+            for l in lines:
+                k, _, v = l.partition("=")
+                parts = k.split(".")
+                if len(parts) == 3 and parts[2] in ("vlan", "ports", "device"):
+                    vl.setdefault(parts[1], {})[parts[2]] = v
+            vlans = sorted((d.get("vlan"), d.get("ports")) for d in vl.values() if d.get("device") == "'bcmsw_ext'")
+            lan = [l for l in lines if l.startswith("network.lan.ifname=")]
+            return sw, vlans, lan
+        g, t = proj(gui, False), proj(rd("gw-show.txt"), True)
+        open(w("gui-vs-ts.txt"), "w").write("GUI\n%s\nTS\n%s\n" % (g, t))
+        rep.check("ts vs the GUI's VLAN helper (tch-gui-unhide add_switch/onAdd/fix_ifnames, same VLAN): same bcmsw_ext "
+                  "options, same (vlan, ports) on bcmsw_ext, same lan.ifname (only the section names differ)",
+                  "GUI-OK" in o and g == t and len(g[1]) == 2, "%s\n%s\n%s" % (o, g, t))
+    else:
+        print("note: no tch-gui-unhide VLAN helper (--gui-helper); GUI comparison skipped")
+
+    # --- the empty chains fw3 leaves after a zone goes (seen on a DJA0231): seeded as leftovers next to stock chains
+    seed = ("-N zone_lan_forward\n-N zone_ts_20_forward\n-N zone_ts_20_input\n-N zone_ts_20_output\n"
+            "-N zone_ts_7_input\n-N forwarding_ts_7_rule\n-N input_lan_rule\n-N zone_tsx_1_input\n")
+    for n in ("iptables", "ip6tables"):
+        open(w("ipt." + n), "w").write(seed)
+    if os.path.exists(w("ipt.log")):
+        os.remove(w("ipt.log"))
+    rc, o = sh(TS + "reload; " + TS + "status | sed -n '/^--- last/,+1p'")
+    ipt = rd("ipt.iptables") + rd("ipt.ip6tables")
+    rep.check("ts fw_gc while TS 20 runs: a removed zone's empty chains (ts_7) go, the live ts_20 zone's chains and "
+              "the stock ones stay, nothing flushed",
+              all(("-N %s\n" % c) not in ipt for c in ("zone_ts_7_input", "forwarding_ts_7_rule"))
+              and ipt.count("-N zone_ts_20_") == 6 and ipt.count("-N zone_lan_forward") == 2
+              and ipt.count("-N zone_tsx_1_input") == 2 and " -F" not in rd("ipt.log"), ipt + rd("ipt.log") + o)
+
+    # --- teardown the way map-agent does it (policy with TS off): cleanup, keep none
+    reset_logs()
+    rc, o = sh(M + "cleanup; " + M + "keep none; ls /etc/easymesh-agent/ts 2>&1")
+    ipt = rd("ipt.iptables") + rd("ipt.ip6tables")
+    rep.check("ts teardown: fw3's empty zone_ts_20_* chains are deleted with -X (iptables and ip6tables), the stock "
+              "chains and a non-TS name stay, nothing flushed",
+              "zone_ts_20_" not in ipt and ipt.count("-N zone_lan_forward") == 2 and ipt.count("-N input_lan_rule") == 2
+              and ipt.count("-N zone_tsx_1_input") == 2
+              and all("%s -t filter -X zone_ts_20_%s" % (t, c) in rd("ipt.log")
+                      for t in ("iptables", "ip6tables") for c in ("forward", "input", "output"))
+              and " -F" not in rd("ipt.log"), ipt + rd("ipt.log"))
+    rep.check("ts teardown (cleanup + keep none): the four configs are the pre-TS files byte for byte, state removed",
+              not files_equal_pre() and "No such file" in o, str(files_equal_pre()) + o)
+    rep.check("ts teardown: the reload ran with bcmsw_ext kept at enable_vlan 0, so bcmswconfig took unit 1 out of VLAN "
+              "mode (no stranded LAN); the section went with the byte restore afterwards",
+              "1:switch vlan disable" in rd("sw.log") and "1 disable" in rd("sw.state"), rd("sw.log") + rd("sw.state"))
+    rep.check("ts teardown: EM_TS chain and its jump gone, the stock FORWARD rule untouched",
+              not os.path.exists(w("eb/EM_TS")) and rd("eb/FORWARD") == "-p 0x888e -j DROP\n", rd("eb/FORWARD") + rd("eb.log"))
+    rep.check("ts teardown: one more transaction (confirmed)", rd("ar/calls").count("cancel") == 3, rd("ar/calls"))
+
+    # --- satellite: bridges only
+    cfg(["controller=0"])
+    reset_logs()
+    rc, o = sh(BURST + "; " + TS + "status")
+    show = ts_show()
+    rep.check("ts satellite: ts_20 proto none, no address; firewall and dhcp untouched; wl1_1 in ts_20",
+              "network.ts_20.proto='none'" in show and "ipaddr" not in show.split("network.ts_20=")[1].split("network.ts_sw")[0]
+              and open(p.path("etc/config/firewall"), "rb").read() == pre["firewall"]
+              and open(p.path("etc/config/dhcp"), "rb").read() == pre["dhcp"] and "wireless.wl1_1.network='ts_20'" in show, show + o)
+    rep.check("ts satellite: the backhaul port is the uplink, so no isolation rules and no EM_TS chain",
+              not os.path.exists(w("eb/EM_TS")) and rd("eb/FORWARD") == "-p 0x888e -j DROP\n", rd("eb/FORWARD"))
+    rep.check("ts satellite: apply-rollback with network and wireless only",
+              "start pkgs=[network wireless]" in rd("ar/calls"), rd("ar/calls"))
+    rc, o = sh(TS + "keep 1; ls /etc/easymesh-agent/ts/want && " + TS + "plan")
+    rep.check("ts keep 1 (VID 20 dropped): ts_20 and ts_sw_20 gone, wl1_1 back to Guest1_5GHz, VLAN 1 stays",
+              "network.ts_20" not in ts_show() and "wireless.wl1_1.network='Guest1_5GHz'" in ts_show()
+              and "network.ts_sw_1.ports" in ts_show() and "network.Guest1_5GHz.ifname='wl1_1'" in ts_show(), ts_show() + o)
+    rc, o = sh(TS + "keep none")
+    rep.check("ts satellite keep none: pre-TS files byte for byte", not files_equal_pre(), str(files_equal_pre()))
+
+    # --- primary tagged on the backhaul, two backhaul ports, primary VID 10
+    cfg(["controller=1", "ts_primary_tagged=1", "ts_backhaul_ports='eth2 eth3'"])
+    rc, o = sh("export PRIMARY_VID=10; " + M + "create 10; " + M + "create 30; " + M + "keep 10 30; " + M + "reload; "
+               + M + "isolate_ap add 10 30 2 wl0_1; " + TS + "status")
+    show = ts_show()
+    rep.check("ts primary 10 tagged on eth2+eth3: VLAN 10 '0* 1* 2t 3t 8t', VLAN 30 '2t 3t 8t', lan on ethN.10, "
+              "ts_30 = eth2.30 eth3.30; wl0_1 left Guest1",
+              "network.ts_sw_10.ports='0* 1* 2t 3t 8t'" in show and "network.ts_sw_30.ports='2t 3t 8t'" in show
+              and "network.lan.ifname='eth0.10 eth1.10 eth2.10 eth3.10'" in show and "network.ts_30.ifname='eth2.30 eth3.30'" in show
+              and "network.Guest1.ifname" not in show and "network.ts_30.ipaddr='10.0.30.1'" in show, show + o)
+    rep.check("ts gateway, two backhaul ports: isolation rules for both", rd("eb/EM_TS").count("-j DROP") == 4, rd("eb/EM_TS"))
+    rc, o = sh(TS + "teardown")
+    rep.check("ts teardown (operator): pre-TS files byte for byte", not files_equal_pre(), str(files_equal_pre()) + o)
+    cfg(["ts_primary_tagged=0", "ts_backhaul_ports=eth3"])
+
+    # --- a failed reload check: rolled back, state kept, nothing half-applied
+    open(w("ar-fail"), "w").write("")
+    rc, o = sh(BURST + "; " + TS + "status")
+    rep.check("ts: apply-rollback reports failed_route_check: 'failed', the four configs restored by the rollback",
+              "failed ts-" in o and "state=failed_route_check" in o and not files_equal_pre(), o)
+    os.remove(w("ar-fail"))
+    rc, o = sh(TS + "teardown")
+    rc, o = sh(BURST + "; " + TS + "status", extra=["--tmpfs", "/sys"])
+    rep.check("ts: AL bridge missing after the reload: rollback-now, 'failed'", "check after reload; rolled back" in o
+              and rd("ar/calls").rstrip().endswith("rollback-now"), o + rd("ar/calls"))
+    sh("cp /tmp/w/net.pre /etc/config/network; " + TS + "teardown")
+    rep.check("ts: after the failures and a teardown the configs are the pre-TS files", not files_equal_pre(), str(files_equal_pre()))
+
+    # --- ts_confirm manual and the deadline passes: apply-rollback's timer restores; status reconciles (seen on a DJA0231)
+    cfg(["ts_confirm=manual"])
+    # one sandbox call: /var/run (the token) doesn't outlive it
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + TS + "status; echo ===; "
+               "read -r i t < /var/run/easymesh-agent/ts/pending; /tmp/w/bin/fake-ar rollback-now $i >/dev/null; " + TS + "status")
+    o1, _, o2 = o.partition("===")
+    rep.check("ts manual confirm: the transaction is left armed with its token", "armed ts-" in o1 and "pending=ts-" in o1, o1)
+    rep.check("ts manual confirm, deadline passed: status records rolled_back and drops the token",
+              "rolled_back ts-" in o2 and "(not confirmed in time)" in o2 and "pending=" not in o2 and not files_equal_pre(), o2)
+    rc, o = sh(TS + "teardown")
+    rep.check("ts manual confirm: teardown after the rollback leaves the pre-TS files and no state",
+              not files_equal_pre() and not os.path.exists(p.path("etc/easymesh-agent/ts")), str(files_equal_pre()) + o)
+    # the token lost (a reboot or the package upgrade's postrm clears /var/run): status asks apply-rollback by id
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; read -r i t < /var/run/easymesh-agent/ts/pending; "
+               "rm -f /var/run/easymesh-agent/ts/pending; " + TS + "status; echo ===; /tmp/w/bin/fake-ar rollback-now $i >/dev/null; "
+               "echo \"armed $i (manual)\" > /etc/easymesh-agent/ts/last; " + TS + "status; " + TS + "teardown")
+    o1, _, o2 = o.partition("===")
+    rep.check("ts manual confirm, token lost: 'unconfirmable' while armed, the rollback state once the timer restored it",
+              "unconfirmable ts-" in o1 and "rolled_back ts-" in o2 and "token lost before a confirm" in o2
+              and not files_equal_pre(), o)
+    cfg(["ts_confirm=auto"])
+
+    # --- GUI edits of the stock options TS holds (11 Nov 2026): tch-gui-unhide's
+    # Wi-Fi Networks tab writes wireless.<ssid>.network (and the old/new interfaces' ifname)
+    reset_logs()
+    rc, o = sh(BURST + "; " + TS + "status")
+    g0 = {c: open(p.path("etc/config/" + c), "rb").read() for c in PKGS4}
+    rc, o = sh("uci set wireless.wl1_1.network=lan; uci commit wireless; " + TS + "plan; echo rc=$?; " + TS + "reload; "
+               + TS + "status | sed -n '/^--- last/,+1p'; echo net=$(uci -q get wireless.wl1_1.network)")
+    rep.check("ts plan after a GUI move of the mapped wl1_1 to lan: refused (rc 1), the move is not set back; "
+              "reload refused too, network/firewall/dhcp untouched",
+              "rc=1" in o and "wireless.wl1_1.network was changed outside TS" in o
+              and "set wireless.wl1_1.network" not in o and o.rstrip().endswith("net=lan")
+              and all(open(p.path("etc/config/" + c), "rb").read() == g0[c] for c in ("network", "firewall", "dhcp")),
+              o + rd("log")[-1500:])
+    open(p.path("etc/config/wireless"), "wb").write(g0["wireless"])
+    rc, o = sh(TS + "plan")
+    rep.check("ts plan: the move put back by hand, the plan is empty again", "changes 0" in o, o)
+    rc, o = sh("g=$(uci -q get wireless.wl0_1.network); uci set network.iotw=interface; uci set network.iotw.proto=static; "
+               "uci set network.iotw.ipaddr=192.168.77.1; uci set network.iotw.netmask=255.255.255.0; "
+               "uci -q delete network.$g.ifname; uci set wireless.wl0_1.network=iotw; uci commit; echo was=$g; " + TS + "plan")
+    rep.check("ts plan: a GUI move of an SSID TS never touched (wl0_1 to a new interface) changes nothing "
+              "(the plan used to put wl0_1 back into its pre-TS interface's ifname)",
+              "changes 0" in o and "was=" in o and "ifname" not in o.split("--- batch", 1)[-1], o)
+    open(p.path("etc/config/network"), "wb").write(g0["network"])
+    open(p.path("etc/config/wireless"), "wb").write(g0["wireless"])
+    reset_logs()
+    rc, o = sh("uci set wireless.wl1_1.network=lan; uci commit wireless; " + M + "cleanup; " + M + "keep none; "
+               "echo net=$(uci -q get wireless.wl1_1.network); echo lists=$(uci -q show network | grep -c \"ifname='[^']*wl1_1\"); "
+               "ls /etc/easymesh-agent/ts 2>&1")
+    rep.check("ts teardown after a GUI move of the mapped wl1_1: not refused, the user's network kept, wl1_1 put back "
+              "into no interface list, the TS state removed",
+              "net=lan" in o and "lists=0" in o and "No such file" in o and "refused" not in rd("log")
+              and not os.path.exists(p.path("etc/easymesh-agent/ts")), o + rd("log")[-1500:])
+    for c in PKGS4:
+        open(p.path("etc/config/" + c), "wb").write(pre[c])
+    # the GUI moves the mapped wl1_1 back where it was before TS (its network and that interface's ifname, as the
+    # Wi-Fi Networks tab writes them), then TS is torn down: the user's ifname write stays (15 Nov 2026;
+    # the teardown used to strip wl1_1 from Guest1_5GHz.ifname, leaving it in no list)
+    reset_logs()
+    rc, o = sh(BURST + "; g=$(uci -q get network.Guest1_5GHz.ifname); echo during=$g; "
+               "uci set wireless.wl1_1.network=Guest1_5GHz; uci set network.Guest1_5GHz.ifname=wl1_1; uci commit; "
+               + TS + "plan; echo rc=$?; " + M + "cleanup; " + M + "keep none; "
+               "echo net=$(uci -q get wireless.wl1_1.network); echo ifn=$(uci -q get network.Guest1_5GHz.ifname); "
+               "ls /etc/easymesh-agent/ts 2>&1")
+    rep.check("ts teardown after a GUI move of the mapped wl1_1 back to its pre-TS Guest1_5GHz: refused while TS runs, "
+              "then the teardown keeps the user's network and the user's Guest1_5GHz.ifname 'wl1_1'",
+              "during=\n" in o and "rc=1" in o and "net=Guest1_5GHz" in o and "ifn=wl1_1\n" in o
+              and "No such file" in o and not os.path.exists(p.path("etc/easymesh-agent/ts")), o + rd("log")[-1500:])
+    for c in PKGS4:
+        open(p.path("etc/config/" + c), "wb").write(pre[c])
+
+    # --- the debounced, detached applier: one transaction for the whole burst
+    # Settle 5 s (the default): with 2 s the four-command burst under qemu-arm on a loaded host could outlast the
+    # window, so the applier started before the burst returned (15 Nov 2026 suite run, burst-done-at=2694).
+    cfg(["ts_settle=5"])
+    n0 = rd("ar/calls").count("start ")
+    rc, o = sh("export EASYMESH_TS_SYNC=0; " + BURST + "; echo burst-done-at=$(cut -d. -f1 /proc/uptime); "
+               "ls /etc/easymesh-agent/ts/last 2>&1; i=0; while [ $i -lt 40 ]; do "
+               "grep -qE '^(confirmed|failed|refused)' /etc/easymesh-agent/ts/last 2>/dev/null && break; sleep 1; i=$((i+1)); done; "
+               "while [ -d /var/run/easymesh-agent/ts/lock ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done; "
+               + TS + "status", timeout=120)
+    rep.check("ts debounce: the burst (create, keep, reload, isolate_ap) returned before any apply (no 'last' yet) and "
+              "became one detached transaction with all four packages",
+              "No such file" in o.split("burst-done-at")[1].split("\n")[1] and rd("ar/calls").count("start ") == n0 + 1
+              and rd("ar/calls").rstrip().splitlines()[-2].startswith("start pkgs=[network firewall dhcp wireless]")
+              and "confirmed" in o, o + rd("ar/calls") + rd("log"))
+    sh(TS + "teardown")
+    cfg(["ts_settle=5"])
+
+    # --- the real apply-rollback.sh end to end (detached worker and timer, boot guard, the switch VLAN guard)
+    reset_logs()
+    rc, o = sh("export EASYMESH_TS_AR=/usr/lib/easymesh-agent/apply-rollback.sh AR_USB_GLOB=/nonexistent/*; "
+               "uci set easymesh_agent.main.ts_timeout=60; uci commit easymesh_agent; " + BURST + "; " + TS + "status; "
+               "ls /etc/uci-defaults/99-apply-rollback 2>&1; uci changes | wc -l", timeout=280)
+    rep.check("ts with the real apply-rollback.sh: two transactions confirmed, no boot guard left, no pending changes",
+              "confirmed ts-" in o and "No such file" in o and o.strip().endswith("0")
+              and open(p.path("etc/config/network"), "rb").read() == gw_files["network"]
+              and open(p.path("etc/config/wireless"), "rb").read() == gw_files["wireless"], o + rd("log")[-3000:])
+    rc, o = sh("export EASYMESH_TS_AR=/usr/lib/easymesh-agent/apply-rollback.sh AR_USB_GLOB=/nonexistent/*; "
+               + M + "cleanup; " + M + "keep none; ls /etc/easymesh-agent/ts 2>&1", timeout=200)
+    rep.check("ts with the real apply-rollback.sh: keep none gives the pre-TS files byte for byte, unit 1 out of VLAN mode",
+              not files_equal_pre() and "No such file" in o and "1 disable" in rd("sw.state"),
+              str(files_equal_pre()) + o + rd("sw.log"))
+    rc, o = sh("uci set easymesh_agent.main.ts_timeout=300; uci set easymesh_agent.main.ts_wired=0; uci commit easymesh_agent")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rootfs", required=True)
+    ap.add_argument("--pkg", default=os.path.join(REPO, "packages/easymesh-agent"))
+    ap.add_argument("--gui-helper", help="tch-gui-unhide's ethernet-vlan_helper.lua (the GUI comparison)")
+    a = ap.parse_args()
+    rep = pkgroot.Report("easymesh-agent ts")
+    run(a.rootfs, a.pkg, rep, a.gui_helper)
+    return rep.done()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

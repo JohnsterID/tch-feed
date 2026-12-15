@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: drop the boot guard files (a removal is a deliberate reset); opkg leaves directories behind, so remove the
+# licence directory, and /usr/share/licenses if no other package uses it.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+rm -f /etc/lag.attempt /etc/lag.failed
+rmdir /usr/share/licenses/lag /usr/share/licenses 2>/dev/null
+exit 0

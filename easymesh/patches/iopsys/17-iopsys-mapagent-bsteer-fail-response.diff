@@ -1,0 +1,35 @@
+IOPSYS map-agent (apply after iopsys-mapagent-scan-not-scanned.diff, in the order of easymesh/patches/series).
+Ours. Written 9 Nov 2026 (found on a DJA0231, 9 Nov 2026).
+- map-agent agent_map.c handle_backhaul_sta_steer_request(): for a Backhaul Steering Request (0x8019) naming a bSTA
+  the agent doesn't have, it answers with a failure response built from a stack struct netif_bk that was never
+  initialised, and passed that struct's ifname as the egress interface. ieee1905d refuses a send whose ifname is not
+  a 1905 interface (-EINVAL), so the response never left. On a DJA0231 (collocated controller) the agent logged
+  "ifname:<stack bytes>" and "fail to send cmdu 801a over ubus" for each of the three 0x8019 (the request and the
+  controller's two resends); the lo capture has three 0x8019, three 0x8000, no 0x801A.
+  Zero the struct and pass no interface, so ieee1905d routes by the destination AL address as it does for the ACK.
+  The response carries the Error Code TLV with reason 0x05 (ERR_REASON_BH_STEERING_NOT_FOUND), as before.
+--- a/map-agent/src/agent_map.c
++++ b/map-agent/src/agent_map.c
+@@ -5625,13 +5625,21 @@
+ 
+ 	bk = agent_get_bsta(a, steer_req->macaddr);
+ 	if (!bk) {
++		/* tch-feed patch (bsteer fail response): fail_bk was left uninitialised and
++		 * its ifname (stack bytes) was passed as the egress interface, so
++		 * ieee1905d refused the send ("not a 1905 interface", -EINVAL) and the
++		 * Backhaul Steering Response for an unknown bSTA never left (DJA0231,
++		 * 9 Nov 2026: three 0x8019, three ACKs, no 0x801A). Zero it and pass
++		 * no interface: ieee1905d then routes by the destination AL address,
++		 * as for the ACK sent just above. */
+ 		struct netif_bk fail_bk;
+ 
++		memset(&fail_bk, 0, sizeof(fail_bk));
+ 		memcpy(fail_bk.bsta_steer.target_bssid, steer_req->target_bssid, 6);
+ 		memcpy(fail_bk.macaddr, steer_req->macaddr, 6);
+ 		fail_bk.bsta_steer.mid = cmdu_get_mid(cmdu);
+ 		fail_bk.bsta_steer.reason = ERR_REASON_BH_STEERING_NOT_FOUND;
+-		send_backhaul_sta_steer_response(a, &fail_bk, fail_bk.ifname);
++		send_backhaul_sta_steer_response(a, &fail_bk, NULL);
+ 		return -1;
+ 	}
+ 

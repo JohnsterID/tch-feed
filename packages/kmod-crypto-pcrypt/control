@@ -1,0 +1,18 @@
+Package: kmod-crypto-pcrypt
+Version: 2026.12.14-1
+Architecture: arm_cortex-a9
+Depends: kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a), kmod-crypto-gcm
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://download.iopsys.eu/iopsys/opensdk/bcmopen-SPHINX-dfc76b792313df765ce7462954899e673cd86d27.tar.gz (kernel/linux-4.1/kernel/padata.c, crypto/pcrypt.c, crypto/crypto_user.c), patches/0001 to 0003; src/pcrypt-inst.c
+SourceDateEpoch: 1797206400
+License: GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later AND MIT
+LicenseFiles: COPYING
+Section: kernel
+Priority: optional
+Description: pcrypt for the stock 20.3.c kernel (4.1.52): IPsec ESP crypto on both CPUs.
+ The stock kernel has pcrypt, padata and crypto_user off, so an IPsec SA's crypto runs on one Cortex-A9. This
+ package builds them from Broadcom's public BSP 5.02L.07p1 with the linux-4.4.y padata fixes, two pcrypt
+ backports and a fix for 4.1's pcrypt over an AEAD without its IV generator (a NULL call on the first ESP
+ packet). At boot (and at install) it creates pcrypt instances of the AEADs in /etc/pcrypt.conf (AES-GCM and
+ AES-CBC with HMAC-SHA1/SHA256 by default); SAs created afterwards use them. On a DJA0231: forwarded ESP
+ 28 -> 72 Mbit/s (GCM) and 38 -> 84 Mbit/s (CBC+SHA1) for one tunnel.

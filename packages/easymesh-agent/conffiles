@@ -1,0 +1,6 @@
+/etc/config/easymesh_agent
+/etc/easymesh-agent/ieee1905
+/etc/easymesh-agent/mapagent
+/etc/easymesh-agent/mapcontroller
+/etc/easymesh-agent/network
+/etc/easymesh-agent/wireless

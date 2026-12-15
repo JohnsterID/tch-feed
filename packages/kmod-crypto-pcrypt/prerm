@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: delete the instances and unload the modules; an instance an SA uses (and so the modules) stays until the
+# next boot, and removal goes ahead. An upgrade keeps everything.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+/etc/init.d/pcrypt stop
+/etc/init.d/pcrypt disable
+for m in crypto_user pcrypt padata; do
+	grep -q "^$m " /proc/modules || continue
+	rmmod $m 2>/dev/null || echo "kmod-crypto-pcrypt: $m is in use; it stays loaded until the next boot" >&2
+done
+exit 0

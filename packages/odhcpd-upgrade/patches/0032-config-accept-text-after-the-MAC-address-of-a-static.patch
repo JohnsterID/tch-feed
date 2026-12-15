@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 06:56:27 +1100
+Subject: [PATCH 32/33] config: accept text after the MAC address of a static
+ lease
+
+glibc's ether_aton_r() ignores it (a second address, for one), musl's refuses the lease.
+---
+ src/config.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/config.c b/src/config.c
+index 8b06b11..21b579d 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -405,9 +405,20 @@ static int set_lease(struct uci_section *s)
+ 	if (!l)
+ 		goto err;
+ 
+-	if ((c = tb[LEASE_ATTR_MAC]))
+-		if (!ether_aton_r(blobmsg_get_string(c), &l->mac))
++	if ((c = tb[LEASE_ATTR_MAC])) {
++		/* only the first address: glibc's ether_aton_r() ignores what follows, musl's refuses it */
++		char mac[18];
++		const char *s = blobmsg_get_string(c);
++		size_t len = strspn(s, "0123456789abcdefABCDEF:");
++
++		if (len >= sizeof(mac))
++			goto err;
++
++		memcpy(mac, s, len);
++		mac[len] = 0;
++		if (!ether_aton_r(mac, &l->mac))
+ 			goto err;
++	}
+ 
+ 	if ((c = tb[LEASE_ATTR_DUID])) {
+ 		ssize_t len;
+-- 
+2.43.0
+

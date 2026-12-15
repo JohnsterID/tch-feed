@@ -1,0 +1,344 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# strongswan-static: firewall rules for an IPsec (IKEv1/IKEv2) responder on the WAN (IKE on IPv4; the tunnels may carry
+# IPv4 and IPv6). fw3 runs this as the
+# include firewall.strongswan_static (type script, reload 1), which the package adds disabled. To turn it on:
+#   uci set firewall.strongswan_static.enabled=1; uci commit firewall; /etc/init.d/firewall reload
+# and enabled=0 plus a reload takes its rules out of use (the pool guard stays until removal, see below). fw3 runs it
+# at every start and reload (each WAN ifup reloads);
+# "firewall.include stop" removes the rules and chains (package removal does that).
+#
+# What it allows, in its own chains (created once, flushed and filled again on every run, so a run never adds a
+# second copy):
+# - strongswan_wan (zone_wan_input): IKE (UDP 500), NAT-T (UDP 4500) and ESP from the WAN zone to the router;
+# - strongswan_dmz (nat zone_wan_prerouting): the same three are never sent on to a DMZ host or a port forward
+#   (the stock dropbear include makes the same exception for SSH), nor is a client's own traffic to the router's
+#   WAN address (fw3 sends only packets to that address through zone_wan_prerouting, and a decrypted packet comes in
+#   on the WAN device too);
+# - strongswan_in, strongswan_fwd, strongswan_out (INPUT, FORWARD, OUTPUT; in iptables and ip6tables): traffic that
+#   arrived through an IPsec SA (decrypted ESP) to the router and on to any zone, and traffic that leaves through an
+#   SA; fw3's rule options have no IPsec policy match (the rules of OpenWrt's road-warrior guide, as tch-gui-unhide's
+#   IPsec extra has). IPv6's strongswan_fwd has no "leaves through an SA" rule: an IPv6 pool is usually routable from
+#   the internet, and that rule would let any WAN host open connections to the clients (LAN and guests forward to
+#   the WAN anyway, and replies come back through the SA or as ESTABLISHED);
+# - strongswan_pool (top of FORWARD and OUTPUT, kept across fw3 reloads; one in iptables for IPv4 networks, one in
+#   ip6tables for IPv6 networks) rejects traffic to a remote network (a client pool, rightsourceip, or a
+#   site-to-site rightsubnet in /etc/ipsec.conf; see pools() for what is taken) that would leave without an SA (the
+#   client or the remote site down). Without it, that traffic is routed out of the WAN in plaintext, and the
+#   router's flow cache learns that path and keeps using it after the SA is back (seen on a DJA0231 for both, and
+#   for an IPv6 rightsubnet). The networks are read at each run, so a firewall reload picks up a change;
+# - strongswan_nat (nat POSTROUTING): no masquerade for traffic that leaves through an SA, else a connection a LAN
+#   host opens to a client would go into the tunnel with the WAN address. A client's own traffic to the internet needs no rule:
+#   the stock WAN zone masquerades every source (masq 1, no masq_src).
+# - IPv6 has no strongswan_wan, strongswan_dmz or strongswan_nat: IKE comes in on IPv4, and IPv6 has no NAT here.
+# The jumps into fw3's chains carry fw3's own "!fw3" comment: every fw3 reload deletes them (it keeps other rules in
+# INPUT, FORWARD, OUTPUT and POSTROUTING), and only an enabled include adds them again.
+TAG='!fw3: strongswan-static'
+# table parent chain
+JUMPS='filter zone_wan_input strongswan_wan
+nat zone_wan_prerouting strongswan_dmz
+filter INPUT strongswan_in
+filter FORWARD strongswan_fwd
+filter OUTPUT strongswan_out
+nat POSTROUTING strongswan_nat'
+JUMPS6='filter INPUT strongswan_in
+filter FORWARD strongswan_fwd
+filter OUTPUT strongswan_out'
+# ip6tables may be missing on a build without IPv6; then only IPv4 is handled
+command -v ip6tables > /dev/null 2>&1 && HAVE6=1 || HAVE6=0
+
+# unjump IPT TABLE PARENT CHAIN
+unjump() {
+	while $1 -t "$2" -D "$3" -m comment --comment "$TAG" -j "$4" 2> /dev/null; do :; done
+}
+
+# The pool guard (see the header) lives in strongswan_pool, jumped from the top of FORWARD and OUTPUT by rules
+# WITHOUT fw3's tag, so an fw3 reload keeps them: fw3 deletes and rebuilds its own rules, its RELATED,ESTABLISHED
+# accept included, before it runs this include again, and a tagged guard would be missing in that gap. It is
+# replaced without a gap: the new chain is built and jumped to first, then the old one goes and the new one takes
+# its name.
+GUARD='strongswan-static pool guard'
+# unguard IPT CHAIN
+unguard() {
+	for p in FORWARD OUTPUT; do
+		while $1 -D "$p" -m comment --comment "$GUARD" -j "$2" 2> /dev/null; do :; done
+	done
+	$1 -F "$2" 2> /dev/null
+	$1 -X "$2" 2> /dev/null
+}
+# pools 4|6: the remote networks of one family: the clients' pools (rightsourceip) and the remote subnets (rightsubnet
+# or rightsubnetwithin) of each conn that starter loads (auto add, route or start) in /etc/ipsec.conf and the files it
+# includes, with what each conn inherits through also= and conn %default (in starter's order, see parents() below;
+# same-named sections are merged; a quoted value may continue over lines). Plain addresses, CIDRs and ranges only (not
+# %config, %dhcp, named pools, IPv4-in-IPv6 notation, or [protocol/port] selectors), from conns that aren't type
+# passthrough, drop, reject, transport or transport_proxy without a source IP. A network is skipped, with a message,
+# when it is wider than /8 for IPv4 or /32 for IPv6 (0.0.0.0/0, ::/0 and their splits: everything else would be
+# rejected), overlaps a network of the router (an interface address's subnet or a directly connected route: its own
+# LAN, WAN or guest network on the wrong side of a conn, a shunt, or a relayed LAN host), overlaps multicast,
+# link-local, loopback or the unspecified range (neighbour discovery and DHCP would be rejected), or contains a
+# literal left or right address (the peer: its IKE and ESP would be rejected). A prefix length is taken only in plain
+# decimal (ip6tables would read /064 as octal 52). IPv6 addresses are compared as 128-character bit strings (awk has
+# no 128-bit numbers).
+# conf FILE DEPTH: FILE with each include line (a line whose first word is include) replaced by the files it names:
+# one shell pattern, relative to the including file's directory unless absolute; nested. Limits starter doesn't
+# have: 8 levels and 64 files in all (CONF_N), so a pattern that includes itself can't stall a firewall reload.
+# Not handled: a file name with spaces or escapes.
+conf() {
+	[ -f "$1" ] && [ "$2" -le 8 ] && [ "${CONF_N:-0}" -lt 64 ] || return 0
+	CONF_N=$((${CONF_N:-0} + 1))
+	local l t p f
+	while IFS= read -r l || [ -n "$l" ]; do
+		t=${l#"${l%%[! 	]*}"}
+		case $t in
+		include[" 	"]*)
+			p=${t#include}; p=${p%%#*}
+			p=${p#"${p%%[! 	]*}"}; p=${p%"${p##*[! 	]}"}; p=${p#\"}; p=${p%\"}
+			case $p in *=*|"") printf '%s\n' "$l"; continue ;; esac
+			case $p in /*) ;; *) p=${1%/*}/$p ;; esac
+			for f in $p; do conf "$f" $(($2 + 1)); done ;;
+		*) printf '%s\n' "$l" ;;
+		esac
+	done < "$1"
+}
+pools() {
+	{
+		ip -"$1" -o addr show 2> /dev/null | awk '{ print "@@local", $4 }'
+		# directly connected routes too (no gateway): a relayed LAN host has only a host route, no address
+		ip -"$1" route show 2> /dev/null | awk '$1 !~ /^(default|unreachable|blackhole|prohibit|throw|local|broadcast|multicast)$/ && !/ via / { print "@@local", $1 }'
+		CONF_N=0; conf /etc/ipsec.conf 0 2> /dev/null
+	} | tr -d '\r' | awk -v fam="$1" '
+	BEGIN {
+		split("0000 0001 0010 0011 0100 0101 0110 0111 1000 1001 1010 1011 1100 1101 1110 1111", b4, " ")
+		for (i = 0; i < 16; i++) BIN[substr("0123456789abcdef", i + 1, 1)] = b4[i + 1]
+		Z128 = ""; O128 = ""
+		for (i = 0; i < 128; i++) { Z128 = Z128 "0"; O128 = O128 "1" }
+	}
+	# x6: an IPv6 address as 32 hex digits, or "" if it is not one
+	function x6(s,  d, a, b, n, na, nb, z, i, o) {
+		if (s !~ /^[0-9a-fA-F:]+$/ || index(s, ":") == 0) return ""
+		s = tolower(s); n = split(s, d, "::")
+		if (n > 2) return ""
+		na = d[1] == "" ? 0 : split(d[1], a, ":")
+		if (n == 2) { nb = d[2] == "" ? 0 : split(d[2], b, ":"); z = 8 - na - nb; if (z < 1) return "" }
+		else { nb = 0; z = 0; if (na != 8) return "" }
+		o = ""
+		for (i = 1; i <= na; i++) { if (length(a[i]) < 1 || length(a[i]) > 4) return ""; o = o substr("000" a[i], length(a[i])) }
+		for (i = 1; i <= z; i++) o = o "0000"
+		for (i = 1; i <= nb; i++) { if (length(b[i]) < 1 || length(b[i]) > 4) return ""; o = o substr("000" b[i], length(b[i])) }
+		return o
+	}
+	function bits(h,  i, o) { o = ""; for (i = 1; i <= 32; i++) o = o BIN[substr(h, i, 1)]; return o }
+	# span6: LO and HI as "b" + 128 bits (the "b" keeps the comparisons string comparisons)
+	function span6(s,  p, k, len, a, b) {
+		if (index(s, "-")) {
+			if (split(s, p, "-") != 2) return 0
+			a = x6(p[1]); b = x6(p[2]); if (a == "" || b == "") return 0
+			LO = "b" bits(a); HI = "b" bits(b); return LO <= HI
+		}
+		k = split(s, p, "/"); len = 128
+		if (k > 2) return 0
+		if (k == 2) { len = p[2]; if (len !~ /^(0|[1-9][0-9]*)$/ || len + 0 > 128) return 0 }
+		a = x6(p[1]); if (a == "") return 0
+		a = substr(bits(a), 1, len)
+		LO = "b" a substr(Z128, 1, 128 - len); HI = "b" a substr(O128, 1, 128 - len); return 1
+	}
+	function n4(s,  a, i) {
+		if (split(s, a, ".") != 4) return -1
+		for (i = 1; i <= 4; i++) if (a[i] !~ /^[0-9]+$/ || a[i] + 0 > 255) return -1
+		return ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4]
+	}
+	function span(s,  p, b, k, len, size) {
+		if (index(s, "-")) {
+			if (split(s, p, "-") != 2) return 0
+			LO = n4(p[1]); HI = n4(p[2]); return LO >= 0 && HI >= LO
+		}
+		k = split(s, p, "/"); len = 32
+		if (k > 2) return 0
+		if (k == 2) { len = p[2]; if (len !~ /^(0|[1-9][0-9]*)$/ || len + 0 > 32) return 0 }
+		b = n4(p[1]); if (b < 0) return 0
+		size = 2 ^ (32 - len); LO = b - b % size; HI = LO + size - 1; return 1
+	}
+	function value(  v) { v = $0; sub(/^[^=]*=/, "", v); gsub(/[ \t]/, "", v); return v }
+	# parents(): the parents of each conn in the order of the conf_parser of starter (most important first): for each also=,
+	# the last one first, that section and its own parents; %default when there are none; then only the last
+	# occurrence of each section kept. Resolved in passes (no recursion). A loop or an unknown name makes starter
+	# reject the whole file (it keeps running the configuration it had); here that also= is left out.
+	function parents(  pass, i, s, n, j, ok, l, t, m, k, cnt, o) {
+		for (pass = 0; pass <= NC; pass++) for (i = 1; i <= NC; i++) {
+			s = ORD[i]
+			if (s in PAR) continue
+			n = split(A[s], AL, " "); ok = 1; l = ""
+			for (j = n; j >= 1; j--) {
+				if (!(AL[j] in SEEN) || AL[j] == "%default" || AL[j] == s) continue
+				if (!(AL[j] in PAR)) { ok = 0; break }
+				l = l " " AL[j] " " PAR[AL[j]]
+			}
+			if (!ok && pass < NC) continue
+			if (l ~ /^[ ]*$/ && s != "%default" && ("%default" in SEEN)) l = "%default"
+			m = split(l, t, " "); split("", cnt); o = ""
+			for (k = 1; k <= m; k++) cnt[t[k]]++
+			for (k = 1; k <= m; k++) if (--cnt[t[k]] == 0) o = o " " t[k]
+			PAR[s] = o
+		}
+	}
+	# eff C KEY: the value of KEY for conn C: its own, else the first of its parents that sets it
+	function eff(c, k,  n, i) {
+		if ((c, k) in V) return V[c, k]
+		n = split(PAR[c], PL, " ")
+		for (i = 1; i <= n; i++) if ((PL[i], k) in V) return V[PL[i], k]
+		return ""
+	}
+	/^@@local / { if (fam == 6 ? span6($2) : span($2)) { nl++; LLO[nl] = LO; LHI[nl] = HI }; next }
+	# ranges that are never a remote network: multicast, link-local, loopback, unspecified ("this network")
+	function special(  r, i, n) {
+		n = fam == 6 ? split("ff00::/8 fe80::/10 ::1/128 ::/128", r, " ") : split("224.0.0.0/4 169.254.0.0/16 127.0.0.0/8 0.0.0.0/8 255.255.255.255/32", r, " ")
+		for (i = 1; i <= n; i++) { if (fam == 6 ? span6(r[i]) : span(r[i])) { ns++; SLO[ns] = LO; SHI[ns] = HI } }
+	}
+	# a double-quoted value continued on the next line with a trailing backslash
+	{ while (/\\$/ && gsub(/"/, "\"") % 2 == 1 && (getline nx) > 0) { sub(/\\$/, ""); $0 = $0 nx } }
+	{ sub(/#.*/, ""); gsub(/"/, "") }
+	/^(conn|ca|config)[ \t]/ {
+		cur = ""
+		if ($1 == "conn" && $2 != "") { cur = $2; if (!(cur in SEEN)) { SEEN[cur] = 1; NC++; ORD[NC] = cur } }
+		next
+	}
+	/^[ \t]*(left|right)[ \t]*=/ {
+		v = value()
+		if (fam == 4 && n4(v) >= 0) PEER[++np] = n4(v)
+		if (fam == 6 && x6(v) != "") PEER[++np] = "b" bits(x6(v))
+		next
+	}
+	cur != "" && /^[ \t]*(type|auto|leftsourceip|rightsourceip|rightsubnet|rightsubnetwithin)[ \t]*=/ {
+		k = $0; sub(/^[ \t]*/, "", k); sub(/[ \t]*=.*/, "", k)
+		if (k == "rightsubnetwithin") k = "rightsubnet"   # the same keyword for starter
+		V[cur, k] = value(); next
+	}
+	cur != "" && /^[ \t]*also[ \t]*=/ { A[cur] = A[cur] " " value(); next }
+	END {
+		parents()
+		for (i = 1; i <= NC; i++) {
+			c = ORD[i]; a = eff(c, "auto")
+			# starter loads a conn only with auto add, route or start; a source IP makes it tunnel mode whatever its type
+			if (c == "%default" || (a != "add" && a != "route" && a != "start")) continue
+			if (eff(c, "type") ~ /^(passthrough|pass|drop|reject|transport|transport_proxy)$/ &&
+			    eff(c, "rightsourceip") == "" && eff(c, "leftsourceip") == "") continue
+			n = split(eff(c, "rightsourceip") "," eff(c, "rightsubnet"), e, ",")
+			for (j = 1; j <= n; j++) if (e[j] != "") want[e[j]] = 1
+		}
+		special()
+		for (c in want) {
+			if (fam == 4) {
+				if (c !~ /^[0-9.\/-]+$/ || !span(c)) continue
+				why = HI - LO + 1 > 2 ^ 24 ? "wider than /8" : ""
+			} else {
+				if (c !~ /^[0-9a-fA-F:\/-]+$/ || !span6(c)) continue
+				why = substr(LO, 1, 33) != substr(HI, 1, 33) ? "wider than /32" : ""
+			}
+			for (i = 1; i <= ns && why == ""; i++) if (LO <= SHI[i] && SLO[i] <= HI) why = "multicast, link-local, loopback or unspecified"
+			for (i = 1; i <= nl && why == ""; i++) if (LO <= LHI[i] && LLO[i] <= HI) why = "overlaps an address of the router"
+			for (i = 1; i <= np && why == ""; i++) if (LO <= PEER[i] && PEER[i] <= HI) why = "contains an IPsec peer"
+			if (why == "") print c
+			else print "strongswan-static: not guarding " c " (" why ")" | "cat 1>&2"
+		}
+	}' | sort
+}
+# guard 4|6: the pool guard of one family (iptables or ip6tables), built as described above
+guard() {
+	if [ "$1" = 6 ]; then ipt=ip6tables; rej=icmp6-addr-unreachable; else ipt=iptables; rej=icmp-host-unreachable; fi
+	unguard $ipt strongswan_pool_n
+	P=$(pools "$1")
+	[ -n "$P" ] || { unguard $ipt strongswan_pool; return 0; }
+	$ipt -N strongswan_pool_n || return 1
+	r=0
+	# IKE and ESP always pass: a remote network that holds a peer's address is skipped above, this is the backstop
+	$ipt -A strongswan_pool_n -p esp -j RETURN || r=1
+	$ipt -A strongswan_pool_n -p udp -m multiport --ports 500,4500 -j RETURN || r=1
+	for p in $P; do
+		case $p in
+		*-*) m="-m iprange --dst-range $p" ;;
+		*) m="-d $p" ;;
+		esac
+		# both unreachable codes are soft errors for TCP (a port unreachable would end a connection attempt)
+		$ipt -A strongswan_pool_n $m -m policy --dir out --pol none -m comment --comment "IPsec network without an SA" \
+			-j REJECT --reject-with $rej || r=1
+	done
+	for p in FORWARD OUTPUT; do
+		$ipt -I "$p" 1 -m comment --comment "$GUARD" -j strongswan_pool_n || r=1
+	done
+	unguard $ipt strongswan_pool
+	$ipt -E strongswan_pool_n strongswan_pool || r=1
+	return $r
+}
+
+if [ "$1" = stop ]; then
+	echo "$JUMPS" | while read -r t p c; do
+		unjump iptables "$t" "$p" "$c"
+		iptables -t "$t" -F "$c" 2> /dev/null
+		iptables -t "$t" -X "$c" 2> /dev/null
+	done
+	unguard iptables strongswan_pool_n
+	unguard iptables strongswan_pool
+	if [ $HAVE6 = 1 ]; then
+		echo "$JUMPS6" | while read -r t p c; do
+			unjump ip6tables "$t" "$p" "$c"
+			ip6tables -t "$t" -F "$c" 2> /dev/null
+			ip6tables -t "$t" -X "$c" 2> /dev/null
+		done
+		unguard ip6tables strongswan_pool_n
+		unguard ip6tables strongswan_pool
+	fi
+	exit 0
+fi
+
+rc=0
+echo "$JUMPS" | while read -r t p c; do
+	unjump iptables "$t" "$p" "$c"
+	iptables -t "$t" -N "$c" 2> /dev/null
+	iptables -t "$t" -F "$c"
+done
+iptables -t nat -A strongswan_dmz -m policy --dir in --pol ipsec -m comment --comment "IPsec decrypted" -j ACCEPT || rc=1
+for t in filter nat; do
+	[ $t = filter ] && c=strongswan_wan || c=strongswan_dmz
+	iptables -t $t -A $c -p udp -m udp --dport 500 -m comment --comment "IPsec IKE" -j ACCEPT || rc=1
+	iptables -t $t -A $c -p udp -m udp --dport 4500 -m comment --comment "IPsec NAT-T" -j ACCEPT || rc=1
+	iptables -t $t -A $c -p esp -m comment --comment "IPsec ESP" -j ACCEPT || rc=1
+done
+iptables -A strongswan_in -m policy --dir in --pol ipsec --proto esp -j ACCEPT || rc=1
+iptables -A strongswan_fwd -m policy --dir in --pol ipsec --proto esp -j ACCEPT || rc=1
+iptables -A strongswan_fwd -m policy --dir out --pol ipsec --proto esp -j ACCEPT || rc=1
+iptables -A strongswan_out -m policy --dir out --pol ipsec --proto esp -j ACCEPT || rc=1
+iptables -t nat -A strongswan_nat -m policy --dir out --pol ipsec -j ACCEPT || rc=1
+# the jumps last, each at the top of its parent: a missing parent (no zone named wan) is reported, the rest stays
+for j in $(echo "$JUMPS" | tr ' ' :); do
+	t=${j%%:*} c=${j##*:}
+	p=${j#*:} p=${p%:*}
+	if ! iptables -t "$t" -I "$p" 1 -m comment --comment "$TAG" -j "$c" 2> /dev/null; then
+		echo "strongswan-static: no $t chain $p (is the WAN zone named wan?)" >&2
+		rc=1
+	fi
+done
+# the guard last, so its jump ends up above strongswan_fwd's (a client's traffic to an offline client too)
+guard 4 || rc=1
+# IPv6: the same accept chains for traffic through an SA, then the IPv6 guard
+if [ $HAVE6 = 1 ]; then
+	echo "$JUMPS6" | while read -r t p c; do
+		unjump ip6tables "$t" "$p" "$c"
+		ip6tables -t "$t" -N "$c" 2> /dev/null
+		ip6tables -t "$t" -F "$c"
+	done
+	ip6tables -A strongswan_in -m policy --dir in --pol ipsec --proto esp -j ACCEPT || rc=1
+	ip6tables -A strongswan_fwd -m policy --dir in --pol ipsec --proto esp -j ACCEPT || rc=1
+	ip6tables -A strongswan_out -m policy --dir out --pol ipsec --proto esp -j ACCEPT || rc=1
+	for j in $(echo "$JUMPS6" | tr ' ' :); do
+		t=${j%%:*} c=${j##*:}
+		p=${j#*:} p=${p%:*}
+		if ! ip6tables -t "$t" -I "$p" 1 -m comment --comment "$TAG" -j "$c" 2> /dev/null; then
+			echo "strongswan-static: no ip6tables $t chain $p" >&2
+			rc=1
+		fi
+	done
+	guard 6 || rc=1
+else
+	echo "strongswan-static: no ip6tables, so no IPv6 rules and no IPv6 guard" >&2
+fi
+exit $rc

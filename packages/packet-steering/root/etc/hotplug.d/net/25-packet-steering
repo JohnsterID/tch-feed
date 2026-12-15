@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# /etc/hotplug.d/net/25-packet-steering (package packet-steering): gives a candidate netdev that appears after
+# /etc/init.d/packet-steering started (ptm0 when the xDSL line trains, an Ethernet port the driver registers again)
+# the mask that start computed, and forgets a removed netdev's records. Before start (at boot, before S20) and after
+# stop there is no state, and nothing is done. A renamed netdev (ACTION move) is not followed: 20.3.c renames none of
+# the candidates.
+[ -d "${PS_STATE:-/var/run/packet-steering}" ] || exit 0
+PS_DEV=${INTERFACE:-$DEVICENAME}
+[ -n "$PS_DEV" ] || exit 0
+. /lib/functions/packet-steering.sh
+
+ps_hotplug() {
+	local kind m
+	[ -d "$PS_STATE" ] || return 0
+	case "$ACTION" in
+	add)
+		kind=$(ps_name_kind "$PS_DEV") || return 0
+		ps_selected "$PS_DEV" || return 0
+		# the kernel sends the add event before it creates queues/rx-N; give it a moment
+		[ -d "$PS_SYSNET/$PS_DEV/queues" ] || sleep 1
+		if [ ! -d "$PS_SYSNET/$PS_DEV/queues" ]; then
+			ps_log "$PS_DEV: no rx queues yet; not steered (/etc/init.d/packet-steering restart)"
+			return 0
+		fi
+		m=$(ps_mask_for "$kind")
+		[ -n "$m" ] || return 0
+		ps_apply "$PS_DEV" "$m" && ps_log "rps_cpus set: $PS_DEV:$m"
+		;;
+	remove)
+		rm -f "$PS_STATE/$PS_DEV".rx-*
+		;;
+	esac
+	return 0
+}
+
+ps_locked ps_hotplug

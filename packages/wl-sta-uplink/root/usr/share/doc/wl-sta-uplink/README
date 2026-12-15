@@ -1,0 +1,102 @@
+wl-sta-uplink: a Wi-Fi uplink on the DJA0230's 2.4 GHz radio through kmod-wl-sta
+===============================================================================
+
+The router joins another access point (the "uplink AP") from its 2.4 GHz radio while that radio keeps
+serving your own Wi-Fi network, and uses the link as a backup internet uplink (network.wlsta in the wan zone,
+route metric 20 by default, after the wired WAN).
+
+Limitations
+-----------
+- Group-addressed frames from the uplink AP (broadcast and multicast: ARP requests, DHCP broadcasts, IPv6 router
+  advertisements and neighbour discovery) are not received while the 2.4 GHz radio also serves your own Wi-Fi
+  network, because the radio decrypts them with your network's group key. Unicast traffic in both directions
+  works. Configure the uplink with a static IPv4 address, gateway and DNS, and no IPv6 autoconfiguration. The
+  module never reads your network's keys. The service pings the gateway every 'keepalive' seconds so the AP
+  keeps a fresh ARP entry for the router.
+- Tested on one DJA0230 only. This module build ran there for about half an hour: WPA2-PSK and WPA3-SAE joins, rejoins, loads,
+  and the AP away during an upload. Earlier builds ran for about 11 hours in all: start, stop, a Wi-Fi or channel
+  change, the AP off, a wired-WAN outage and a reboot. Idle they held for almost 6 hours. Beside a busy client of the
+  router's own network they held for all 12 two-minute load tests.
+- The uplink shares the radio's airtime with your own network. Beside a busy household client it got 0.3-1.2 Mbit/s
+  in the tests and answers came up to 27 seconds late; on a quiet channel 11.5 Mbit/s up and 12.7 down ('tx_rate' 24).
+- The uplink AP must be on the channel your 2.4 GHz network uses (one radio, one channel). With the channel on
+  automatic, the router may pick another one at boot or later; set a fixed 2.4 GHz channel and put the uplink AP
+  on it, or the uplink stays down until they match.
+- WPA2-PSK or, with 'key_mgmt' SAE, WPA3-Personal, with AES (CCMP) only: an AP in mixed WPA/WPA2 or TKIP mode is not
+  joined. WPA2 was run with protected management frames on; an AP without them has not been tried. No open, WEP, OWE or
+  enterprise networks. The BSSID of the uplink AP is required. After failed SAE exchanges (a wrong passphrase, for
+  example) the next tries come at once, then after 10, 20, 30 seconds and longer.
+- The router sends its data frames to the uplink AP at 'tx_rate' (Mbit/s, default 24). The radio repeats a frame the
+  AP does not acknowledge: three times in all at that rate, once at 6 and three times at 1 Mbit/s. In the tests, with
+  the AP close by, 24 gave uploads of 11.5 Mbit/s and 54 no more. With 'tx_rate' 0 everything goes at 1 Mbit/s:
+  uploads of 0.8 Mbit/s, and a busy household client beside one got 8 Mbit/s instead of 29. Management frames and the
+  key handshake always use the basic rate.
+- When the uplink AP stops acknowledging an ongoing upload, the module holds the upload back after a second or two and
+  tries one frame every quarter of a second, so your own 2.4 GHz network keeps its speed. The frames held back are
+  dropped. The first acknowledgement ends the hold. When the AP goes silent the module drops the link after about 8
+  seconds; when it is still heard but does not answer, the keepalive restarts the service after about two minutes.
+- kmod-wl-sta is matched to one wl.ko build (DJA0230 MR21.1); the service refuses to start on any other.
+- hostapd's station monitor must be configured on the radio (wireless.<radio>.monitor_unassoc_station_state 1).
+- The uplink's subnet must differ from your LAN's and from the wired WAN's (a DHCP wired WAN included): the
+  service does not start while its address or gateway is on a network the router already reaches directly, and
+  `wl-sta-uplink apply` refuses such a configuration.
+
+Setup
+-----
+  uci set wl-sta-uplink.main.ssid='Uplink AP'
+  uci set wl-sta-uplink.main.bssid='aa:bb:cc:dd:ee:ff'
+  uci set wl-sta-uplink.main.ipaddr='192.0.2.10'
+  uci set wl-sta-uplink.main.netmask='255.255.255.0'
+  uci set wl-sta-uplink.main.gateway='192.0.2.1'
+  uci set wl-sta-uplink.main.dns='192.0.2.1'
+  uci set wl-sta-uplink.main.enabled='1'
+  uci commit wl-sta-uplink
+  # the passphrase, typed at the prompt (not shown, and not on the command line, so it stays out of the shell
+  # history)
+  (umask 077; printf 'Passphrase: '; IFS= read -r -s p; echo; printf '%s\n' "$p" > /etc/wl-sta-uplink/psk)
+  wl-sta-uplink apply
+  wl-sta-uplink status
+
+`wl-sta-uplink apply` is the way to apply any change to /etc/config/wl-sta-uplink. It first runs the service's own
+checks (the settings, the passphrase, the wl.ko build, the station monitor) and refuses, with the reason, anything
+the service would refuse at every start. With enabled '0' it stops
+the service and removes network.wlsta and its zone entry again. Removing the package does the same; an
+edited /etc/config/wl-sta-uplink stays behind (opkg keeps changed configuration files), so delete it by hand if
+you no longer want it.
+
+The keepalive pings the gateway. If the gateway does not answer pings, set keepalive_host to an IPv4 address
+on the uplink side that does, or set keepalive '0' (the service then notices a dead link only by the supplicant
+and the module). Settings left unset (keepalive, keepalive_fails, keepalive_host, restart_after, search_reload,
+tx_rate) follow this package's defaults, also after an upgrade; a value you set stays as you set it.
+
+Upgrades
+--------
+- An upgrade of this package keeps an edited /etc/config/wl-sta-uplink. The pre-release versions 2026.12.06-2 to
+  2026.12.07-4 wrote tx_rate '0' into it; an upgrade from one of those changes exactly that value to '24' (the
+  default since) and logs it. Set it back with `uci set wl-sta-uplink.main.tx_rate=0`, `uci commit` and
+  `wl-sta-uplink apply` if you want 1 Mbit/s.
+- An upgrade of kmod-wl-sta or wpa-supplicant-wl alone does not reach a running link: it keeps the module and
+  supplicant it started with until `/etc/init.d/wl-sta-uplink restart` (or a reboot). An upgrade of this
+  package restarts the service itself.
+
+How it behaves
+--------------
+- The address, the route (metric 20) and the DNS server (dns_metric 20, so your network keeps using the wired
+  WAN's resolvers while it is up) are applied only while the link is up.
+- When the wired WAN comes back, flows that used the Wi-Fi uplink are moved off it.
+- The supplicant retries a lost link by itself. The service restarts the link (unloading and reloading the
+  module) when the supplicant exits, the module loses its hold on the radio (for example after a change to your
+  own Wi-Fi settings), 3 keepalive pings in a row go unanswered and so do 10 more that may be answered up to 30
+  seconds late (one reply keeps the link; a dead one is noticed in about 2 minutes, or 3 if it was slow before), the link stays down for 5 minutes,
+  or it keeps breaking and answers no keepalive for about 10 minutes.
+- An uplink AP that is simply gone (switched off, out of range) is not a fault of the link: when no join in those
+  5 minutes found the network, the service keeps the module loaded and the supplicant searching (status
+  "searching"), about every 30 seconds, and joins within about 35 seconds of the AP coming back. After about 30
+  minutes of searching (option search_reload, checked every 5 minutes; 0 = never) the module is loaded again,
+  without a wait and without counting a failure, in case it is the module that hears nothing; then the search
+  goes on, with another reload every 30 minutes while the AP stays away.
+- Each refusal or restart doubles the wait before the next start (1 minute up to 1 hour), so a lasting fault
+  such as a refused join touches the radio about once an hour. `wl-sta-uplink apply` or an upgrade of this package resets the wait
+  at once; a connection resets it only after the link has stayed up for 10 minutes with an answered keepalive, so a link that
+  joins and then dies backs off too. `wl-sta-uplink status` shows the last reason.
+- The secret file holds the passphrase (8-63 characters, first line) or, for WPA-PSK only, the 64-hex PSK itself.

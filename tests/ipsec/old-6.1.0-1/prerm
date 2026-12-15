@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal stops and disables the service (charon deletes its SAs and policies as it stops). An upgrade keeps it.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+/etc/init.d/ipsec stop
+/etc/init.d/ipsec disable
+exit 0

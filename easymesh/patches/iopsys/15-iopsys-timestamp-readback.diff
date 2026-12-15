@@ -1,0 +1,133 @@
+IOPSYS map-agent and map-controller timeutils.c (apply after iopsys-timestamp-gmtoff.diff, in the order of
+easymesh/patches/series). Ours. Written 7 Nov 2026.
+- timestamp_to_time() ran mktime() on the wall-clock fields, which already gives the UTC instant for the local zone,
+  then added the timestamp's own offset again, so every timestamp read back 9-10 h early under an Australian TZ
+  (exact only under UTC). map-agent's assoc_ctrl.c reads its own start_time back from assoc_ctrl.json, so a timed
+  Client Association Control block shorter than that was deleted at the next sync from file (agent start, a new or
+  reordered AP) instead of resumed. Now timegm() on the fields, then the parsed offset: the instant for any sender
+  offset and any local TZ.
+- timestamp_get_off_sec() looks for the offset only after the 'T': a timestamp ending in 'Z' or with no offset gives 0.
+  Before, it parsed the date's "-11T..." as an offset (the controller's copy then used an uninitialized minutes
+  field, since it did not check the sscanf() result).
+- map-controller timestamp_to_timespec(): adj_rtime subtracted the offset again to undo the old double count; with
+  the instant returned directly it would now be wrong, so it is ignored. Its one caller (scan.c, scan result ageing
+  against CLOCK_REALTIME) read results 1 h newer in summer; now exact.
+- Upgrade note: an assoc_ctrl.json written in summer by a map-agent without iopsys-timestamp-gmtoff.diff carries
+  +10:00 for an AEDT wall time, so the new reader takes those blocks as starting 1 h later (they last up to 1 h
+  longer once).
+--- a/map-agent/src/timeutils.c
++++ b/map-agent/src/timeutils.c
+@@ -88,22 +88,18 @@
+ 
+ 	/* Example timestamp: "2019-02-11T06:42:31-08:00" */
+ 
+-	tzone = strchr(tsp, '+');
+-	if (!tzone) {
+-		tzone = strrchr(tsp, '-'); /* last occurence */
+-		sign = -1L;
+-	} else {
+-		sign = 1L;
+-	}
+-
+-	if (tzone) {
+-		int ret = 0;
+-
+-		ret = sscanf(tzone+1, "%02d:%02d", &toff_hour, &toff_min);
+-		if (ret == 2) {
+-			toff = toff_hour * 3600 + toff_min * 60; // seconds
+-			toff *= -sign;
+-		}
++	/* tch-feed patch (timestamp readback): look for the offset only after
++	 * the time of day, so a timestamp ending in 'Z' or without an
++	 * offset gives 0 instead of parsing the date's "-11T..." (with an
++	 * uninitialized minutes field in the controller's copy). */
++	tzone = strchr(tsp, 'T');
++	if (tzone)
++		tzone = strpbrk(tzone, "+-");
++	sign = (tzone && *tzone == '-') ? -1L : 1L;
++
++	if (tzone && sscanf(tzone + 1, "%02d:%02d", &toff_hour, &toff_min) == 2) {
++		toff = toff_hour * 3600 + toff_min * 60; // seconds
++		toff *= -sign;
+ 	}
+ 
+ 	return toff;
+@@ -119,10 +115,13 @@
+ 	memset(&tm_time, 0, sizeof(tm_time));
+ 	strptime(tsp, "%Y-%m-%dT%H:%M:%S", &tm_time);
+ 
+-	tzset();
+-	res = mktime(&tm_time);
+-
+-	/* Allign by toff to get UTC+0 */
++	/* tch-feed patch (timestamp readback): the fields are the wall clock at
++	 * the timestamp's own offset; read them as UTC and remove that
++	 * offset. mktime() already applied the local zone, so adding the
++	 * offset as well put every timestamp 9-10 h early in Australia and
++	 * a timed Client Association Control block read back from
++	 * assoc_ctrl.json had always expired. */
++	res = timegm(&tm_time);
+ 	res += timestamp_get_off_sec(tsp);
+ 
+ 	return res;
+--- a/map-controller/src/timeutils.c
++++ b/map-controller/src/timeutils.c
+@@ -117,16 +117,16 @@
+ 
+ 	/* Example timestamp: "2019-02-11T06:42:31-08:00" */
+ 
+-	tzone = strchr(tsp, '+');
+-	if (!tzone) {
+-		tzone = strrchr(tsp, '-'); /* last occurence */
+-		sign = -1L;
+-	} else {
+-		sign = +1L;
+-	}
++	/* tch-feed patch (timestamp readback): look for the offset only after
++	 * the time of day, so a timestamp ending in 'Z' or without an
++	 * offset gives 0 instead of parsing the date's "-11T..." (with an
++	 * uninitialized minutes field in the controller's copy). */
++	tzone = strchr(tsp, 'T');
++	if (tzone)
++		tzone = strpbrk(tzone, "+-");
++	sign = (tzone && *tzone == '-') ? -1L : 1L;
+ 
+-	if (tzone) {
+-		sscanf(tzone+1, "%02d:%02d", &toff_hour, &toff_min);
++	if (tzone && sscanf(tzone + 1, "%02d:%02d", &toff_hour, &toff_min) == 2) {
+ 		toff = toff_hour * 3600 + toff_min * 60; // seconds
+ 		toff *= -sign;
+ 	}
+@@ -144,10 +144,13 @@
+ 	memset(&tm_time, 0, sizeof(tm_time));
+ 	strptime(tsp, "%Y-%m-%dT%H:%M:%S", &tm_time);
+ 
+-	tzset();
+-	res = mktime(&tm_time);
+-
+-	/* Allign by toff to get UTC+0 */
++	/* tch-feed patch (timestamp readback): the fields are the wall clock at
++	 * the timestamp's own offset; read them as UTC and remove that
++	 * offset. mktime() already applied the local zone, so adding the
++	 * offset as well put every timestamp 9-10 h early in Australia and
++	 * a timed Client Association Control block read back from
++	 * assoc_ctrl.json had always expired. */
++	res = timegm(&tm_time);
+ 	res += timestamp_get_off_sec(tsp);
+ 
+ 	return res;
+@@ -170,9 +173,12 @@
+ {
+ 	time_t tt = 0;
+ 
++	/* tch-feed patch (timestamp readback): timestamp_to_time() now returns
++	 * the instant itself, which is what the one caller (scan result
++	 * ageing against CLOCK_REALTIME) needs, so adj_rtime has nothing
++	 * left to remove. */
++	(void)adj_rtime;
+ 	tt = timestamp_to_time(tsp);
+-	if (adj_rtime)
+-		tt -= timestamp_get_off_sec(tsp);
+ 
+ 	return time_to_timespec(tt);
+ }

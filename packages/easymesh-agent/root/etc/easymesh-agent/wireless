@@ -1,0 +1,21 @@
+# easymesh-agent stub: the OpenWrt-style wireless view mapagent reads at start (/var/run/easymesh-agent/config/wireless; the
+# stock /etc/config/wireless is never read or written by it). Names only; no SSIDs or keys.
+config wifi-device 'wl0'
+	option band '2g'
+
+config wifi-device 'wl1'
+	option band '5g'
+
+config wifi-iface 'default_wl0'
+	option device 'wl0'
+	option ifname 'wl0'
+	option mode 'ap'
+	option network 'lan'
+	option multi_ap '2'
+
+config wifi-iface 'default_wl1'
+	option device 'wl1'
+	option ifname 'wl1'
+	option mode 'ap'
+	option network 'lan'
+	option multi_ap '2'

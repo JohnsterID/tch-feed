@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+#
+# Serve the signed feed of one release on GitHub Pages. Started by hand, on main, after the release is published
+# (RELEASING.md). A release trigger would run on the tag, which the github-pages environment refuses by default.
+# The feed is signed before it gets here; this workflow has no key. It checks the release against the tag's tree and
+# the committed public key, and deploys nothing when a check fails.
+name: pages
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release whose files are served
+        required: true
+        type: string
+      partial:
+        description: The release leaves packages out on purpose
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Install signify, which reads usign's signatures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends signify-openbsd
+      - name: Download the release's files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out/feed
+      - name: Check them
+        env:
+          PARTIAL: ${{ inputs.partial && 'yes' || '' }}
+        run: |
+          python3 scripts/licence-notices.py check-ipk out/feed/*.ipk
+          python3 scripts/check-release.py out/feed --usign signify-openbsd ${PARTIAL:+--partial}
+      - name: Lay out the site
+        run: python3 scripts/pages-site.py out/feed out/site
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: out/site
+  deploy:
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

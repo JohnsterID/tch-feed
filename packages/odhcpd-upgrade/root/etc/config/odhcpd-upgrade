@@ -1,0 +1,12 @@
+config odhcpd-upgrade 'main'
+	# 1: run the patched odhcpd (bound at boot, or now with /etc/init.d/odhcpd-upgrade apply); 0: the stock one
+	option enabled '1'
+	# failed attempts (not confirmed healthy, a reboot before the check, a crash or watchdog reboot within the soak,
+	# or procd giving up on it) before the stock odhcpd is kept; clear with /etc/init.d/odhcpd-upgrade reset
+	option max_failed '1'
+	# seconds of service before the health check may confirm, and how long it then waits before reverting
+	option confirm_after '90'
+	option confirm_window '300'
+	# seconds after the bind within which a crash or watchdog reboot counts as a failed attempt; a boot that stays
+	# healthy that long clears the failed count
+	option soak '3600'

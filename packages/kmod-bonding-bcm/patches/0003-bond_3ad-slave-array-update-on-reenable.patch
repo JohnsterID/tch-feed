@@ -1,0 +1,17 @@
+--- a/drivers/net/bonding/bond_3ad.c
++++ b/drivers/net/bonding/bond_3ad.c
+@@ -1017,6 +1017,14 @@
+ 				    !__port_is_enabled(port)) {
+ 
+ 					__enable_port(port);
++					/* kmod-bonding-bcm patch
++					 * (20 Nov 2026), as mainline does: the
++					 * transmit array is built from the
++					 * enabled slaves and needs a rebuild
++					 * (an aggregator that became active
++					 * after its ports were disabled).
++					 */
++					*update_slave_arr = true;
+ 				}
+ 			}
+ 			break;

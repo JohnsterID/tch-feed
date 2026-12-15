@@ -1,0 +1,41 @@
+# netifd-proto-wireguard
+
+- Source: OpenWrt `package/network/utils/wireguard-tools/files/wireguard.sh` on `openwrt-24.10` (same file as
+  `openwrt-23.05`; last changed in `5406684087815d3f66df9d8318e15db7137148f5`), sha256
+  `d96d40140aa5640aec319111ef22f8fcd13be4823e3feb85ba9bb4517b23c7f6`. Its header licenses it under Apache-2.0
+  (Dan Luedtke), so the adapted file keeps Apache-2.0 and lists its changes at the top; the package scripts
+  (`postinst`, `prerm`, the iface hotplug hook) are GPL-3.0-or-later.
+- Not based on `openwrt-25.12`: that version uses `wg syncconf` from stdin, `renew_handler` and `peer_detect`,
+  which netifd 2020-03-26 (stock 20.3.c) doesn't have.
+- Target (stock 20.3.c MR21.1, VBNT-V and VCNT-A imports): netifd `2020-03-26-a250e254-1`, BusyBox 1.31.1,
+  `ip-full` 5.5.0 (`/sbin/ip`), `uci` 2020-01-27-e8d83732, `kmodloader` as `modprobe`/`insmod`, `/lib/netifd/netifd-proto.sh` sha256
+  `4a24e374…` (identical in both imports). The stock `uci` has no `-t`, so upstream's `private_key generate`
+  fails there; this version commits the generated key only when no other network changes are staged.
+- Endpoint names (2026.10.11-2): upstream passes `Endpoint=<name>:<port>` to `wg setconf`, and wg retries a name
+  that doesn't resolve 15 times with back-off (`WG_ENDPOINT_RESOLUTION_RETRIES`), about 155 s when DNS doesn't
+  answer, then fails the whole interface (OpenWrt issue #24511, open; openwrt-25.12 and main's ucode handler
+  behave the same). This version applies names after `setconf`, one attempt per peer
+  (`WG_ENDPOINT_RESOLUTION_RETRIES=0`), adds a peer whose name fails without its endpoint and retries it in
+  the background; `etc/hotplug.d/iface/90-wireguard-endpoints` (GPL-3.0-or-later) wakes the retry when another
+  interface comes up. Details in the handler's header. OpenWrt's `wireguard_watchdog` (cron re-resolution of
+  peers with stale handshakes) is not shipped.
+- Endpoint host route and uplink changes (known limitation, seen with a Wi-Fi backup uplink): as
+  upstream, the handler calls `proto_add_host_dependency` for each endpoint address. netifd then adds a /32 host
+  route through whichever interface routed to the endpoint at setup, and moves it only when that interface goes
+  down. So a tunnel set up while only one uplink was up keeps its host route on that uplink after a better one
+  comes up: an endpoint on the backup uplink's own subnet stayed routed via the main WAN, and after a failback a
+  tunnel can stay on the backup uplink until that goes down. Workaround: `option tunlink '<interface>'` pins the
+  dependency to one uplink. Not changed here; re-evaluating the route on every `ifup` would restart tunnels, and
+  needs a test with an internet endpoint first.
+- Nothing is compiled; `ipkg-build.py` packs the files as they are, after `licence-notices.py write --package
+  netifd-proto-wireguard` (its notices come from this repository, so `--dl` may name any directory).
+- Offline tests: `tests/netifd-proto-wireguard/run.py` (stock BusyBox under bubblewrap/qemu-arm, stub `ip`, `wg`
+  with scripted name resolution, `ubus`, `modprobe`, `logger`; compares with upstream's handler) and
+  `tests/wireguard-tools/run.sh --handler` (the handler with the real ARM `wg` against wireguard-go, names through
+  wg's own resolver).
+- `2026.12.12-1` ships the same files as `2026.10.11-3`; the control file gained `Maintainer` with an address, `Source` and
+  `SourceDateEpoch`.
+- `2026.12.14-1`: the handler declares `enabled` to netifd. netifd compares only declared options on a `network reload`, so
+  `option enabled '0'` had no effect on a running tunnel: peers that were connected stayed connected until the next
+  `ifdown` or boot (found with tch-gui-unhide's page, whose "enabled" switch does just that). OpenWrt's handler has no such
+  option.

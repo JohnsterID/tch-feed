@@ -1,0 +1,13 @@
+config libopenssl-upgrade 'main'
+	# 1: bind OpenSSL 1.1.1zj-jz3 over the stock libraries at the next boot (S00); 0: boot stock
+	option enabled '1'
+	# failed boots (unconfirmed, or a crash or watchdog reboot within the soak) before the package keeps the stock
+	# libraries (reset: /etc/init.d/libopenssl1.1-upgrade reset)
+	option max_failed '1'
+	# seconds of uptime before the health check (nginx on the new pair, a TLS handshake on 127.0.0.1:443) may
+	# confirm a boot, and how long it then waits before reverting nginx to the stock pair
+	option confirm_after '300'
+	option confirm_window '600'
+	# seconds after the bind within which a crash or watchdog reboot counts as a failed boot; a boot that stays
+	# healthy that long clears the failed count
+	option soak '3600'

@@ -1,0 +1,329 @@
+IOPSYS map-agent (055ca033; apply after iopsys-mapagent-dpp-relay.diff, in the order of easymesh/patches/series). Needs
+libdpp with patches/libdpp/0009 (dpp_sm_create_rx_event, dpp_bootstrap_set_chan_list) and 0010 (dpp_bootstrap_set_mac).
+Ours.
+- dpphandler.c dpp_enrollee_rx_handler(): DPP frames and GAS Initial/Comeback Responses go to libdpp with their
+  transmitter (dpp_sm_create_rx_event), so the Enrollee answers the Initiator's address (its Authentication
+  Response and GAS Configuration Request went to ff:ff:ff:ff:ff:ff) and ignores other stations' frames during an
+  exchange.
+- dpphandler.c: an unfragmented GAS Initial Response of any length from 19 octets with GAS status 0 is handed to
+  libdpp; "framelen < 500" dropped e.g. a 64-octet Configuration Response with DPP Status CONFIGURE_FAILURE
+  (libdpp 0008), so the Enrollee waited on. A GAS failure status (a non-DPP GAS server's 59) is ignored, logged.
+- dpphandler.c dpp_frame_handler(): DPP_EVENT_BAD_AUTH / PROVISIONED_FAIL logged (libdpp 0009 is back in AWAITING;
+  the next Authentication Request starts a new exchange; before, the agent answered none after a failed
+  configuration until the stack restarted).
+- dpp.c dpp_chirp_uri_chan_list() / dpp_update_uri_channels(), called at the end of agent_config_load() (config.c):
+  the Enrollee URI (map.agent dpp_enrollee_uri) carries the dpp_chirp channels as "opclass/channel" (global 20 MHz
+  operating classes: 81/82, 115/118/121/124/125, 131) instead of libdpp's fixed "C:81/1,115/36"; without a
+  dpp_chirp section the URI is unchanged. The key and its hashes stay the same.
+- dpp.c dpp_update_uri_mac() (31 Oct), called by dpp_update_uri_channels(), by parse_bk() (agent.c) when a bSTA's
+  status names its address, and before map.agent dpp_enrollee_uri answers (agent_ubus.c): with a single bSTA whose
+  address is known, the URI carries it as M: (libdpp 0010), so Initiators send the Authentication Request unicast
+  (ACKed and retried; broadcast ones mostly did not arrive). With no bSTA, several, or no address yet, no M:. The
+  key and its hashes stay the same.
+- The DPP Configuration Result itself is libdpp's (0010): it goes out through dpp_frame_handler()'s TX_FRAME path
+  and dpp_send_wifi_frame() (the bSTA), which already handled frame type 11.
+--- a/map-agent/src/agent.c
++++ b/map-agent/src/agent.c
+@@ -3499,6 +3499,12 @@
+ 	/* macaddr */
+ 	strncpy(macaddr, blobmsg_data(tb[0]), 17);
+ 	hwaddr_aton(macaddr, bk->macaddr);
++#if (EASYMESH_VERSION > 2)
++#ifdef USE_LIBDPP
++	/* tch-feed patch (dpp enrollee): the URI's M: follows a single bSTA's address */
++	dpp_update_uri_mac(a);
++#endif
++#endif
+ 
+ 	/* bssid */
+ 	if (tb[1]) {
+--- a/map-agent/src/agent_ubus.c
++++ b/map-agent/src/agent_ubus.c
+@@ -41,6 +41,7 @@
+ #include "assoc_ctrl.h"
+ #include "backhaul.h"
+ #include "config.h"
++#include "dpp.h"	/* tch-feed patch (dpp enrollee): dpp_update_uri_mac() */
+ #ifdef DYNBH
+ #include "dynbh/dynbh_ubus.h"
+ #endif
+@@ -1486,6 +1487,7 @@
+ 	struct blob_buf bb = {};
+ 	char *uri;
+ 
++	dpp_update_uri_mac(a);	/* tch-feed patch (dpp enrollee): M: of a single bSTA */
+ 	uri = dpp_get_bootstrap_uri(a->own_peer->own_bi);
+ 
+ 	blob_buf_init(&bb, 0);
+--- a/map-agent/src/config.c
++++ b/map-agent/src/config.c
+@@ -34,6 +34,11 @@
+ #include "utils/debug.h"
+ #include "utils/utils.h"
+ #include "wifi_opclass.h"
++#if (EASYMESH_VERSION > 2)
++#ifdef USE_LIBDPP
++#include "dpp.h"
++#endif
++#endif
+ 
+ /* tch-feed patch (tch mesh round 6): honour -s; every ubus_connect() here used the default socket */
+ extern const char *ubus_socket;
+@@ -3864,6 +3869,12 @@
+ #endif
+ 
+ 	uci_free_context(ctx);
++#if (EASYMESH_VERSION > 2)
++#ifdef USE_LIBDPP
++	/* tch-feed patch (dpp enrollee): the URI's channel list from dpp_chirp */
++	dpp_update_uri_channels(a);
++#endif
++#endif
+ 	return 0;
+ }
+ 
+--- a/map-agent/src/dpp.c
++++ b/map-agent/src/dpp.c
+@@ -469,6 +469,138 @@
+ 	timer_set(&a->dpp_periodic_pa, 5 * 1000);
+ }
+ 
++/* tch-feed patch (dpp enrollee): global operating class of a 20 MHz channel (the
++ * DPP URI's "C:" list; hostap's ieee80211_chan_to_freq() reads these), 0 =
++ * none. band BAND_UNKNOWN: by channel number (1-14: 2.4 GHz, else 5 GHz).
++ */
++static int dpp_chirp_opclass(enum wifi_band band, int ch)
++{
++	if (band != BAND_2 && band != BAND_5 && band != BAND_6)
++		band = ch >= 1 && ch <= 14 ? BAND_2 : BAND_5;
++
++	if (band == BAND_2)
++		return ch >= 1 && ch <= 13 ? 81 : ch == 14 ? 82 : 0;
++	if (band == BAND_6)
++		return ch >= 1 && ch <= 233 && ch % 4 == 1 ? 131 : 0;
++	if (ch >= 36 && ch <= 48 && ch % 4 == 0)
++		return 115;
++	if (ch >= 52 && ch <= 64 && ch % 4 == 0)
++		return 118;
++	if (ch >= 100 && ch <= 144 && ch % 4 == 0)
++		return 121;
++	if (ch >= 149 && ch <= 161 && ch % 4 == 1)
++		return 124;
++	if (ch >= 165 && ch <= 177 && ch % 4 == 1)
++		return 125;
++	return 0;
++}
++
++/* tch-feed patch (dpp enrollee): "opclass/channel,..." of every dpp_chirp
++ * section's channels (in order, without repeats) into out; returns the
++ * number of entries
++ */
++int dpp_chirp_uri_chan_list(struct agent_config *cfg, char *out, size_t outlen)
++{
++	struct dpp_chirp *u = NULL;
++	size_t len = 0;
++	int n = 0;
++
++	if (!outlen)
++		return 0;
++	out[0] = '\0';
++	list_for_each_entry(u, &cfg->chirplist, list) {
++		int i;
++
++		for (i = 0; i < u->num_chan && i < (int)ARRAY_SIZE(u->channel); i++) {
++			int oc = dpp_chirp_opclass(u->band, u->channel[i]);
++			char e[16];
++			int k;
++
++			if (!oc) {
++				agnt_warn(LOG_DPP, "%s: %s channel %d: no operating class, not in the DPP URI\n",
++					  __func__, u->ifname, u->channel[i]);
++				continue;
++			}
++			snprintf(e, sizeof(e), "%d/%d", oc, u->channel[i]);
++			/* skip a repeat */
++			for (k = 0; out[k]; ) {
++				size_t el = strcspn(out + k, ",");
++
++				if (el == strlen(e) && !strncmp(out + k, e, el))
++					break;
++				k += el + (out[k + el] == ',');
++			}
++			if (out[k])
++				continue;
++			if (len + strlen(e) + (n ? 1 : 0) + 1 > outlen)
++				return n;
++			len += snprintf(out + len, outlen - len, "%s%s", n ? "," : "", e);
++			n++;
++		}
++	}
++	return n;
++}
++
++/* tch-feed patch (dpp enrollee): the Enrollee's URI (map.agent dpp_enrollee_uri)
++ * names the channels it chirps on and listens on, not libdpp's fixed
++ * "C:81/1,115/36" (DJA0231, 30 Oct: the URI said 81/1,115/36 while the bSTA
++ * chirped on 149). Without dpp_chirp sections the URI stays as it was. The
++ * key and its hashes don't change (patches/libdpp/0009), so the chirp frame
++ * built at start stays valid.
++ */
++void dpp_update_uri_channels(struct agent *a)
++{
++	char list[156];
++
++	if (!a || !a->own_peer || !a->own_peer->own_bi)
++		return;
++	if (!dpp_chirp_uri_chan_list(&a->cfg, list, sizeof(list)))
++		goto mac;
++	if (dpp_bootstrap_set_chan_list(a->own_peer->own_bi, list)) {
++		agnt_err(LOG_DPP, "%s: DPP URI channel list '%s' not set\n", __func__, list);
++		goto mac;
++	}
++	agnt_info(LOG_DPP, "%s: DPP URI channel list %s\n", __func__, list);
++mac:
++	dpp_update_uri_mac(a);	/* tch-feed patch (dpp enrollee): M: of a single bSTA */
++}
++
++/* tch-feed patch (dpp enrollee): with a single bSTA whose address is known, the
++ * URI carries it as M: (libdpp 0010), so an Initiator sends its
++ * Authentication Request unicast (ACKed and retried; DJA0231, 30 Oct: 3 of 9
++ * broadcast requests arrived, every unicast one did). With no bSTA, several,
++ * or no address yet, the URI has no M:. Called at config load, when a bSTA's
++ * status names its address, and before map.agent dpp_enrollee_uri answers.
++ */
++void dpp_update_uri_mac(struct agent *a)
++{
++	struct wifi_radio_element *re = NULL;
++	struct dpp_bootstrap_info *bi;
++	uint8_t mac[6] = {0};
++	int n = 0, want;
++
++	if (!a || !a->own_peer || !a->own_peer->own_bi)
++		return;
++	bi = a->own_peer->own_bi;
++	list_for_each_entry(re, &a->radiolist, list) {
++		if (!re->has_bsta)
++			continue;
++		if (!n++)
++			memcpy(mac, re->bk.macaddr, 6);
++	}
++	want = n == 1 && !hwaddr_is_zero(mac);
++	if (want == !!bi->uri_mac && (!want || !memcmp(bi->macaddr, mac, 6)))
++		return;
++	if (dpp_bootstrap_set_mac(bi, want ? mac : NULL)) {
++		agnt_err(LOG_DPP, "%s: DPP URI M: not updated\n", __func__);
++		return;
++	}
++	if (want)
++		agnt_info(LOG_DPP, "%s: DPP URI M:" MACFMT " (the only bSTA)\n", __func__, MAC2STR(mac));
++	else
++		agnt_info(LOG_DPP, "%s: DPP URI without M: (%d bSTAs)\n", __func__, n);
++}
++
+ void dpp_advertise_cce(struct agent *a, char *ifname, bool enable)
+ {
+ 	char fmt[64] = {0};
+--- a/map-agent/src/dpp.h
++++ b/map-agent/src/dpp.h
+@@ -54,6 +54,10 @@
+ void dpp_legacy_timeout_cb(atimer_t *t);
+ void dpp_send_chirp(atimer_t *t);
+ void dpp_advertise_cce(struct agent *a, char *ifname, bool enable);
++struct agent_config;
++int dpp_chirp_uri_chan_list(struct agent_config *cfg, char *out, size_t outlen);
++void dpp_update_uri_channels(struct agent *a);
++void dpp_update_uri_mac(struct agent *a);
+ #endif /* USE_LIBDPP */
+ #endif
+ #endif
+--- a/map-agent/src/dpphandler.c
++++ b/map-agent/src/dpphandler.c
+@@ -178,9 +178,13 @@
+ 		if (ret)
+ 			return;
+ 
+-		ev = dpp_sm_create_event(a->dpp,
+-						bcast,
+-						DPP_EVENT_RX_FRAME,
++		/* tch-feed patch (dpp enrollee): name the transmitter, so libdpp
++		 * (patches/libdpp/0009) answers the Initiator's address instead
++		 * of ff:ff:ff:ff:ff:ff and ignores another station's frames
++		 * during an exchange
++		 */
++		ev = dpp_sm_create_rx_event(a->dpp,
++						bcast, src,
+ 						framelen, frame);
+ 		if (ev) {
+ 			dpp_trigger(a->dpp, bcast, ev);
+@@ -221,9 +225,8 @@
+ 				if (!conf_resp)
+ 					break;
+ 
+-				ev = dpp_sm_create_event(a->dpp,
+-							bcast,
+-							DPP_EVENT_RX_FRAME,
++				ev = dpp_sm_create_rx_event(a->dpp,
++							bcast, src,
+ 							conf_resp_len,
+ 							conf_resp);
+ 				if (ev) {
+@@ -270,9 +273,8 @@
+ 				if (!conf_resp)
+ 					break;
+ 
+-				ev = dpp_sm_create_event(a->dpp,
+-							bcast,
+-							DPP_EVENT_RX_FRAME,
++				ev = dpp_sm_create_rx_event(a->dpp,
++							bcast, src,
+ 							conf_resp_len,
+ 							conf_resp);
+ 				if (ev) {
+@@ -287,13 +289,29 @@
+ 
+ 				f = dpp_get_config_resp(a, dialog_token,
+ 						src);
+-				if (f || framelen < 500) {
++				if (f) {
+ 					agnt_dbg(LOG_DPP, "%s: config_resp (dialog:%u) already cached\n", __func__, dialog_token);
+ 					break;
+ 				}
+ 
+-				ev = dpp_sm_create_event(a->dpp, bcast,
+-								DPP_EVENT_RX_FRAME,
++				/* tch-feed patch (dpp enrollee): an unfragmented
++				 * response of any length. "framelen < 500"
++				 * dropped short ones, e.g. a Configuration
++				 * Response with DPP Status CONFIGURE_FAILURE (64
++				 * octets from libdpp 0008), so the Enrollee
++				 * waited on. Drop only what libdpp cannot read
++				 * (shorter than the 19-octet GAS header with the
++				 * DPP Advertisement Protocol element) and a GAS
++				 * failure status (e.g. a non-DPP GAS server's 59)
++				 */
++				if (framelen < 19 || buf_get_le16(frame + 3) != 0) {
++					agnt_dbg(LOG_DPP, "%s: GAS Initial Response (dialog:%u, length:%u, status:%d) from " MACFMT " ignored\n",
++						 __func__, dialog_token, framelen,
++						 framelen >= 5 ? buf_get_le16(frame + 3) : -1, MAC2STR(src));
++					break;
++				}
++
++				ev = dpp_sm_create_rx_event(a->dpp, bcast, src,
+ 								framelen,
+ 								frame);
+ 
+@@ -399,6 +417,14 @@
+ 	case DPP_EVENT_TIMEOUT:
+ 		dpp_set_peer_private_data(dpp, smac, NULL);
+ 		break;
++	case DPP_EVENT_BAD_AUTH:
++	case DPP_EVENT_PROVISIONED_FAIL:
++		/* tch-feed patch (dpp enrollee): libdpp 0009 is back in AWAITING;
++		 * the next Authentication Request starts a new exchange
++		 */
++		agnt_warn(LOG_DPP, "DPP: exchange with " MACFMT " ended without configuration (%s); waiting for a new one\n",
++			  MAC2STR(smac), ev == DPP_EVENT_BAD_AUTH ? "authentication" : "configuration");
++		break;
+ 	case DPP_EVENT_BOOTSTRAPPING:
+ 		break;
+ 	case DPP_EVENT_PROVISIONED: {

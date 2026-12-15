@@ -1,0 +1,171 @@
+libdpp dpp_api.c: sign and verify signedConnectors with standard ES256; legacy form accepted for the transition (ours)
+
+Against iopsys libdpp c59e005ff15d07b2e524a46ee5a144edda59bbdc. lib/dpp_api.c is LGPL-2.1 (libdpp LICENSE); this
+change is ours and is under the same licence. Written 11 Oct 2026. Not offered upstream.
+
+What: dpp_build_conn_signature() computed SHA-256(JWS Signing Input) and passed that hash to ecdsa_sign(), which
+hashes again (EVP_DigestSign with SHA-256), so libdpp signed its Connectors over SHA-256(SHA-256(Signing Input)).
+dpp_process_signed_connector() verified the same way. DPP signs the signedConnector with JWS ES256 (RFC 7515
+sections 5.1/5.2, RFC 7518 section 3.4): ECDSA P-256 with SHA-256 over the Signing Input itself. So libdpp agreed
+only with itself: hostap 2.11 rejected libdpp's Connectors (DPP_STATUS_INVALID_CONNECTOR) and libdpp rejected
+hostap's ("signedConnector signature mismatch").
+
+Change: the signer passes the Signing Input to ecdsa_sign(); the verifier passes it to ecdsa_verify_signature_r_s()
+(both do the SHA-256). A Connector from an unpatched libdpp (the "legacy" form) would then fail, so the verifier
+falls back to the legacy form unless told not to, and logs when it does. LIBDPP_CONNECTOR_SIG in the environment
+(default: the build's LIBDPP_CONNECTOR_SIG_DEFAULT, "compat" unless -D'd):
+  compat  sign ES256; accept ES256, else the legacy form, with a log line   (default)
+  strict  sign ES256; accept ES256 only                                     (once every Connector in use is ES256)
+  legacy  sign the legacy form; accept both   (a configurator that must still onboard unpatched libdpp enrollees;
+          standard enrollees such as hostap reject its Connectors)
+An unknown value logs and uses the build default.
+
+Accepting the legacy form does not let anyone sign without the C-sign key: both forms are ECDSA by the same key
+over a SHA-256 value derived from the same Signing Input.
+
+Replaces the Connector half of the 0002 experiment: apply 0003, 0004 and 0005, not 0002. 0004 and 0005 are
+independent of this patch and apply with or without it.
+
+--- a/lib/dpp_api.c
++++ b/lib/dpp_api.c
+@@ -197,6 +197,62 @@
+ 	return ret;
+ }
+ 
++/* Connector signature form.
++ *
++ * DPP signs the signedConnector with ES256 (RFC 7515 5.1/5.2, RFC 7518
++ * 3.4): ECDSA P-256 with SHA-256 over the JWS Signing Input,
++ * ASCII(BASE64URL(header) || '.' || BASE64URL(payload)). Earlier libdpp
++ * signed SHA-256(Signing Input) with ecdsa_sign(), which hashes again, so
++ * its Connectors were signed over SHA-256(SHA-256(Signing Input)) ("legacy"
++ * below). Standard peers (hostap) reject those, and earlier libdpp rejects
++ * standard ones.
++ *
++ * LIBDPP_CONNECTOR_SIG (environment; default LIBDPP_CONNECTOR_SIG_DEFAULT):
++ *   compat  sign ES256; accept ES256, or the legacy form with a log line
++ *   strict  sign ES256; accept ES256 only
++ *   legacy  sign the legacy form, for enrollees that still run an earlier
++ *           libdpp (standard enrollees reject it); accept both
++ */
++#ifndef LIBDPP_CONNECTOR_SIG_DEFAULT
++#define LIBDPP_CONNECTOR_SIG_DEFAULT "compat"
++#endif
++
++enum dpp_connsig_mode {
++	DPP_CONNSIG_COMPAT,
++	DPP_CONNSIG_STRICT,
++	DPP_CONNSIG_LEGACY,
++};
++
++static int dpp_connsig_mode_from_str(const char *s)
++{
++	if (!s)
++		return -1;
++	if (!strcmp(s, "compat"))
++		return DPP_CONNSIG_COMPAT;
++	if (!strcmp(s, "strict"))
++		return DPP_CONNSIG_STRICT;
++	if (!strcmp(s, "legacy"))
++		return DPP_CONNSIG_LEGACY;
++	return -1;
++}
++
++static enum dpp_connsig_mode dpp_connsig_mode(void)
++{
++	const char *e = getenv("LIBDPP_CONNECTOR_SIG");
++	int mode;
++
++	mode = dpp_connsig_mode_from_str(e);
++	if (mode < 0) {
++		if (e && *e)
++			fprintf(stderr,
++				"DPP: Unknown LIBDPP_CONNECTOR_SIG '%s' - using '%s'\n",
++				e, LIBDPP_CONNECTOR_SIG_DEFAULT);
++		mode = dpp_connsig_mode_from_str(LIBDPP_CONNECTOR_SIG_DEFAULT);
++	}
++
++	return mode < 0 ? DPP_CONNSIG_COMPAT : mode;
++}
++
+ static char *dpp_build_jws_prot_hdr(struct dpp_configurator *conf, size_t *signed1_len)
+ {
+ 	uint8_t *jws_prot_hdr;
+@@ -241,6 +297,8 @@
+ 	const uint8_t *addr[3];
+ 	size_t addrlen[3];
+ 	uint8_t *hash;
++	uint8_t *input = NULL;
++	size_t input_len;
+ 	int ret = -1;
+ 
+ 
+@@ -269,7 +327,21 @@
+ 
+ 	bufprintf("DPP: Hash value for Connector signature", hash, hash_len);
+ 
+-	sig = ecdsa_sign(conf->csign_key, hash, hash_len, &sig_len);
++	if (dpp_connsig_mode() == DPP_CONNSIG_LEGACY) {
++		pr_debug("DPP: Legacy libdpp Connector signature (LIBDPP_CONNECTOR_SIG=legacy)\n");
++		sig = ecdsa_sign(conf->csign_key, hash, hash_len, &sig_len);
++	} else {
++		/* ES256: ecdsa_sign() hashes the JWS Signing Input itself */
++		input_len = signed1_len + 1 + signed2_len;
++		input = malloc(input_len);
++		if (!input)
++			goto fail;
++
++		memcpy(input, signed1, signed1_len);
++		input[signed1_len] = '.';
++		memcpy(input + signed1_len + 1, signed2, signed2_len);
++		sig = ecdsa_sign(conf->csign_key, input, input_len, &sig_len);
++	}
+ 	if (!sig) {
+ 		pr_debug("DPP: Signature computation failed\n");
+ 		goto fail;
+@@ -301,6 +373,7 @@
+ 	free(r);
+ 	free(s);
+ 	free(hash);
++	free(input);
+ 	free(sig);
+ 	free(rs);
+ 
+@@ -4983,19 +5056,29 @@
+ 		goto fail;
+ 
+ 	signed_len = signed_end - signed_start + 1;
+-	if (hash_func == CRYPTO_HASH_ALG_SHA256)
+-		res = PLATFORM_SHA256(1, (const uint8_t **) &signed_start, &signed_len,
+-				    hash);
+-	else
++	if (hash_func != CRYPTO_HASH_ALG_SHA256)
+ 		goto fail;
+ 
+-	if (res)
+-		goto fail;
+-
+-	res = ecdsa_verify_signature_r_s(csign_pub, hash, 32 /* curve->hash_len */,
++	/* ES256: ecdsa_verify_signature_r_s() hashes the JWS Signing Input */
++	res = ecdsa_verify_signature_r_s(csign_pub, (const uint8_t *) signed_start,
++					 signed_len,
+ 					 signature, signature_len / 2,
+ 					 signature + signature_len / 2,
+ 					 signature_len / 2);
++	if (res != 1 && dpp_connsig_mode() != DPP_CONNSIG_STRICT) {
++		/* legacy libdpp form: signed over SHA-256(Signing Input) */
++		if (PLATFORM_SHA256(1, (const uint8_t **) &signed_start,
++				    &signed_len, hash))
++			goto fail;
++
++		res = ecdsa_verify_signature_r_s(csign_pub, hash, 32 /* curve->hash_len */,
++						 signature, signature_len / 2,
++						 signature + signature_len / 2,
++						 signature_len / 2);
++		if (res == 1)
++			fprintf(stderr,
++				"DPP: signedConnector has a legacy libdpp signature (over SHA-256 of the JWS Signing Input) - accepted; LIBDPP_CONNECTOR_SIG=strict rejects it\n");
++	}
+ 	if (res != 1) {
+ 		pr_debug("DPP: signedConnector signature mismatch (res=%d)\n", res);
+ 		ret = DPP_STATUS_INVALID_CONNECTOR;

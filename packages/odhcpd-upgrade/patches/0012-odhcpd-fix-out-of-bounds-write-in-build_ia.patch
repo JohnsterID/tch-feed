@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Bauer <mail@david-bauer.net>
+Date: Tue, 9 Jun 2026 20:16:40 +0200
+Subject: [PATCH 12/33] odhcpd: fix out-of-bounds write in build_ia
+
+If a error status shall be indicated, odhcpd did not validate the size
+of the available buffer correctly.
+
+Account for the additionally required space and exit early in case the
+available buffer is not sufficient.
+
+Fixes: CVE-2026-53921
+Fixes: CVE-2026-53922
+Reported-by: Ying Dong <dyingc@gmail.com>
+Reported-by: Trevor Lawrence <_SiCk@afflicted.sh>
+Signed-off-by: David Bauer <mail@david-bauer.net>
+(cherry picked from commit d329a15413387027453644cd363dca06ade28328)
+(cherry picked from commit 5119be91f5d9508ce9f3c86b0bb6d965186a336e)
+---
+ src/dhcpv6-ia.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/dhcpv6-ia.c b/src/dhcpv6-ia.c
+index 13e5f48..2aebcdf 100644
+--- a/src/dhcpv6-ia.c
++++ b/src/dhcpv6-ia.c
+@@ -806,6 +806,9 @@ static size_t build_ia(uint8_t *buf, size_t buflen, uint16_t status,
+ 			.val = htons(status),
+ 		};
+ 
++		if (buflen < ia_len + sizeof(o_status))
++			return 0;
++
+ 		memcpy(buf + ia_len, &o_status, sizeof(o_status));
+ 		ia_len += sizeof(o_status);
+ 
+-- 
+2.43.0
+

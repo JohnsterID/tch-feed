@@ -1,0 +1,60 @@
+IOPSYS map-agent and map-controller (apply after iopsys-mapcontroller-scan-request-ack.diff, in the order of
+easymesh/patches/series). Ours. Written 7 Nov 2026.
+- time_to_timestamp() in both timeutils.c (and map-agent's unused get_timestamp_old()) took the UTC offset from the
+  global `timezone`, which is the standard-time offset, so every timestamp written in summer time was one hour off:
+  on a DJA0231 at 22:19 AEDT the Channel Scan Report said "2026-11-06T22:19:35+10:00". The offset now comes from the
+  broken-down time localtime_r() filled in (tm_gmtoff, the offset in effect at that instant; _GNU_SOURCE is set by
+  the build). Winter-time and UTC timestamps keep their bytes.
+- Not changed here (fixed by iopsys-timestamp-readback.diff): timestamp_to_time() in both trees applies the parsed
+  offset on top of mktime(), so it reads a timestamp back 9-10 h early whenever TZ is not UTC; map-agent's
+  assoc_ctrl.c uses it for its own start_time, so a timed Client Association Control block written to
+  assoc_ctrl.json is dropped at the next sync from file instead of resuming.
+--- a/map-agent/src/timeutils.c
++++ b/map-agent/src/timeutils.c
+@@ -57,9 +57,12 @@
+ 
+ 	/* E.g. "2019-02-11T06:42:31.23039-08:00" */
+ 
+-	localtime_r(&tt, &res);
+ 	tzset();
+-	toff = timezone;
++	localtime_r(&tt, &res);
++	/* tch-feed patch (timestamp gmtoff): the offset in effect at tt; the
++	 * global timezone is the standard-time offset, so a timestamp
++	 * taken in summer time said +10:00 for AEDT (+11:00). */
++	toff = -res.tm_gmtoff;
+ 	sign = toff > 0 ? '-' : '+';
+ 	toff *= -1L;
+ 
+--- a/map-controller/src/timeutils.c
++++ b/map-controller/src/timeutils.c
+@@ -87,9 +87,12 @@
+ 
+ 	/* E.g. "2019-02-11T06:42:31.23039-08:00" */
+ 
+-	localtime_r(t, &res);
+ 	tzset();
+-	toff = timezone;
++	localtime_r(t, &res);
++	/* tch-feed patch (timestamp gmtoff): the offset in effect at *t; the
++	 * global timezone is the standard-time offset, so a timestamp
++	 * taken in summer time said +10:00 for AEDT (+11:00). */
++	toff = -res.tm_gmtoff;
+ 	sign = toff > 0 ? '-' : '+';
+ 	toff *= -1L;
+ 
+--- a/map-agent/src/agent_tlv.c
++++ b/map-agent/src/agent_tlv.c
+@@ -3044,9 +3044,10 @@
+ 
+ 	/* E.g. "2019-02-11T06:42:31.23039-08:00" */
+ 
+-	localtime_r(&now, &res);
+ 	tzset();
+-	toff = timezone;
++	localtime_r(&now, &res);
++	/* tch-feed patch (timestamp gmtoff): as in time_to_timestamp() (no caller) */
++	toff = -res.tm_gmtoff;
+ 	sign = toff > 0 ? '-' : '+';
+ 	toff *= -1L;
+ 

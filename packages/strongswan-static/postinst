@@ -1,0 +1,54 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A new install is enabled and started, as OpenWrt's packages are (tch-gui-unhide's IPsec extra only ever runs
+# /etc/init.d/ipsec restart). With the default /etc/ipsec.conf, charon has no connection to offer. An upgrade keeps
+# the service's state; a running charon goes on with the old binaries until /etc/init.d/ipsec restart.
+# /etc/ipsec.d is created here, not shipped: tch-gui-unhide's extra replaces /etc/ipsec.d/cacerts with a symlink
+# to /etc/ssl/certs, and certificates and keys the user adds there must survive removal. opkg --force-reinstall is a
+# removal and a new install (stopped, disabled, enabled and started again), as for OpenWrt's packages.
+# The firewall include firewall.strongswan_static (/usr/lib/strongswan-static/firewall.include) is added disabled when
+# it is missing, on an install and on an upgrade (6.1.0-1 had none); an existing section is never changed, so the
+# user's enabled stays (opkg --force-reinstall is a removal and an install: the section comes back disabled). uci
+# commit writes every pending change of a config, so with uncommitted firewall changes the section is not added and
+# the commands are printed instead.
+FW_SECTION="set firewall.strongswan_static=include
+set firewall.strongswan_static.type=script
+set firewall.strongswan_static.path=/usr/lib/strongswan-static/firewall.include
+set firewall.strongswan_static.reload=1
+set firewall.strongswan_static.enabled=0"
+fw_include() {
+  uci -q get firewall.strongswan_static > /dev/null && return 0
+  if [ -n "$(uci -q changes firewall)" ]; then
+    echo "strongswan-static: /etc/config/firewall has uncommitted changes, so the disabled firewall include was not added. After committing or reverting them:"
+    echo "$FW_SECTION" | sed 's/^/  uci /'
+    echo "  uci commit firewall"
+    return 0
+  fi
+  { echo "$FW_SECTION"; echo "commit firewall"; } | uci -q batch
+}
+for d in aacerts acerts cacerts certs crls ocspcerts private reqs; do
+  [ -e "$IPKG_INSTROOT/etc/ipsec.d/$d" ] || [ -L "$IPKG_INSTROOT/etc/ipsec.d/$d" ] || mkdir -p "$IPKG_INSTROOT/etc/ipsec.d/$d"
+done
+[ -L "$IPKG_INSTROOT/etc/ipsec.d/private" ] || chmod 700 "$IPKG_INSTROOT/etc/ipsec.d/private"
+chmod 600 "$IPKG_INSTROOT/etc/ipsec.secrets"
+if [ -n "$IPKG_INSTROOT" ]; then
+  mkdir -p "$IPKG_INSTROOT/etc/rc.d"
+  ln -sf ../init.d/ipsec "$IPKG_INSTROOT/etc/rc.d/S90ipsec"
+  ln -sf ../init.d/ipsec "$IPKG_INSTROOT/etc/rc.d/K10ipsec"
+  # an image build has no uci for the target root: the section as uci writes it
+  f="$IPKG_INSTROOT/etc/config/firewall"
+  if [ -f "$f" ] && ! grep -q "^config include 'strongswan_static'$" "$f"; then
+    printf "\nconfig include 'strongswan_static'\n\toption type 'script'\n\toption path '%s'\n\toption reload '1'\n\toption enabled '0'\n" \
+      /usr/lib/strongswan-static/firewall.include >> "$f"
+  fi
+  exit 0
+fi
+fw_include
+if [ "${PKG_UPGRADE:-0}" = 1 ]; then
+  pidof charon > /dev/null &&
+    echo "strongswan-static: charon is still the previous version; /etc/init.d/ipsec restart (drops the SAs) uses the new one."
+  exit 0
+fi
+/etc/init.d/ipsec enable
+/etc/init.d/ipsec start
+exit 0

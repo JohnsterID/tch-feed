@@ -1,0 +1,124 @@
+Traffic-separation state and client SSIDs (ours; found by the review of diffs 25-27).
+  map-agent: a Policy Config or BSS Configuration Response whose Default 802.1Q TLV has PVID 0 cleared a->pvid before
+    the handler asked whether traffic separation was on, so the teardown wasn't scheduled. Ask first.
+  map-controller: a client learned from a Topology Notification had no SSID, so diff 27's SSID check would have dropped
+    all its unassociated-station metrics; take it from the BSS, as a Topology Response does.
+  map-controller: an unassociated-station entry that is skipped no longer makes the next ones be read from its place.
+diff -ruN a/map-agent/src/agent_map.c b/map-agent/src/agent_map.c
+--- a/map-agent/src/agent_map.c
++++ b/map-agent/src/agent_map.c
+@@ -3523,6 +3523,7 @@
+ int handle_map_policy_config(void *agent, struct cmdu_buff *cmdu,
+ 			     struct node *n)
+ {
++	bool ts_was_enabled;
+ 	trace("%s: --->\n", __func__);
+ 
+ 	int idx = 0;
+@@ -3563,6 +3564,9 @@
+ 		agent_fill_metric_report_policy(a, p, ctx, pkg);
+ 	}
+ 
++	/* tch-feed patch (TS state): a Default 802.1Q TLV with PVID 0 clears a->pvid */
++	ts_was_enabled = agent_is_ts_enabled(a);
++
+ 	if (tv[MAP_POLICY_CONFIG_REQ_DEFAULT_8021Q_SETTINGS_IDX][0]) {
+ 		struct tlv_default_8021q_settings *p = (struct tlv_default_8021q_settings *)
+ 			tv[MAP_POLICY_CONFIG_REQ_DEFAULT_8021Q_SETTINGS_IDX][0]->data;
+@@ -3580,10 +3584,10 @@
+ 			a->reconfig_reason &= ~AGENT_RECONFIG_REASON_VLAN_TEARDOWN;
+ 			a->reconfig_reason |= AGENT_RECONFIG_REASON_VLAN_SETUP;
+ 			agent_fill_traffic_sep_policy(a, p);
+-		} else if (agent_is_ts_enabled(a)) {
++		} else if (ts_was_enabled) {
+ 			a->reconfig_reason |= AGENT_RECONFIG_REASON_VLAN_TEARDOWN;
+ 		}
+-	} else if (agent_is_ts_enabled(a))
++	} else if (ts_was_enabled)
+ 		a->reconfig_reason |= AGENT_RECONFIG_REASON_VLAN_TEARDOWN;
+ 
+ 	/* set reload timer */
+@@ -6523,6 +6527,7 @@
+ int handle_bss_configuration_response(void *agent, struct cmdu_buff *cmdu,
+ 				      struct node *n)
+ {
++	bool ts_was_enabled;
+ 	trace("%s: --->\n", __func__);
+ 
+ 	int i;
+@@ -6545,6 +6550,9 @@
+ 		++i;
+ 	}
+ 
++	/* tch-feed patch (TS state): a Default 802.1Q TLV with PVID 0 clears a->pvid */
++	ts_was_enabled = agent_is_ts_enabled(a);
++
+ 	/* Zero or one Default 802.1Q Settings TLV */
+ 	tlv = tlvs[BSS_CFG_RESP_DEFAULT_8021Q_SETTINGS_IDX][0];
+ 	if (tlv)
+@@ -6562,10 +6570,10 @@
+ 			a->reconfig_reason &= ~AGENT_RECONFIG_REASON_VLAN_TEARDOWN;
+ 			a->reconfig_reason |= AGENT_RECONFIG_REASON_VLAN_SETUP;
+ 			agent_fill_traffic_sep_policy(a, ts_tlv);
+-		} else if (agent_is_ts_enabled(a)) {
++		} else if (ts_was_enabled) {
+ 			a->reconfig_reason |= AGENT_RECONFIG_REASON_VLAN_TEARDOWN;
+ 		}
+-	} else if (agent_is_ts_enabled(a))
++	} else if (ts_was_enabled)
+ 		a->reconfig_reason |= AGENT_RECONFIG_REASON_VLAN_TEARDOWN;
+ 
+ 	timer_set(&a->reload_scheduler, RELOAD_TIMEOUT * 1000);
+diff -ruN a/map-controller/src/cntlr_map.c b/map-controller/src/cntlr_map.c
+--- a/map-controller/src/cntlr_map.c
++++ b/map-controller/src/cntlr_map.c
+@@ -251,6 +251,11 @@
+ 						node_del_sta(old_n, s);
+ 				}
+ 
++				/* tch-feed patch: the client's SSID, as a Topology Response sets it */
++				memset(s->ssid, 0, sizeof(s->ssid));
++				s->ssidlen = (fh ? fh : bh)->bss->ssidlen;
++				memcpy(s->ssid, (fh ? fh : bh)->bss->ssid, s->ssidlen);
++
+ 				memcpy(s->de_sta->bssid, ev->bssid, 6);
+ 				node_add_sta(n, s);
+ 
+@@ -288,6 +293,11 @@
+ 				memcpy(s->bssid, ev->bssid, 6);
+ 				s->state = STA_CONNECTED;
+ 
++				/* tch-feed patch: the client's SSID, as a Topology Response sets it */
++				memset(s->ssid, 0, sizeof(s->ssid));
++				s->ssidlen = (fh ? fh : bh)->bss->ssidlen;
++				memcpy(s->ssid, (fh ? fh : bh)->bss->ssid, s->ssidlen);
++
+ 				memcpy(s->de_sta->bssid, ev->bssid, 6);
+ 				node_add_sta(n, s);
+ 
+@@ -2995,6 +3005,8 @@
+ 			struct netif_iface *fh = NULL;
+ 			struct sta *s;
+ 
++			offset += sizeof(*b);	/* tch-feed patch: also for a skipped entry */
++
+ 			s = cntlr_find_sta(c->sta_table, b->macaddr);
+ 			if (!s) {
+ 				cntlr_dbg(LOG_STA,
+@@ -3021,7 +3033,6 @@
+ 				cntlr_dbg(LOG_STA,
+ 					  "%s: Skip Unassoc-STA metric for " MACFMT ": no BSS with its SSID on " MACFMT "\n",
+ 					  __func__, MAC2STR(b->macaddr), MAC2STR(n->almacaddr));
+-				offset += sizeof(*b);
+ 				continue;
+ 			}
+ 
+@@ -3057,8 +3068,6 @@
+ 
+ 			if (iidx < INFORM_STA_MAXNUM - 1)
+ 				memcpy(&inform_stalist[6 * iidx++], s->de_sta->macaddr, 6);
+-
+-			offset += sizeof(*b);
+ 		}
+ 	}
+ 

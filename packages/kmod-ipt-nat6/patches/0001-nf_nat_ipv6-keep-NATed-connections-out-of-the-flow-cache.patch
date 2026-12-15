@@ -1,0 +1,55 @@
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Subject: [PATCH 1/2] nf_nat_ipv6: keep NATed connections out of the Broadcom flow cache
+
+The Broadcom flow cache (Blog/pktflow) keeps one IPv6 tuple per flow and no
+IPv6 address rewrite. On a DJA0231 (20.3.c, 4.1.52) a masqueraded IPv6 flow
+left translated for its first packet only; the flow cache then forwarded the
+rest with the client's own source address (17,012 of 17,013 UDP packets).
+Per-rule SKIPLOG kept the packets translated, but busy NATed conntracks were
+still destroyed mid-flow and a loose pickup without NAT followed.
+
+Clear IPS_BLOG_BIT on every IPv6 conntrack that has a NAT binding and skip the
+current packet's blog: nf_conntrack_in() then skips the blog of every later
+packet in both directions, the way the conntrack core keeps helper flows in
+Linux. Routed (untranslated) IPv6 keeps the flow cache.
+
+--- a/net/ipv6/netfilter/nf_nat_l3proto_ipv6.c	2026-11-25 18:50:08.698146358 +1100
++++ b/net/ipv6/netfilter/nf_nat_l3proto_ipv6.c	2026-11-25 18:50:08.709181254 +1100
+@@ -25,6 +25,29 @@
+ #include <net/netfilter/nf_nat_l3proto.h>
+ #include <net/netfilter/nf_nat_l4proto.h>
+ 
++#if defined(CONFIG_BCM_KF_BLOG) && defined(CONFIG_BLOG)
++#include <linux/blog.h>
++
++/* The Broadcom flow cache keeps one IPv6 tuple per flow and no IPv6 address
++ * rewrite: a translated IPv6 flow it learns is forwarded with the original
++ * addresses. Keep NATed IPv6 connections in Linux the way conntrack helpers
++ * are kept: with IPS_BLOG_BIT clear, nf_conntrack_in() skips the blog of every
++ * later packet in both directions; this packet's blog is skipped here.
++ */
++static inline void nf_nat_ipv6_noblog(struct nf_conn *ct, struct sk_buff *skb)
++{
++	if (!(ct->status & IPS_NAT_MASK))
++		return;
++	if (test_bit(IPS_BLOG_BIT, &ct->status))
++		clear_bit(IPS_BLOG_BIT, &ct->status);
++	blog_skip(skb, blog_skip_reason_ct_status_donot_blog);
++}
++#else
++static inline void nf_nat_ipv6_noblog(struct nf_conn *ct, struct sk_buff *skb)
++{
++}
++#endif
++
+ static const struct nf_nat_l3proto nf_nat_l3proto_ipv6;
+ 
+ #ifdef CONFIG_XFRM
+@@ -348,6 +371,7 @@
+ 			goto oif_changed;
+ 	}
+ 
++	nf_nat_ipv6_noblog(ct, skb);
+ 	return nf_nat_packet(ct, ctinfo, ops->hooknum, skb);
+ 
+ oif_changed:

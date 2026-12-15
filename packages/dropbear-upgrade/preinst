@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Refuse before anything is unpacked unless the stock dropbear and its init script are the 20.3.c files. On an upgrade
+# the old package's dropbear may be bound over /usr/sbin/dropbear; the stock copy under /rom is checked in any case.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+STOCK_BIN=acda60071d52926b099cf016f1a844ac0a45a436ba59a86a7ce5efb0d820256b
+STOCK_INIT=622b47d80bf12508a052af8fa2f3c5b7298d0134414c28ba09db5deee0c924f5
+ROM=${DROPBEAR_UPGRADE_ROM:-/rom}
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+no() { echo "dropbear-upgrade: $*; not installing" >&2; exit 1; }
+[ "$(sha /etc/init.d/dropbear)" = "$STOCK_INIT" ] || no "/etc/init.d/dropbear is not the stock 20.3.c init script"
+[ "$(sha "$ROM/usr/sbin/dropbear")" = "$STOCK_BIN" ] || no "$ROM/usr/sbin/dropbear is not the stock 20.3.c dropbear"
+if grep -q ' /usr/sbin/dropbear ' "${DROPBEAR_UPGRADE_PROC:-/proc}/mounts" 2>/dev/null; then
+	[ "$1" = upgrade ] || no "/usr/sbin/dropbear is already a mount point (another experiment?)"
+else
+	[ "$(sha /usr/sbin/dropbear)" = "$STOCK_BIN" ] || no "/usr/sbin/dropbear is not the stock 20.3.c dropbear"
+fi
+exit 0

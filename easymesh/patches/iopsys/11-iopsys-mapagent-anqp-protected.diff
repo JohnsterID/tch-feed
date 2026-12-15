@@ -1,0 +1,27 @@
+IOPSYS map-agent (055ca033; apply after iopsys-mapagent-bsta-disallow.diff, in the order of easymesh/patches/series).
+Ours. Tested on a DJA0231, 6 Nov 2026.
+- map-agent agent_ubus_events.c check_protocol(): iopsys-mapagent-tunneled.diff tunnels an ANQP request for the
+  Neighbor Report (type 4) only for a Public Action frame (category 4). With PMF (the stock 'pmf enabled' on both
+  radios) an associated station sends its GAS Initial Request as a Protected Dual of Public Action frame (category
+  9), which uses the same action field values, so an Intel 3160 client's query on a DJA0231 was never tunneled.
+  Category 9 with action 0x0a now goes through the same ANQP Query List check.
+diff --git a/map-agent/src/agent_ubus_events.c b/map-agent/src/agent_ubus_events.c
+index c1d3ae8..95d38aa 100644
+--- a/map-agent/src/agent_ubus_events.c
++++ b/map-agent/src/agent_ubus_events.c
+@@ -423,8 +423,14 @@ static void check_protocol(const char *framestr, uint8_t *protocol)
+ 
+ 	/* tch-feed patch (tunneled anqp): type 4 is "ANQP request for Neighbor
+ 	 * Report" (TUN_MSG_ANQP_NBR_RPT)
++	 *
++	 * tch-feed patch (protected anqp): with PMF an associated station sends
++	 * its GAS Initial Request as a Protected Dual of Public Action frame
++	 * (category 9), which uses the Public Action field values (IEEE 802.11,
++	 * "Protected Dual of Public Action frames"), so action 0x0a is the GAS
++	 * Initial Request there too.
+ 	 */
+-	if (category == 0x04 && action == 0x0a &&
++	if ((category == 0x04 || category == 0x09) && action == 0x0a &&
+ 	    gas_is_anqp_nbr_req(frame + offset, len - offset))
+ 		*protocol = 0x04;
+ 

@@ -1,0 +1,21 @@
+Fix-up for woziwrt map-controller 986 (12; ours, 17 Nov 2026): 986 makes map-controller treat a message id of 0
+as "not sent", but ieee1905d's allocator hands out 0 once per wrap (after 0xfffe it skips 0xffff by incrementing to
+0), so one real send in 65,536 would be reported as a failure. The allocator now skips both 0xffff and 0, as its
+init already does for 0 (midgen.c).
+
+--- a/src/midgen.c
++++ b/src/midgen.c
+@@ -131,8 +131,11 @@
+ 	sem_wait(&m->s);
+ 	ret = m->mid;
+ 	m->mid++;
+-	if (m->mid == 0xffff)
+-		m->mid++;
++	/* tch-feed patch (mid never zero): 0xffff is the callers' failure value and,
++	 * with map-controller 986 (woziwrt layer 12), 0 means "not sent"; the
++	 * increment after 0xffff used to wrap to 0 and hand that out */
++	if (m->mid == 0xffff || m->mid == 0)
++		m->mid = 1;
+ 	/* fprintf(stderr, "%s: returned mid = 0x%04x   next mid = %hu (0x%04x)\n",
+ 		__func__, ret, m->mid, m->mid); */
+ 	sem_post(&m->s);

@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stops the helper and waits for its exit (on an upgrade too: postinst starts the new one), so it never leaves a loss
+# report of its own behind.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+/etc/init.d/lag-linkwatch stop_wait
+exit 0

@@ -1,0 +1,132 @@
+SPDX-License-Identifier: BSD-3-Clause
+
+wpa_supplicant: a join that no AP answered is not counted toward a temporary disable
+
+With ap_scan=2 the driver selects and joins the AP, so wpa_supplicant cannot tell an uplink
+AP that is gone from one that refuses it. Every join that times out (the -Dwl backend reports
+"no network found" and "no association" as a timed-out association reject; the ap_scan=2
+authentication timeout ends with a local deauthentication) counted as a connection failure.
+From the fourth in a row each one disabled the network for 10, 20, 30, 60, 60, 90 s ... and
+up to 300 s, so after an outage of a few minutes the uplink came back up to 90 s late.
+
+Such a failure is now marked conn_fail_nonet: it does not raise consecutive_conn_failures
+(so no temporary disable) and the next try follows a schedule of its own, 1, 2, 4, 8, 16 and
+then every 30 s, reset by a completed connection. A refusal with a status code, a failed SAE
+exchange and a failed 4-way handshake count as before, so a wrong password still backs off.
+The backend reports a join the AP refused as not timed out, so that one counts too.
+A network selected by hand (select_network) and a FLUSH start the schedule again at 1 s.
+For the -Dwl backend only; not proposed upstream.
+
+diff --git a/wpa_supplicant/ctrl_iface.c b/wpa_supplicant/ctrl_iface.c
+index bcbcb25..ff4c2e1 100644
+--- a/wpa_supplicant/ctrl_iface.c
++++ b/wpa_supplicant/ctrl_iface.c
+@@ -8857,6 +8857,7 @@ static void wpa_supplicant_ctrl_iface_flush(struct wpa_supplicant *wpa_s)
+ 	wpa_s->sta_uapsd = 0;
+ 
+ 	wpa_s->consecutive_conn_failures = 0;
++	wpa_s->nonet_conn_failures = 0;
+ 
+ 	wpa_drv_radio_disable(wpa_s, 0);
+ 	wpa_bssid_ignore_clear(wpa_s);
+diff --git a/wpa_supplicant/events.c b/wpa_supplicant/events.c
+index 49917f7..9e9183f 100644
+--- a/wpa_supplicant/events.c
++++ b/wpa_supplicant/events.c
+@@ -5854,7 +5854,9 @@ static void wpas_event_assoc_reject(struct wpa_supplicant *wpa_s,
+ 	}
+ #endif /* CONFIG_FILS */
+ 
++	wpa_s->conn_fail_nonet = data->assoc_reject.timed_out;
+ 	wpas_connection_failed(wpa_s, bssid, link_bssids);
++	wpa_s->conn_fail_nonet = 0;
+ 	wpa_supplicant_mark_disassoc(wpa_s);
+ }
+ 
+diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
+index 037bfa3..ef54518 100644
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -220,6 +220,9 @@ static void wpa_supplicant_timeout(void *eloop_ctx, void *timeout_ctx)
+ {
+ 	struct wpa_supplicant *wpa_s = eloop_ctx;
+ 	const u8 *bssid = wpa_s->bssid;
++	int nonet = wpa_s->wpa_state == WPA_AUTHENTICATING ||
++		wpa_s->wpa_state == WPA_ASSOCIATING;
++
+ 	if (!is_zero_ether_addr(wpa_s->pending_bssid) &&
+ 	    (wpa_s->wpa_state == WPA_AUTHENTICATING ||
+ 	     wpa_s->wpa_state == WPA_ASSOCIATING))
+@@ -228,8 +231,15 @@ static void wpa_supplicant_timeout(void *eloop_ctx, void *timeout_ctx)
+ 		MAC2STR(bssid));
+ 	wpa_bssid_ignore_add(wpa_s, bssid);
+ 	wpa_sm_notify_disassoc(wpa_s->wpa);
++	/* no AP answered before the timeout: the disconnect that follows is
++	 * not a counted connection failure, and it sets the next try */
++	wpa_s->conn_fail_nonet = nonet;
+ 	wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_DEAUTH_LEAVING);
++	nonet = wpa_s->conn_fail_nonet == 2; /* wpas_connection_failed ran */
++	wpa_s->conn_fail_nonet = 0;
+ 	wpa_s->reassociate = 1;
++	if (nonet)
++		return;
+ 
+ 	/*
+ 	 * If we timed out, the AP or the local radio may be busy.
+@@ -1119,6 +1129,7 @@ void wpa_supplicant_set_state(struct wpa_supplicant *wpa_s,
+ #endif /* CONFIG_CTRL_IFACE || !CONFIG_NO_STDOUT_DEBUG */
+ 		wpas_clear_temp_disabled(wpa_s, ssid, 1);
+ 		wpa_s->consecutive_conn_failures = 0;
++		wpa_s->nonet_conn_failures = 0;
+ 		wpa_s->new_connection = 0;
+ 		wpa_drv_set_operstate(wpa_s, 1);
+ #ifndef IEEE8021X_EAPOL
+@@ -5045,6 +5056,8 @@ void wpa_supplicant_select_network(struct wpa_supplicant *wpa_s,
+ 
+ 	if (ssid)
+ 		wpas_clear_temp_disabled(wpa_s, ssid, 1);
++	/* a network selected by hand starts the no-AP schedule again */
++	wpa_s->nonet_conn_failures = 0;
+ 
+ 	/*
+ 	 * Mark all other networks disabled or mark all networks enabled if no
+@@ -8434,6 +8447,23 @@ void wpas_connection_failed(struct wpa_supplicant *wpa_s, const u8 *bssid,
+ 		}
+ 	}
+ 
++	if (wpa_s->conn_fail_nonet) {
++		/* No AP answered: not evidence of wrong credentials, so no
++		 * temporary disable. Retry after 1, 2, 4, 8, 16 and then every
++		 * 30 s, replacing any sooner scan already requested. */
++		unsigned int n = wpa_s->nonet_conn_failures++;
++
++		timeout = n < 5 ? 1000 << n : 30000;
++		wpa_dbg(wpa_s, MSG_DEBUG,
++			"No AP answered (%u in a row) --> request scan in %d ms",
++			wpa_s->nonet_conn_failures, timeout);
++		wpa_supplicant_cancel_scan(wpa_s);
++		wpa_s->normal_scans = 0;
++		wpa_supplicant_req_scan(wpa_s, timeout / 1000, 0);
++		wpa_s->conn_fail_nonet = 2;
++		return;
++	}
++
+ 	wpa_s->consecutive_conn_failures++;
+ 
+ 	if (wpa_s->consecutive_conn_failures > 3 && wpa_s->current_ssid) {
+diff --git a/wpa_supplicant/wpa_supplicant_i.h b/wpa_supplicant/wpa_supplicant_i.h
+index 110a864..56b230a 100644
+--- a/wpa_supplicant/wpa_supplicant_i.h
++++ b/wpa_supplicant/wpa_supplicant_i.h
+@@ -842,6 +842,11 @@ struct wpa_supplicant {
+ 
+ 	/* Number of connection failures since last successful connection */
+ 	unsigned int consecutive_conn_failures;
++	/* The failure being handled is a join no AP answered (it timed out
++	 * before an association): not counted toward a temporary disable,
++	 * retried on the schedule of nonet_conn_failures. */
++	int conn_fail_nonet;
++	unsigned int nonet_conn_failures;
+ 
+ 	/**
+ 	 * scan_req - Type of the scan request

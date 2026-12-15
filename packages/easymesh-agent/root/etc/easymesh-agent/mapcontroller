@@ -1,0 +1,31 @@
+# easymesh-agent template for IOPSYS mapcontroller (used with main.controller '1'), rendered to
+# /var/run/easymesh-agent/config/mapcontroller at start. SSID and key per band: main.ssid/main.key_file, else this
+# router's wl0 (2.4 GHz) and wl1 (5 GHz) SSID and key, and 'hidden' from their stock 'public', so onboarding (and the
+# R6 BSS Advanced Configuration TLV in each M2) re-applies what is there. WPA2-PSK only on the stock fronthaul radios.
+config controller 'controller'
+	option enabled '1'
+	option profile '@PROFILE@'
+	option registrar '2 5'
+	option debug '0'
+	option resend_num '2'
+	option enable_ts '0'
+	option primary_vid '0'
+	option acs '0'
+	option dpp_uri_file '/var/run/easymesh-agent/dpp_uris.json'
+	option assoc_ctrl_file '/var/run/easymesh-agent/cntrl_assoc_ctrl.json'
+
+config ap
+	option band '2'
+	option ssid '@SSID2@'
+	option encryption 'psk2'
+	option key '@KEY2@'
+	option type 'fronthaul'
+	option hidden '@HID2@'
+
+config ap
+	option band '5'
+	option ssid '@SSID5@'
+	option encryption 'psk2'
+	option key '@KEY5@'
+	option type 'fronthaul'
+	option hidden '@HID5@'

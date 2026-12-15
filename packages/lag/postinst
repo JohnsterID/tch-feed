@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Adds the boot link (S99). Nothing starts here: a first install has lag.global.enabled 0 (the default config), and an
+# upgrade keeps a running bond (prerm leaves it up). With lag enabled and no bond0, say how to start it; a start
+# refused by the boot guard (/etc/lag.failed) stays refused.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+/etc/init.d/lag enable
+if [ "$(uci -q get lag.global.enabled)" != 1 ]; then
+	echo "lag: installed, disabled (uci set lag.global.enabled=1; uci commit lag; /etc/init.d/lag start)" >&2
+elif [ ! -e /sys/class/net/bond0 ]; then
+	echo "lag: installed, enabled, bond0 not running (/etc/init.d/lag start, or the next boot)" >&2
+fi
+exit 0

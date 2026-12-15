@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal stops and disables the service (charon deletes its SAs and policies as it stops), removes the firewall
+# include's rules and chains and its section firewall.strongswan_static (not while /etc/config/firewall has
+# uncommitted changes, which uci commit would write too: then it says how). An upgrade keeps all of it.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+/etc/init.d/ipsec stop
+/etc/init.d/ipsec disable
+/usr/lib/strongswan-static/firewall.include stop
+if uci -q get firewall.strongswan_static > /dev/null; then
+  if [ -n "$(uci -q changes firewall)" ]; then
+    echo "strongswan-static: /etc/config/firewall has uncommitted changes, so the include section stays (its script is gone). After committing or reverting them: uci delete firewall.strongswan_static; uci commit firewall"
+  else
+    uci -q delete firewall.strongswan_static
+    uci -q commit firewall
+  fi
+fi
+exit 0

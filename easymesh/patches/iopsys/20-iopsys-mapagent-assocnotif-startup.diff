@@ -1,0 +1,127 @@
+IOPSYS map-agent (apply after iopsys-mapcontroller-bsteer-request-ack.diff, with or without the woziwrt layer
+patches/woziwrt, in the order of easymesh/patches/series). Ours. Written 17 Nov 2026.
+- map-agent agent.c agent_init_interfaces_post_actions(): the start-up Association Status Notification (0x8025) of a
+  BSS with a station limit was sent before a controller was known (destination 00:00:00:00:00:00, ieee1905 send
+  rc -1 on a DJA0231, 6 Nov 2026) and sent_assocnotif was set anyway, so it was never repeated: a BSS already full when
+  the agent starts stayed "allowed" at the controller until its next change. send_assoc_status_notification() now
+  returns -1 when no controller address is known (the configured one, else the one just learnt from the
+  AP-Autoconfiguration Response), the flag is set only after a send, and handle_ap_autoconfig_response() sends the
+  pending notifications (agent_send_pending_assoc_status()) when a new controller is found.
+- wifi_add_sta() roam path: a station that moves frees a slot on the BSS it left (oldap); agent_modify_assoc_status()
+  was called with the BSS it joined, so an MBO disallow written for the old BSS stayed. With wifimngr-tch
+  (2026.11.06-2 and later) that disallow is never written by the shim for a full BSS (the firmware already holds its
+  own reason 2, which it clears on the leave), so this has no effect on a DJA0231 (I).
+--- a/map-agent/src/agent.c
++++ b/map-agent/src/agent.c
+@@ -1789,8 +1789,10 @@
+ 				if (oldap->num_sta > 0) {
+ 					oldap->num_sta--;
+ 					if (oldap->num_sta == oldap->max_sta - 1) {
+-						/* Set association mode in driver and update config */
+-						agent_modify_assoc_status(ap, true);
++						/* Set association mode in driver and update config
++						 * tch-feed patch (assoc notif startup): of the BSS the
++						 * station left (oldap), not the one it joined */
++						agent_modify_assoc_status(oldap, true);
+ 						/* Notify ctrl that adding STA is allowed again */
+ 						agent_notify_assoc_status(a, oldap->bssid, true);
+ 					}
+@@ -3916,6 +3918,26 @@
+ 	return num_sta;
+ }
+ 
++/* tch-feed patch (assoc notif startup): the start-up Association Status Notification
++ * of every BSS with a station limit that had no controller to go to, sent once a
++ * controller is found (handle_ap_autoconfig_response) */
++void agent_send_pending_assoc_status(struct agent *a)
++{
++	struct wifi_radio_element *re = NULL;
++
++	list_for_each_entry(re, &a->radiolist, list) {
++		struct netif_ap *ap = NULL;
++
++		list_for_each_entry(ap, &re->aplist, list) {
++			if (!ap->max_sta || ap->sent_assocnotif)
++				continue;
++			if (!agent_notify_assoc_status(a, ap->bssid,
++						       ap->num_sta >= ap->max_sta ? false : true))
++				ap->sent_assocnotif = true;
++		}
++	}
++}
++
+ void agent_init_interfaces_post_actions(struct agent *a)
+ {
+ 	trace("%s: --->\n", __func__);
+@@ -3934,10 +3956,13 @@
+ 			/* Add stations to the interface */
+ 			num_sta = agent_ap_add_stations(a, ap);
+ 
+-			/* Notify ctrl once upon start if adding STA is allowed */
++			/* Notify ctrl once upon start if adding STA is allowed.
++			 * tch-feed patch (assoc notif startup): only a notification that had a
++			 * controller to go to counts as sent; otherwise
++			 * agent_send_pending_assoc_status() sends it once one is found */
+ 			if (ap->max_sta && !ap->sent_assocnotif) {
+-				agent_notify_assoc_status(a, ap->bssid, num_sta >= ap->max_sta ? false : true);
+-				ap->sent_assocnotif = true;
++				if (!agent_notify_assoc_status(a, ap->bssid, num_sta >= ap->max_sta ? false : true))
++					ap->sent_assocnotif = true;
+ 			}
+ 		}
+ 
+--- a/map-agent/src/agent.h
++++ b/map-agent/src/agent.h
+@@ -1027,6 +1027,7 @@
+ 
+ void agent_reload_local_cntlr(struct agent *a, bool on);
+ void agent_disable_local_cntlr(struct agent *a);
++void agent_send_pending_assoc_status(struct agent *a);   /* tch-feed patch (assoc notif startup) */
+ 
+ void agent_schedule_fh_disable(struct agent *a);
+ void wifiagent_log_cntlrinfo(struct agent *a, uint8_t *secondary_almac);
+--- a/map-agent/src/agent_map.c
++++ b/map-agent/src/agent_map.c
+@@ -504,19 +504,30 @@
+ {
+ 	struct node *n = NULL;
+ 	struct cmdu_buff *cmdu;
++	/* tch-feed patch (assoc notif startup): the configured controller address is
++	 * zero until the config reload after the first discovery; use the one the
++	 * agent has just learnt then, and report -1 when no controller is known at
++	 * all (the send would go to 00:00:00:00:00:00 and fail), so a caller can
++	 * send again later */
++	uint8_t *cntlr = a->cfg.cntlr_almac;
++
++	if (hwaddr_is_zero(cntlr))
++		cntlr = a->cntlr_almac;
++	if (hwaddr_is_zero(cntlr))
++		return -1;
+ 
+ 	/* TODO: ensure 1905 sends msg as reliable multicast */
+ 
+ 	/* cntlr may not have its own node allocated */
+ 	cmdu = agent_gen_association_status_notify(a, num_data, data);
+ 	if (cmdu) {
+-		memcpy(cmdu->origin, a->cfg.cntlr_almac, ETH_ALEN);
++		memcpy(cmdu->origin, cntlr, ETH_ALEN);
+ 		agent_send_cmdu(a, cmdu);
+ 		cmdu_free(cmdu);
+ 	}
+ 
+ 	list_for_each_entry(n, &a->nodelist, list) {
+-		if (!memcmp(n->alid, a->cfg.cntlr_almac, ETH_ALEN))
++		if (!memcmp(n->alid, cntlr, ETH_ALEN))
+ 			/* skip cntlr - already sent */
+ 			continue;
+ 
+@@ -1606,6 +1617,9 @@
+ 
+ 		/* report status of the new map controller to user */
+ 		wifiagent_log_cntlrinfo(a, NULL);
++
++		/* tch-feed patch (assoc notif startup) */
++		agent_send_pending_assoc_status(a);
+ 	}
+ 
+ 	if (re->state == AUTOCFG_ACTIVE) {

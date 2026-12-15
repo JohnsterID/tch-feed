@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# An upgrade: note the version it comes from (opkg runs the new preinst as `preinst upgrade OLD-VERSION`), so the
+# postinst can carry a kept configuration's old defaults forward. A fresh install drops a stale note.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+RUN=/var/run/wl-sta-uplink
+if [ "$1" = upgrade ] && [ -n "$2" ]; then
+	(umask 077; mkdir -p "$RUN" && printf '%s\n' "$2" > "$RUN/upgrade-from")
+else
+	rm -f "$RUN/upgrade-from"
+fi
+exit 0

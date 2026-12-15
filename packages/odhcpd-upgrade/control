@@ -1,0 +1,20 @@
+Package: odhcpd-upgrade
+Version: 2026.12.13-1
+Architecture: arm_cortex-a9
+Depends: odhcpd (= 2020-03-14-6594c6b1-3), kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://github.com/openwrt/odhcpd (6594c6b1) + packages/odhcpd-upgrade/patches
+SourceDateEpoch: 1797120000
+License: GPL-2.0-only AND LGPL-2.1-only AND ISC AND BSD-3-Clause AND BSD-2-Clause AND MIT AND GPL-3.0-or-later
+LicenseFiles: COPYING
+Section: net
+Priority: optional
+Description: The stock 20.3.c odhcpd (DHCPv6 server, router advertisements) with upstream's 2026 fixes, reversibly.
+ The same odhcpd version as the firmware's (2020-03-14, 6594c6b1), so /etc/config/dhcp, the stock
+ init script and the GUI keep working, with the fixes for CVE-2026-53918, CVE-2026-53920,
+ CVE-2026-53921 and CVE-2026-53922 and other upstream fixes for malformed DHCPv6 and neighbour
+ discovery packets. Static, and bind-mounted over /usr/sbin/odhcpd, so the firmware's files are
+ never written: removal (or a reboot with the package disabled) brings back the stock binary. A
+ start that isn't confirmed healthy within about 6.5 minutes is reverted, and so is one that procd
+ stops respawning later; a crash reboot within an hour of the bind counts too. After a failed
+ attempt the stock odhcpd is kept.

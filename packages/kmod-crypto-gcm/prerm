@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: unload the modules that nothing uses (in reverse dependency order). One that an SA or another module
+# still uses stays loaded until the next boot; removal goes ahead. An upgrade keeps the loaded modules.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+for f in gcm ctr ghash-generic gf128mul ; do
+  m=$(echo $f | tr - _)
+  grep -q "^$m " /proc/modules || continue
+  rmmod $m 2>/dev/null || echo "kmod-crypto-gcm: $f is in use; it stays loaded until the next boot" >&2
+done
+exit 0

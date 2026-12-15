@@ -1,0 +1,16 @@
+Package: packet-steering
+Version: 2026.11.22-2
+Architecture: all
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: packages/packet-steering
+SourceDateEpoch: 1795305600
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Description: Receive packet steering for the Ethernet ports and xDSL netdevs, off the driver's RX thread's CPU (opt-in).
+ The stock Ethernet and xDSL drivers receive in one kernel thread each (bcmsw_rx, bcmxtm_rx), pinned to CPU0, so a
+ packet the Runner and the flow cache don't forward crosses the whole stack on CPU0. This sets rps_cpus on those
+ netdevs to every online CPU except the RX thread's (CPU1): IPsec through the router +40-60 %, the CPU forwarding
+ path +24-31 % (DJA0231). Costs: kernel WireGuard LAN to client -2.5 to -6 %; UDP into one program on the router
+ above ~250 Mbit/s loses more. Not the stock network.globals.packet_steering, which uses every CPU and reaches
+ neither port. Installing is the opt-in (/etc/config/packet_steering); removal restores the previous values.

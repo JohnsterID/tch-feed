@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Adds the boot link (S20; not on an upgrade) and starts, so the ports are steered at once (a start on an upgrade restores the values
+# found before and applies them again). In an offline root (image build) only the boot link is made.
+if [ -n "${IPKG_INSTROOT:-}" ]; then
+	mkdir -p "$IPKG_INSTROOT/etc/rc.d"
+	ln -sf ../init.d/packet-steering "$IPKG_INSTROOT/etc/rc.d/S20packet-steering"
+	exit 0
+fi
+# an upgrade keeps the boot link as the user left it (opkg sets PKG_UPGRADE 1, as for the stock default_postinst)
+[ "${PKG_UPGRADE:-0}" = 1 ] || /etc/init.d/packet-steering enable
+/etc/init.d/packet-steering start
+/etc/init.d/packet-steering status >&2
+exit 0

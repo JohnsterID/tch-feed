@@ -1,0 +1,23 @@
+Package: kmod-ipt-nat6
+Version: 2026.12.14-1
+Architecture: arm_cortex-a9
+Depends: kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a), kmod-nf-nat, kmod-ipt-nat, kmod-nf-conntrack6, kmod-nf-conntrack-netlink, kmod-nf-ipt6, conntrack
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://download.iopsys.eu/iopsys/opensdk/bcmopen-SPHINX-dfc76b792313df765ce7462954899e673cd86d27.tar.gz (kernel/linux-4.1/net/ipv6/netfilter/nf_nat_l3proto_ipv6.c, nf_nat_proto_icmpv6.c, nf_nat_masquerade_ipv6.c, ip6table_nat.c, ip6t_MASQUERADE.c, ip6t_NPT.c, and include/net/netfilter/nf_conntrack.h), with packages/kmod-ipt-nat6/patches and the struct nf_conn overlay that scripts/build-kmod.py ipt-nat6 writes into nf_conntrack.h
+SourceDateEpoch: 1797206400
+License: GPL-2.0-only AND GPL-3.0-or-later
+LicenseFiles: COPYING
+Section: kernel
+Priority: optional
+Description: IPv6 NAT (NAT66 masquerade, SNAT/DNAT, NPTv6) for the stock 20.3.c kernel (4.1.52).
+ The stock configuration has no IPv6 NAT, so 20.3.c has no ip6tables nat table. These are nf_nat_ipv6,
+ nf_nat_masquerade_ipv6, ip6table_nat, ip6t_MASQUERADE and ip6t_NPT from Broadcom's public BSP 5.02L.07p1, built
+ against the stock kernel ABI (with the stock struct nf_conn layout) and patched so that NATed IPv6 stays out of the
+ Broadcom flow cache, which can't rewrite IPv6 addresses. Loaded now and at boot (/etc/modules.d/ipt-nat6). NAT
+ rules are fw3 "config nat" sections with option family 'ipv6'. Adds the fw3 include firewall.kmod_ipt_nat6, which
+ deletes the IPv6 conntrack entries after each firewall start and restart, so a flow that sent while the nat table
+ was rebuilt gets NATed again. Limits: the vendor ip6_forward() drops forwarded ULA traffic on a WAN device
+ (IFF_WANDEV) before the FORWARD hook, so a ULA LAN can't be NATed onto the WAN (a WireGuard tunnel is not a WAN
+ device); NATed IPv6 bypasses the flow cache, about 80-110 Mbit/s TCP on a DJA0231 against about 255 routed; the
+ stock ip6tables has no SNPT/DNPT target, so NPT needs another ip6tables. A router behind a router should use odhcpd
+ relay mode instead of NAT.

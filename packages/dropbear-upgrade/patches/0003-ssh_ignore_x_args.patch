@@ -1,0 +1,16 @@
+OpenWrt's package/network/services/dropbear/patches/130-ssh_ignore_x_args.patch (openwrt/openwrt 8e7c59532fa938bfcc73c28368a4daf37bf54f3d, unchanged).
+As in the stock dropbear: ssh accepts -x.
+
+--- a/src/cli-runopts.c
++++ b/src/cli-runopts.c
+@@ -357,6 +357,10 @@ void cli_getopts(int argc, char ** argv)
+ 				case 'z':
+ 					opts.disable_ip_tos = 1;
+ 					break;
++				case 'x':
++					/* compatibility with openssh cli
++					 * ("-x" disables X11 forwarding) */
++					break;
+ 				default:
+ 					fprintf(stderr,
+ 						"WARNING: Ignoring unknown option -%c\n", c);

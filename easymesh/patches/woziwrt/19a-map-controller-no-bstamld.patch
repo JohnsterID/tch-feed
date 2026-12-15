@@ -1,0 +1,18 @@
+Fix-up for woziwrt map-controller 99999999b (ours, 25 Oct 2026): our struct node has no bstamld (no MLO), so
+the bSTA-MLD fallback of the steer_backhaul bSTA lookup is dropped. Apply after 19-map-controller-99999999b.
+
+--- a/src/cntlr_commands_impl.c
++++ b/src/cntlr_commands_impl.c
+@@ -2081,11 +2081,7 @@
+ 		return true;
+ 	}
+ 
+-	if (n->bstamld && !hwaddr_is_zero(n->bstamld->mld_macaddr)) {
+-		memcpy(bsta, n->bstamld->mld_macaddr, 6);
+-		return true;
+-	}
+-
++	/* port: woziwrt's bSTA-MLD fallback is dropped (our struct node has no bstamld) */
+ 	return false;
+ }
+ 

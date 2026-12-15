@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Enable the boot hook and switch now: bind the patched odhcpd over /usr/sbin/odhcpd and restart odhcpd. A new version
+# gets a fresh try (the failed count is reset), except that an upgrade keeps a revert by hand (the stock odhcpd until
+# `apply`). If a gate refuses, the stock odhcpd runs and the package says why; after an upgrade, odhcpd is restarted
+# then, so that the previous version's program (unbound by its prerm, still running) doesn't stay.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+/etc/init.d/odhcpd-upgrade enable
+/etc/init.d/odhcpd-upgrade reset >/dev/null
+if [ "${PKG_UPGRADE:-0}" = 1 ] && [ -e /etc/odhcpd-upgrade/reverted ]; then
+	echo "odhcpd-upgrade: kept the stock odhcpd (reverted by hand); '/etc/init.d/odhcpd-upgrade apply' switches"
+	exit 0
+fi
+/etc/init.d/odhcpd-upgrade apply && exit 0
+echo "odhcpd-upgrade: not applied ($(sed -n 's/^reason=//p' "${ODHCPD_UPGRADE_RUN:-/var/run/odhcpd-upgrade}/status" 2>/dev/null)); the stock odhcpd runs"
+[ "${PKG_UPGRADE:-0}" = 1 ] && /etc/init.d/odhcpd-upgrade settle
+exit 0

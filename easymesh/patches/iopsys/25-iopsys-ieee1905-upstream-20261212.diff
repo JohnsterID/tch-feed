@@ -1,0 +1,134 @@
+IOPSYS ieee1905: upstream fixes carried on the pinned commit (each applies to the series' tree; hunks regenerated).
+  510f506 2026-12-02 Sukru Senli: i1905_is_tlv_device_info_valid() - fix copy-paste typo
+  afb5ebe 2026-11-17 Amin Ben Romdhane: topology: remove the link of a disconnected wifi station
+  86c7e55 2026-11-03 Amin Ben Romdhane: topology: send discovery when a link becomes direct
+diff -ruN a/ieee1905/src/i1905.h b/ieee1905/src/i1905.h
+--- a/ieee1905/src/i1905.h
++++ b/ieee1905/src/i1905.h
+@@ -410,6 +410,8 @@
+ 
+ void i1905_free_interface_links(struct i1905_interface *iface);
+ 
++void i1905_remove_interface_link(struct i1905_interface *iface, uint8_t *r_macaddr);
++
+ void i1905_free_interface_neighbors(struct i1905_interface *iface);
+ 
+ int i1905_update_txpath(struct i1905_interface *iface, uint8_t *aladdr);
+diff -ruN a/ieee1905/src/i1905_dm.c b/ieee1905/src/i1905_dm.c
+--- a/ieee1905/src/i1905_dm.c
++++ b/ieee1905/src/i1905_dm.c
+@@ -54,10 +54,9 @@
+ 		  m, MAC2STR(a), MAC2STR(b), MAC2STR(c), MAC2STR(d));
+ 
+ 
+-static void i1905_dm_interface_peer_staletimer_cb(atimer_t *t)
++static void i1905_dm_interface_peer_delete(struct i1905_neighbor_interface *ifpeer,
++					   int timeout)
+ {
+-	struct i1905_neighbor_interface *ifpeer =
+-		container_of(t, struct i1905_neighbor_interface, staletimer);
+ 	struct i1905_interface *iface = ifpeer->iface;
+ 
+ 
+@@ -78,7 +77,7 @@
+ 					iface->macaddr,
+ 					ifpeer->aladdr,
+ 					ifpeer->r_macaddr,
+-					1);
++					timeout);
+ 	}
+ 
+ 	list_del(&ifpeer->list);
+@@ -86,6 +85,14 @@
+ 	free(ifpeer);
+ }
+ 
++static void i1905_dm_interface_peer_staletimer_cb(atimer_t *t)
++{
++	struct i1905_neighbor_interface *ifpeer =
++		container_of(t, struct i1905_neighbor_interface, staletimer);
++
++	i1905_dm_interface_peer_delete(ifpeer, 1);
++}
++
+ struct i1905_bridge_tuple *i1905_dm_neighbor_brtuple_create(int num_macaddr)
+ {
+ 	struct i1905_bridge_tuple *br;
+@@ -512,6 +519,19 @@
+ 	iface->num_links = 0;
+ }
+ 
++void i1905_remove_interface_link(struct i1905_interface *iface, uint8_t *r_macaddr)
++{
++	struct i1905_neighbor_interface *ifpeer = NULL, *tmp;
++
++	list_for_each_entry_safe(ifpeer, tmp, &iface->nbriflist, list) {
++		if (!hwaddr_equal(ifpeer->r_macaddr, r_macaddr))
++			continue;
++
++		timer_del(&ifpeer->staletimer);
++		i1905_dm_interface_peer_delete(ifpeer, 0);
++	}
++}
++
+ 
+ void i1905_invalidate_links(struct i1905_interface *iface)
+ {
+@@ -1092,7 +1112,7 @@
+ 		if (tif->sizeof_mediainfo > 0) {
+ 			uint16_t tif_media = buf_get_be16((uint8_t *)&tif->mediatype);
+ 
+-			if (tif_media == MEDIA_TYPE_IEEE_802_3AB_GIGABIT_ETHERNET ||
++			if (tif_media == MEDIA_TYPE_IEEE_802_3U_FAST_ETHERNET ||
+ 			    tif_media == MEDIA_TYPE_IEEE_802_3AB_GIGABIT_ETHERNET)
+ 				return 0;
+ 		}
+@@ -1596,8 +1616,7 @@
+ 	bool newlink = false;
+ 	bool newdev = false;
+ 	bool newnbr = false;
+-
+-
++	bool newdirect = false;
+ 
+ 	if (!macaddr || hwaddr_is_zero(macaddr))
+ 		return -1;
+@@ -1691,6 +1710,10 @@
+ 	}
+ 
+ 	if (if_peer && cmdu_type == CMDU_TYPE_TOPOLOGY_DISCOVERY) {
++		/* first discovery on this link, now a direct link */
++		if (!if_peer->direct)
++			newdirect = true;
++
+ 		if_peer->direct = true;
+ 
+ 		if (!rdev->is_immediate_neighbor)
+@@ -1701,7 +1724,7 @@
+ 	}
+ 
+ 	/* send this extra discovery to help neighbors find us quicker */
+-	if (newdev) {
++	if (newdev || newdirect) {
+ 		struct i1905_interface_private *ifpriv = iface->priv;
+ 		struct i1905_private *priv = (struct i1905_private *)ifpriv->i1905private;
+ 
+diff -ruN a/ieee1905/src/i1905_ubus.c b/ieee1905/src/i1905_ubus.c
+--- a/ieee1905/src/i1905_ubus.c
++++ b/ieee1905/src/i1905_ubus.c
+@@ -1337,9 +1337,15 @@
+ 			i1905_extmodules_notify(p, IEEE1905_TOPOLOGY_CHANGED,
+ 						ifname, 1, 0, mac);
+ 		} else if (del) {
++			struct i1905_interface *iface;
++
+ 			dbg("%s: STA Disconnected\n", __func__);
+ 			neigh_dequeue(&p->neigh_q, mac, NULL);
+ 
++			iface = i1905_ifname_to_interface(p, ifname);
++			if (iface)
++				i1905_remove_interface_link(iface, mac);
++
+ 			i1905_extmodules_notify(p, IEEE1905_TOPOLOGY_CHANGED,
+ 						ifname, 0, 0, mac);
+ 		}

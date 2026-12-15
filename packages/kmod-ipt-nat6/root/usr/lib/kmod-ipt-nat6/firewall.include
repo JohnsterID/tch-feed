@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# kmod-ipt-nat6: fw3 runs this as the include firewall.kmod_ipt_nat6 (type script, reload 0) at the end of every
+# firewall start and restart (boot included), not on a reload. A restart flushes conntrack, then builds the IPv4
+# tables first and the IPv6 nat table last. An IPv6 flow that sends in that window gets a conntrack entry without
+# a NAT binding, and it stays untranslated until the flow pauses long enough for the entry to expire. Deleting the
+# IPv6 entries once the nat table is complete makes the flow's next packet create a NATed entry (seen on a DJA0231:
+# a busy NATed flow recovered about 2.7 s after a restart). A reload replaces each table in one step and keeps
+# conntrack, so it needs nothing.
+# `-s ::/0` selects exactly the IPv6 entries. The stock conntrack ignores `-f ipv6` without an address filter, so
+# `conntrack -D -f ipv6` (or -F) would delete the IPv4 entries too.
+grep -q '^ip6table_nat ' /proc/modules 2> /dev/null || exit 0
+conntrack -D -s ::/0 > /dev/null 2>&1
+exit 0

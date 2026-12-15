@@ -1,0 +1,22 @@
+Package: libopenssl1.1-upgrade
+Version: 1.1.1zj-jz3-1
+Architecture: arm_cortex-a9
+Depends: libopenssl1.1 (= 1.1.1g-2), kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://github.com/JohnsterID/openssl-1.1.1-continued (carry/1.1.1zj-jz3) with OpenWrt's 1.1.1w patches (f6fa7b5d)
+SourceDateEpoch: 1796688000
+License: OpenSSL AND SSLeay AND GPL-3.0-or-later
+LicenseFiles: LICENSE
+Section: libs
+Priority: optional
+Description: OpenSSL 1.1.1zj-jz3 for the stock 20.3.c consumers in place of 1.1.1g, reversibly.
+ libcrypto.so.1.1 and libssl.so.1.1 from the openssl-1.1.1-continued release 1.1.1zj-jz3
+ (OpenSSL's 1.1.1zj plus backports of CVE-2026-107496, CVE-2026-107493, CVE-2026-84786 and
+ CVE-2026-121482: every 1.1.1 advisory published to 1 Dec 2026 fixed, and CVE-2026-121482, whose
+ advisory calls 1.1.1 not affected although 1.1.1zj is), built like the stock libopenssl1.1
+ 1.1.1g-2 for its glibc 2.27 userland: same SONAMEs, version nodes and exports (four added), so nginx,
+ Transformer, hostapd, cwmpd, curl and the other consumers use them unchanged. They are
+ bind-mounted over the stock files at boot (S00), so the firmware's files are never written;
+ removal (or a reboot with the package disabled) brings the stock pair back. Takes effect at the
+ next reboot. A boot that isn't confirmed healthy (nginx serving TLS) is counted, and so is a
+ crash reboot within an hour of the bind; after a failed boot the stock pair is kept.

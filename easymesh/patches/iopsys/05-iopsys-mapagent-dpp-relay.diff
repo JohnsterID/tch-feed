@@ -1,0 +1,65 @@
+IOPSYS map-agent (055ca033; apply after iopsys-ieee1905-sockerr-backoff.diff, in the order of easymesh/patches/series).
+Ours.
+- agent_map.c handle_proxied_encap_dpp(): relay only Configurator -> Enrollee GAS frames (Initial Response 11,
+  Comeback Response 13); drop the Enrollee's own GAS requests (10, 12), which a collocated agent receives in its
+  own Proxied Encap DPP CMDUs to the controller and sent back to the Enrollee (on a DJA0231, 27 Oct).
+- config.c: at most ARRAY_SIZE(blist) (3) unonboarded bSTA entries ("idx <= 3" wrote blist[3]).
+- dppfrag.c dpp_send_gas_comeback_responses(): the last fragment is the rest (len - rlen); "len % DPP_FRAG_SIZE"
+  was 0 for an exact multiple of DPP_FRAG_SIZE and the loop never ended.
+--- a/map-agent/src/agent_map.c
++++ b/map-agent/src/agent_map.c
+@@ -6300,6 +6300,25 @@
+ 	dump(frm->frame, len, "PROXIED CMDU FRAME");
+ #endif
+ 
++	/* tch-feed patch (dpp relay direction): a Proxy relays only what the
++	 * Configurator sends to the Enrollee. With the controller on this node
++	 * (one AL MAC) the agent also receives its own Proxied Encap DPP CMDUs
++	 * (Enrollee -> Configurator: the Enrollee's GAS Initial/Comeback
++	 * Requests), and sent the Enrollee its own Configuration Request back
++	 * (on a DJA0231, 27 Oct). GAS: only Initial Response (11) and Comeback
++	 * Response (13); DPP frames: Authentication Request and Confirm (the
++	 * switch below).
++	 */
++	if (frm->type == 255) {
++		if (len < 2 || (frm->frame[1] != DPP_PUB_AF_GAS_INITIAL_RESP &&
++				frm->frame[1] != DPP_PUB_AF_GAS_COMEBACK_RESP)) {
++			agnt_dbg(LOG_DPP, "%s: drop GAS frame (action %d, len %u) for "
++				 MACFMT ": not Configurator -> Enrollee\n", __func__,
++				 len >= 2 ? frm->frame[1] : -1, len, MAC2STR(enrollee));
++			return 0;
++		}
++	}
++
+ 	switch (frm->type) {
+ 	case 255:
+ 	case DPP_PA_AUTHENTICATION_REQ:
+--- a/map-agent/src/config.c
++++ b/map-agent/src/config.c
+@@ -3079,7 +3079,10 @@
+ 		struct dpp_conf_req *req = &peer->e_req;
+ 		int idx = req->num_bsta;
+ 
+-		if (idx <= 3) {
++		/* tch-feed patch (dpp relay): blist[] has 3 entries; "idx <= 3" wrote a
++		 * 4th unonboarded bsta section past it
++		 */
++		if (idx < (int)ARRAY_SIZE(req->blist)) {
+ 			char *chan_list = NULL;
+ 
+ 			req->blist[idx].l2_netrole = DPP_NETROLE_MAP_BH_STA;
+--- a/map-agent/src/dppfrag.c
++++ b/map-agent/src/dppfrag.c
+@@ -177,7 +177,11 @@
+ 			fragid |= BIT(7); /* no more frames */
+ 			flen = DPP_FRAG_SIZE;
+ 		} else
+-			flen = len % DPP_FRAG_SIZE;
++			/* tch-feed patch (dpp relay): the rest; "len % DPP_FRAG_SIZE" was 0
++			 * for a payload of an exact multiple of DPP_FRAG_SIZE, and the
++			 * loop sent 0-octet fragments forever
++			 */
++			flen = len - rlen;
+ 
+ 		ptr = payload + rlen;
+ 

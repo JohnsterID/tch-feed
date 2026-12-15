@@ -1,0 +1,19 @@
+Package: strongswan-static
+Version: 6.1.0-1
+Architecture: arm_cortex-a9
+Depends: kmod-ipsec-modes, kmod-crypto-gcm
+Conflicts: strongswan
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://github.com/strongswan/strongswan/releases/download/6.1.0/strongswan-6.1.0.tar.bz2 (6.1.0, signed), https://github.com/JohnsterID/openssl-1.1.1-continued/releases/download/carry/1.1.1zj-jz1/openssl-1.1.1zj-jz1.tar.gz
+SourceDateEpoch: 1795219200
+License: GPL-2.0-or-later AND MIT AND OpenSSL AND SSLeay AND GPL-3.0-or-later
+LicenseFiles: COPYING LICENSE
+Section: net
+Priority: optional
+Description: strongSwan 6.1.0 IKEv1/IKEv2 daemon (charon, starter, stroke, ipsec), static, for 20.3.c.
+ One static binary per program (musl, OpenSSL 1.1.1zj-jz1 without assembler), all plugins built in: stroke and
+ ipsec.conf, PSK, X.509, EAP-MSCHAPv2, XAuth, IKEv1 and IKEv2, attr, dhcp and farp, kernel-netlink. The plugin set
+ is what tch-gui-unhide's IPsec extra uses. The programs are not dumpable, so a crash cannot trigger the stock
+ reboot-on-coredump. Installed enabled and started, with an empty configuration (no connection). The dhcp
+ plugin is bound to br-lan, so rightsourceip=%dhcp can never ask on WAN. Conflicts with OpenWrt's split
+ strongswan packages.

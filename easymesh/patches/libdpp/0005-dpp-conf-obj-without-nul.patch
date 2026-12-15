@@ -1,0 +1,40 @@
+libdpp dpp_api.c: no trailing NUL in the Configuration Object attribute; bounded debug print of a received one (ours)
+
+Against iopsys libdpp c59e005ff15d07b2e524a46ee5a144edda59bbdc. lib/dpp_api.c is LGPL-2.1 (libdpp LICENSE); this
+change is ours and is under the same licence. Written 11 Oct 2026. Not offered upstream.
+
+What:
+- dpp_build_conf_obj_dpp() set the Configuration Object length to strlen() + 1, so the attribute ended in a NUL.
+  A JSON text has no NUL (RFC 8259); hostap 2.11's parser stops at it ("Unexpected JSON character") and drops the
+  configuration.
+- dpp_parse_conf_obj() printed the received object with "%s". The attribute is NUL-terminated only when the peer
+  added one (only unpatched libdpp does), so with LIBDPP_DEBUG_LEVEL=7 the print reads on to the next zero byte
+  past the attribute. Observed with an object without NUL: the print of the first of two objects ran on through
+  the next attribute header and the whole second object. Nothing guarantees a zero byte before the end of the
+  unwrapped buffer (ASan found no read past it in the runs here: a zero happened to follow).
+
+Change: the attribute carries the JSON text only, and the debug print is bounded by the attribute length. The
+parser already takes the length, so it still accepts a NUL-terminated object from an unpatched libdpp (tested).
+Independent of 0003 and 0004.
+
+--- a/lib/dpp_api.c
++++ b/lib/dpp_api.c
+@@ -652,7 +652,8 @@
+ 	json_end_object(buf);
+ 
+ 	bufprintf("DPP: Configuration Object", buf, strlen((char *)buf));
+-	*outlen = strlen((char *)buf) + 1;
++	/* the attribute carries the JSON text only: no NUL (RFC 8259) */
++	*outlen = strlen((char *)buf);
+ 
+ out:
+ 	free(signed_conn);
+@@ -5350,7 +5351,7 @@
+ 	int ssid64_len;
+ 	int legacy;
+ 
+-	pr_debug("DPP: Configuration object\n%s\n", conf_obj);
++	pr_debug("DPP: Configuration object\n%.*s\n", (int) conf_obj_len, conf_obj);
+ 
+ 	root = json_parse((const char *) conf_obj, conf_obj_len);
+ 	if (!root)

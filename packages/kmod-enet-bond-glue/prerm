@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: unload the glue only when no bond is left (the lag package's prerm has removed bond0 by then);
+# unloading it under a live bond would leave the SF2 trunk to its unload path. An upgrade keeps the loaded module.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+grep -q '^enet_bond_glue ' /proc/modules || exit 0
+if [ -z "$(cat /sys/class/net/bonding_masters 2>/dev/null)" ]; then
+	rmmod enet_bond_glue || { echo "kmod-enet-bond-glue: rmmod enet_bond_glue failed" >&2; exit 1; }
+else
+	echo "kmod-enet-bond-glue: bonds exist; stop them first (/etc/init.d/lag stop)" >&2
+	exit 1
+fi
+exit 0

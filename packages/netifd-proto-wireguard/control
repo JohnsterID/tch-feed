@@ -1,0 +1,19 @@
+Package: netifd-proto-wireguard
+Version: 2026.12.14-1
+Architecture: all
+Depends: kmod-wireguard, wireguard-tools
+Conflicts: wireguard-go
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://github.com/openwrt/openwrt (openwrt-24.10, package/network/utils/wireguard-tools/files/wireguard.sh), adapted
+SourceDateEpoch: 1797206400
+License: Apache-2.0 AND GPL-3.0-or-later
+Section: net
+Priority: optional
+Description: netifd protocol handler for proto 'wireguard' with the kernel module.
+ /lib/netifd/proto/wireguard.sh from OpenWrt (openwrt-24.10, Apache-2.0), adapted for 20.3.c:
+ loads kmod-wireguard, uses wg from wireguard-tools, works with the stock uci, and honours the
+ enabled, ipv6 and log_level options that tch-gui-unhide's WireGuard extra writes. An endpoint
+ name that doesn't resolve yet (e.g. at boot before WAN/DNS) no longer holds up the interface: the
+ peer comes up without it and the name is retried in the background (with an iface hotplug hook).
+ Same UCI schema as OpenWrt (interface options plus wireguard_<interface> peer sections). Conflicts
+ with openwrt-wireguard-go, which installs a handler at the same path.

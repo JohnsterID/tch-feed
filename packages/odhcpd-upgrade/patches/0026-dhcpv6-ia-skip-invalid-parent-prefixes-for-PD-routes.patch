@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lightingghost <zhenp3ngzhou@gmail.com>
+Date: Wed, 9 Sep 2026 08:48:47 -0700
+Subject: [PATCH 26/33] dhcpv6-ia: skip invalid parent prefixes for PD routes
+
+The IA_PD reply path uses valid_prefix_length() to skip interface prefixes
+that cannot contain the delegated prefix, but __apply_lease() does not.
+
+As a result, a /64 PD lease on an interface carrying both a shorter prefix
+and an on-link /64 can install a route for the on-link /64 via the downstream
+client, even though that prefix was never delegated.
+
+Apply the same prefix-length validation before installing PD routes.
+
+This keeps route installation consistent with the IA_PD reply path and
+prevents a delegated /64 from replacing the directly-connected route of a
+/64 parent prefix.
+
+Signed-off-by: lightingghost <zhenp3ngzhou@gmail.com>
+(cherry picked from commit f97b5d335c513cedd5b81ef9f39bdc799de8f535)
+[adapted to this version's names]
+---
+ src/dhcpv6-ia.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/dhcpv6-ia.c b/src/dhcpv6-ia.c
+index 447fc80..8e49a8a 100644
+--- a/src/dhcpv6-ia.c
++++ b/src/dhcpv6-ia.c
+@@ -474,7 +474,12 @@ static void __apply_lease(struct dhcp_assignment *a,
+ 		return;
+ 
+ 	for (ssize_t i = 0; i < addr_len; ++i) {
+-		struct in6_addr prefix = addrs[i].addr.in6;
++		struct in6_addr prefix;
++
++		if (!valid_prefix_length(a, addrs[i].prefix))
++			continue;
++
++		prefix = addrs[i].addr.in6;
+ 		prefix.s6_addr32[1] |= htonl(a->assigned);
+ 		prefix.s6_addr32[2] = prefix.s6_addr32[3] = 0;
+ 		netlink_setup_route(&prefix, (a->managed_size) ? addrs[i].prefix : a->length,
+-- 
+2.43.0
+

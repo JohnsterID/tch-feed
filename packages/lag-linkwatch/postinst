@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Starts the helper at once when bond0 is already up (otherwise the next 'lag start' or boot starts it). No boot link:
+# /etc/init.d/lag starts and stops it.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+if [ -d /sys/class/net/bond0/bonding ]; then
+	/etc/init.d/lag-linkwatch start
+	echo "lag-linkwatch: start requested for bond0's members ('/etc/init.d/lag status'; dmesg | grep linkwatch)" >&2
+else
+	echo "lag-linkwatch: installed; it runs whenever lag has bond0 up" >&2
+fi
+exit 0

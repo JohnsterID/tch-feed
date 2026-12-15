@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: unbind and restart the stock dnsmasq, and drop the boot hook. Upgrade: unbind only (dnsmasq keeps
+# running from the old file); the new package's postinst binds the new wrapper and restarts dnsmasq once.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+if [ "$1" = upgrade ]; then
+	/etc/init.d/dnsmasq-upgrade unbind
+	exit 0
+fi
+/etc/init.d/dnsmasq-upgrade unbind restart ||
+	echo "dnsmasq-upgrade: could not unmount /usr/sbin/dnsmasq; the running dnsmasq keeps its binary until dnsmasq restarts or the router reboots" >&2
+/etc/init.d/dnsmasq-upgrade disable
+exit 0

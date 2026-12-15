@@ -1,0 +1,549 @@
+libeasy ecc_cryptutil.c: build the EC helpers with OpenSSL 1.1.1 as well as 3.x (ours)
+
+Against iopsys/libeasy b981f7e1bd51f66041cd0c25d15af74ae1e3bc75 ("timestamp: expose timestamp_to_time()",
+7 Nov 2025). The 3.x code is kept unchanged under #if OPENSSL_VERSION_NUMBER >= 0x30000000L; the #else branches
+implement the same functions, with the same signatures and return conventions, on the 1.1.1 EC_KEY / EC_POINT /
+EVP_PKEY API (EVP_PKEY_get0_EC_KEY, EC_POINT_point2oct/oct2point, i2d_PUBKEY, i2d/d2i_ECPrivateKey,
+d2i_PKCS8_PRIV_KEY_INFO, EC_KEY_generate_key, EVP_PKEY_cmp). Functions that already used APIs common to both
+(ECDH via EVP_PKEY_derive, ECDSA via EVP_DigestSign/Verify, d2i_PUBKEY, ECDSA_SIG) are shared.
+
+3.x behaviour matched on purpose (checked against 3.0.13):
+- ecc_key_get_encoded_pubkey() is always uncompressed (OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY), while
+  ecc_key_get_pubkey() follows the key's point format (OSSL_PKEY_PARAM_PUB_KEY);
+- ecc_key_get_spki() switches the key itself to the compressed format before encoding;
+- ecc_key_gen_from_data(..., is_public = 0) takes PKCS#8 or ECPrivateKey but not a bare SubjectPublicKeyInfo;
+- curve names: NIST ("P-256") and OpenSSL names ("prime256v1"); the name returned is the OpenSSL short name.
+Small deviations, both NUL terminations the 3.x code left out: ecc_key_get_curve_name() terminates the copied
+name, and ecc_key_get_point_format() allocates one extra zero byte (*outlen is unchanged).
+Minimum is now OpenSSL 1.1.1 (EVP_DigestVerify, EC_POINT_get_affine_coordinates, BN_bn2binpad).
+
+diff --git a/ecc_cryptutil.c b/ecc_cryptutil.c
+index 5f0942f..b0f7601 100644
+--- a/ecc_cryptutil.c
++++ b/ecc_cryptutil.c
+@@ -16,24 +16,31 @@
+ #include <unistd.h>
+ #include <assert.h>
+ 
++#include <openssl/opensslv.h>
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+ #include <openssl/core_names.h>
++#include <openssl/types.h>
++#include <openssl/encoder.h>
++#include <openssl/decoder.h>
++#else
++#include <openssl/ossl_typ.h>
++#endif
+ #include <openssl/err.h>
+ #include <openssl/bn.h>
+ #include <openssl/evp.h>
+-#include <openssl/types.h>
+ #include <openssl/dh.h>
+ #include <openssl/hmac.h>
+ #include <openssl/cmac.h>
+ #include <openssl/x509.h>
+ #include <openssl/ec.h>
++#include <openssl/ecdsa.h>
++#include <openssl/objects.h>
+ #include <openssl/pem.h>
+-#include <openssl/encoder.h>
+-#include <openssl/decoder.h>
+ 
+ #include "easy.h"
+ 
+-#if OPENSSL_VERSION_NUMBER < 0x30000000L
+-#error "libeasy: ECC utility functions need atleast Openssl-3.0"
++#if OPENSSL_VERSION_NUMBER < 0x10101000L
++#error "libeasy: ECC utility functions need atleast Openssl-1.1.1"
+ #endif
+ 
+ #ifdef ECC_UTILS_SELF_TEST
+@@ -49,6 +56,7 @@ void bufprintf(const char *label, uint8_t *buf, size_t len)
+ #define bufprintf(l,b,s)
+ #endif
+ 
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+ /* get curve name from EC key */
+ LIBEASY_API char *ecc_key_get_curve_name(void *key, char *curve_name)
+ {
+@@ -238,6 +246,194 @@ LIBEASY_API uint8_t *ecc_key_get_privkey_der(void *key, size_t *olen)
+ 	BN_clear_free(bn_priv);
+ 	return der_pkey;
+ }
++#else /* OpenSSL 1.1.1: the same functions on EC_KEY/EC_POINT */
++
++/* EC_KEY inside an EVP_PKEY, or NULL if the key is not an EC key */
++static EC_KEY *ecc_eckey(const void *key)
++{
++	if (!key || EVP_PKEY_base_id((const EVP_PKEY *)key) != EVP_PKEY_EC)
++		return NULL;
++
++	return EVP_PKEY_get0_EC_KEY((EVP_PKEY *)key);
++}
++
++/* curve NID from a name: NIST ("P-256") or OpenSSL short/long name or OID */
++static int ecc_curve_name2nid(const char *curve)
++{
++	int nid;
++
++	if (!curve)
++		return NID_undef;
++
++	nid = EC_curve_nist2nid(curve);
++	if (nid == NID_undef)
++		nid = OBJ_txt2nid(curve);
++
++	return nid;
++}
++
++static uint8_t *ecc_bn2buf(const BIGNUM *bn, size_t *outlen)
++{
++	uint8_t *out;
++	size_t olen;
++
++	olen = BN_num_bytes(bn);
++	out = calloc(1, olen);
++	if (!out)
++		return NULL;
++
++	BN_bn2bin(bn, out);
++	*outlen = olen;
++	return out;
++}
++
++static uint8_t *ecc_point2buf(EC_KEY *eckey, point_conversion_form_t form,
++			      size_t *outlen)
++{
++	const EC_GROUP *group = EC_KEY_get0_group(eckey);
++	const EC_POINT *pub = EC_KEY_get0_public_key(eckey);
++	uint8_t *out;
++	size_t olen;
++
++	if (!group || !pub)
++		return NULL;
++
++	olen = EC_POINT_point2oct(group, pub, form, NULL, 0, NULL);
++	if (!olen)
++		return NULL;
++
++	out = calloc(1, olen);
++	if (!out)
++		return NULL;
++
++	if (EC_POINT_point2oct(group, pub, form, out, olen, NULL) != olen) {
++		free(out);
++		return NULL;
++	}
++
++	*outlen = olen;
++	return out;
++}
++
++/* get curve name from EC key */
++LIBEASY_API char *ecc_key_get_curve_name(void *key, char *curve_name)
++{
++	EC_KEY *eckey = ecc_eckey(key);
++	const char *name;
++	int nid;
++
++	if (!curve_name || !eckey)
++		return NULL;
++
++	nid = EC_GROUP_get_curve_name(EC_KEY_get0_group(eckey));
++	name = nid != NID_undef ? OBJ_nid2sn(nid) : NULL;
++	if (!name)
++		return NULL;
++
++	memcpy(curve_name, name, strlen(name) + 1);
++	return curve_name;
++}
++
++/* get NID from EC key */
++int LIBEASY_API ecc_key_get_nid(void *key)
++{
++	EC_KEY *eckey = ecc_eckey(key);
++	int curve_nid;
++
++	if (!eckey)
++		return -1;
++
++	curve_nid = EC_GROUP_get_curve_name(EC_KEY_get0_group(eckey));
++	return curve_nid == NID_undef ? -1 : curve_nid;
++}
++
++/* get private key of EC key */
++LIBEASY_API uint8_t *ecc_key_get_private(void *key, size_t *outlen)
++{
++	EC_KEY *eckey = ecc_eckey(key);
++	const BIGNUM *bn_priv;
++
++	*outlen = 0;
++	if (!eckey)
++		return NULL;
++
++	bn_priv = EC_KEY_get0_private_key(eckey);
++	if (!bn_priv)
++		return NULL;
++
++	return ecc_bn2buf(bn_priv, outlen);
++}
++
++/* get encoded-public-key of EC key: always uncompressed, as 3.x's
++ * OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY (the key's own format is not used)
++ */
++LIBEASY_API uint8_t *ecc_key_get_encoded_pubkey(void *key, size_t *outlen)
++{
++	EC_KEY *eckey = ecc_eckey(key);
++
++	*outlen = 0;
++	if (!eckey)
++		return NULL;
++
++	return ecc_point2buf(eckey, POINT_CONVERSION_UNCOMPRESSED, outlen);
++}
++
++/* get pub-key of EC key: in the key's point format (OSSL_PKEY_PARAM_PUB_KEY) */
++LIBEASY_API uint8_t *ecc_key_get_pubkey(void *key, size_t *outlen)
++{
++	EC_KEY *eckey = ecc_eckey(key);
++
++	*outlen = 0;
++	if (!eckey)
++		return NULL;
++
++	return ecc_point2buf(eckey, EC_KEY_get_conv_form(eckey), outlen);
++}
++
++/* get DER-encoded SubjectPublicKeyInfo structure of pubkey */
++LIBEASY_API uint8_t *ecc_key_get_spki(void *key, size_t *olen)
++{
++	EC_KEY *eckey = ecc_eckey(key);
++	uint8_t *spki = NULL;
++	int len;
++
++	*olen = 0;
++	if (!eckey || !EC_KEY_get0_public_key(eckey))
++		return NULL;
++
++	/* as the 3.x path: the key itself switches to compressed format */
++	if (EC_KEY_get_conv_form(eckey) != POINT_CONVERSION_COMPRESSED)
++		EC_KEY_set_conv_form(eckey, POINT_CONVERSION_COMPRESSED);
++
++	len = i2d_PUBKEY((EVP_PKEY *)key, &spki);
++	if (len <= 0)
++		return NULL;
++
++	*olen = len;
++	return spki;
++}
++
++/* get DER-encoded privkey */
++LIBEASY_API uint8_t *ecc_key_get_privkey_der(void *key, size_t *olen)
++{
++	EC_KEY *eckey = ecc_eckey(key);
++	uint8_t *der_pkey = NULL;
++	int len;
++
++	*olen = 0;
++	if (!eckey || !EC_KEY_get0_private_key(eckey)) {
++		printf("No private key in EC key\n");
++		return NULL;
++	}
++
++	len = i2d_ECPrivateKey(eckey, &der_pkey);
++	if (len <= 0)
++		return NULL;
++
++	*olen = len;
++	return der_pkey;
++}
++#endif /* OPENSSL_VERSION_NUMBER >= 0x30000000L */
+ 
+ /* TODO: deprecate */
+ int LIBEASY_API ecc_key_get_pubkey_point(void *key, int prefix, uint8_t **pub,
+@@ -256,6 +452,7 @@ int LIBEASY_API ecc_key_get_pubkey_point(void *key, int prefix, uint8_t **pub,
+ 	return *pub ? 0 : -1;
+ }
+ 
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+ /* get point-x */
+ LIBEASY_API uint8_t *ecc_key_get_x(void *key, size_t *outlen)
+ {
+@@ -336,6 +533,83 @@ LIBEASY_API uint8_t *ecc_key_get_point_format(void *key, size_t *outlen)
+ 
+ 	return out;
+ }
++#else
++/* affine x (want_y = 0) or y (want_y = 1) of the public point */
++static uint8_t *ecc_key_get_coord(void *key, int want_y, size_t *outlen)
++{
++	EC_KEY *eckey = ecc_eckey(key);
++	const EC_POINT *pub;
++	uint8_t *out = NULL;
++	BIGNUM *x, *y;
++
++	*outlen = 0;
++	if (!eckey)
++		return NULL;
++
++	pub = EC_KEY_get0_public_key(eckey);
++	if (!pub)
++		return NULL;
++
++	x = BN_new();
++	y = BN_new();
++	if (x && y &&
++	    EC_POINT_get_affine_coordinates(EC_KEY_get0_group(eckey), pub,
++					    x, y, NULL) == 1)
++		out = ecc_bn2buf(want_y ? y : x, outlen);
++
++	BN_free(x);
++	BN_free(y);
++	return out;
++}
++
++/* get point-x */
++LIBEASY_API uint8_t *ecc_key_get_x(void *key, size_t *outlen)
++{
++	return ecc_key_get_coord(key, 0, outlen);
++}
++
++/* get point-y */
++LIBEASY_API uint8_t *ecc_key_get_y(void *key, size_t *outlen)
++{
++	return ecc_key_get_coord(key, 1, outlen);
++}
++
++/* get EC point format (compressed/uncompressed); *outlen excludes the NUL */
++LIBEASY_API uint8_t *ecc_key_get_point_format(void *key, size_t *outlen)
++{
++	EC_KEY *eckey = ecc_eckey(key);
++	const char *fmt;
++	uint8_t *out;
++	size_t olen;
++
++	*outlen = 0;
++	if (!eckey)
++		return NULL;
++
++	switch (EC_KEY_get_conv_form(eckey)) {
++	case POINT_CONVERSION_COMPRESSED:
++		fmt = "compressed";
++		break;
++	case POINT_CONVERSION_UNCOMPRESSED:
++		fmt = "uncompressed";
++		break;
++	case POINT_CONVERSION_HYBRID:
++		fmt = "hybrid";
++		break;
++	default:
++		return NULL;
++	}
++
++	olen = strlen(fmt);
++	out = calloc(1, olen + 1);
++	if (!out)
++		return NULL;
++
++	memcpy(out, fmt, olen);
++	*outlen = olen;
++	return out;
++}
++#endif /* OPENSSL_VERSION_NUMBER >= 0x30000000L */
+ 
+ /* dump EC key for debug */
+ void LIBEASY_API ecc_key_dump(const char *title, const void *key)
+@@ -445,7 +719,35 @@ void LIBEASY_API ecc_key_print(const char *title, void *key)
+ /* generate EC key from curve name */
+ LIBEASY_API void *ecc_key_gen(const char *curve)
+ {
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+ 	return EVP_EC_gen(curve);
++#else
++	EVP_PKEY *key = NULL;
++	EC_KEY *eckey;
++	int nid;
++
++	nid = ecc_curve_name2nid(curve);
++	if (nid == NID_undef)
++		return NULL;
++
++	eckey = EC_KEY_new_by_curve_name(nid);
++	if (!eckey)
++		return NULL;
++
++	if (EC_KEY_generate_key(eckey) != 1)
++		goto err;
++
++	key = EVP_PKEY_new();
++	if (!key || EVP_PKEY_assign_EC_KEY(key, eckey) != 1)
++		goto err;
++
++	return key;
++
++err:
++	EVP_PKEY_free(key);
++	EC_KEY_free(eckey);
++	return NULL;
++#endif
+ }
+ 
+ /* free EC key */
+@@ -461,7 +763,11 @@ bool LIBEASY_API ecc_key_check(void *key)
+ 	EVP_PKEY_CTX *pctx = NULL;
+ 	bool chk = false;
+ 
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+ 	pctx = EVP_PKEY_CTX_new_from_pkey(NULL, key, NULL);
++#else
++	pctx = key ? EVP_PKEY_CTX_new((EVP_PKEY *)key, NULL) : NULL;
++#endif
+ 	if (!pctx) {
+ 		printf("unable to check EC key\n");
+ 		return false;
+@@ -476,7 +782,14 @@ bool LIBEASY_API ecc_key_check(void *key)
+ /* compare ECC keys */
+ int LIBEASY_API is_ecc_key_equal(void *key1, void *key2)
+ {
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+ 	return EVP_PKEY_eq((EVP_PKEY *)key1, (EVP_PKEY *)key2);
++#else
++	if (!key1 || !key2)
++		return key1 == key2 ? 1 : 0;
++
++	return EVP_PKEY_cmp((EVP_PKEY *)key1, (EVP_PKEY *)key2);
++#endif
+ }
+ 
+ /* ECDH */
+@@ -521,6 +834,7 @@ err:
+ 	return 0;
+ }
+ 
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+ /* generate EC key for curve with points (x,y) */
+ LIBEASY_API void *ecc_key_gen_from_xy(char *curve, const uint8_t *bx, const uint8_t *by, size_t len)
+ {
+@@ -550,6 +864,51 @@ LIBEASY_API void *ecc_key_gen_from_xy(char *curve, const uint8_t *bx, const uint
+ 	EVP_PKEY_CTX_free(ctx);
+ 	return key;
+ }
++#else
++/* generate EC key for curve with points (x,y) */
++LIBEASY_API void *ecc_key_gen_from_xy(char *curve, const uint8_t *bx, const uint8_t *by, size_t len)
++{
++	uint8_t bxy[1 + 2 * len];
++	EC_POINT *point = NULL;
++	EVP_PKEY *key = NULL;
++	EC_KEY *eckey = NULL;
++	int nid;
++
++
++	bxy[0] = POINT_CONVERSION_UNCOMPRESSED;		/* 0x04 */
++	memcpy(&bxy[1], bx, len);
++	memcpy(&bxy[1+len], by, len);			/* 0x04|x|y */
++
++	nid = ecc_curve_name2nid(curve);
++	if (nid == NID_undef)
++		return NULL;
++
++	eckey = EC_KEY_new_by_curve_name(nid);
++	if (!eckey)
++		return NULL;
++
++	point = EC_POINT_new(EC_KEY_get0_group(eckey));
++	if (!point ||
++	    EC_POINT_oct2point(EC_KEY_get0_group(eckey), point, bxy,
++			       sizeof(bxy), NULL) != 1 ||
++	    EC_KEY_set_public_key(eckey, point) != 1)
++		goto err;
++
++	key = EVP_PKEY_new();
++	if (!key || EVP_PKEY_assign_EC_KEY(key, eckey) != 1)
++		goto err;
++
++	EC_POINT_free(point);
++	ecc_key_print("Generated Key from XY", key);
++	return key;
++
++err:
++	EC_POINT_free(point);
++	EVP_PKEY_free(key);
++	EC_KEY_free(eckey);
++	return NULL;
++}
++#endif /* OPENSSL_VERSION_NUMBER >= 0x30000000L */
+ 
+ LIBEASY_API void *ecc_key_gen_from_spki(uint8_t *spki, size_t len)
+ {
+@@ -562,6 +921,7 @@ LIBEASY_API void *ecc_key_gen_from_spki(uint8_t *spki, size_t len)
+ 	return key;
+ }
+ 
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+ /* generate EC key from data (data: input_type = DER) */
+ LIBEASY_API void *ecc_key_gen_from_data(uint8_t *data, size_t len, int is_public)
+ {
+@@ -584,6 +944,62 @@ LIBEASY_API void *ecc_key_gen_from_data(uint8_t *data, size_t len, int is_public
+ 
+ 	return key;
+ }
++#else
++/* generate EC key from data (data: input_type = DER) */
++LIBEASY_API void *ecc_key_gen_from_data(uint8_t *data, size_t len, int is_public)
++{
++	const unsigned char *in;
++	EVP_PKEY *key = NULL;
++	EC_KEY *eckey;
++
++	if (!data || !len)
++		goto out;
++
++	if (!is_public) {
++		PKCS8_PRIV_KEY_INFO *p8;
++
++		/* PKCS#8 PrivateKeyInfo */
++		in = data;
++		p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &in, len);
++		if (p8) {
++			key = EVP_PKCS82PKEY(p8);
++			PKCS8_PRIV_KEY_INFO_free(p8);
++		}
++
++		/* RFC 5915 ECPrivateKey */
++		if (!key) {
++			in = data;
++			eckey = d2i_ECPrivateKey(NULL, &in, len);
++			if (eckey) {
++				key = EVP_PKEY_new();
++				if (!key || EVP_PKEY_assign_EC_KEY(key, eckey) != 1) {
++					EVP_PKEY_free(key);
++					EC_KEY_free(eckey);
++					key = NULL;
++				}
++			}
++		}
++	}
++
++	/* SubjectPublicKeyInfo; as 3.x, not accepted for a keypair */
++	if (is_public) {
++		in = data;
++		key = d2i_PUBKEY(NULL, &in, len);
++	}
++
++	if (key && EVP_PKEY_base_id(key) != EVP_PKEY_EC) {
++		EVP_PKEY_free(key);
++		key = NULL;
++	}
++
++	ERR_clear_error();
++out:
++	if (!key)
++		fprintf(stderr, "Failed to load key from data\n");
++
++	return key;
++}
++#endif /* OPENSSL_VERSION_NUMBER >= 0x30000000L */
+ 
+ /* ECDSA sign data (data = SHA256 digest). Output signature is DER encoded */
+ LIBEASY_API uint8_t *ecdsa_sign(void *key, const uint8_t *data, size_t len, size_t *olen)

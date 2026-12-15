@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# opkg leaves directories behind: the package's own, its licence directory, and /usr/share/licenses if no other
+# package uses it
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+rm -rf /var/run/easymesh-agent /var/run/easymesh-agent.restart
+rmdir /lib/wifi /etc/easymesh-agent /usr/lib/easymesh-agent/bin /usr/lib/easymesh-agent \
+	/usr/share/licenses/easymesh-agent /usr/share/licenses 2> /dev/null
+exit 0

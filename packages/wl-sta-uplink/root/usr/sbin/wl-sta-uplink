@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# wl-sta-uplink apply | remove | status -- the command line of the wl-sta-uplink service.
+#   apply   write network.wlsta and the wan zone entry from /etc/config/wl-sta-uplink (uplink 'backup'), then
+#           enable and restart the service, or stop and disable it and remove them when enabled is 0
+#   remove  stop and disable the service and remove network.wlsta and its zone entry
+#   status  the service, module, supplicant and address state (no secrets)
+# Environment (test overrides): WLSU_RUN, WLSU_UCI, WLSU_MODULES, WLSU_SYS, WLSU_LIB
+RUN=${WLSU_RUN:-/var/run/wl-sta-uplink}
+UCI=${WLSU_UCI:-uci}
+MODULES=${WLSU_MODULES:-/proc/modules}
+SYS=${WLSU_SYS:-/sys/class/net}
+LIB=${WLSU_LIB:-/usr/lib/wl-sta-uplink}
+
+status() {
+	g() { $UCI -q get "wl-sta-uplink.main.$1"; }
+	echo "config:     enabled $(g enabled) radio $(g radio) bssid $(g bssid) key_mgmt $(g key_mgmt) uplink $(g uplink)"
+	echo "service:    $(cat "$RUN/status" 2>/dev/null || echo 'not running')"
+	if grep -q '^wl_sta ' "$MODULES" 2>/dev/null; then
+		echo "module:     wl_sta loaded$([ -e "$RUN/loaded" ] && echo ' (by this service)')"
+	else
+		echo "module:     wl_sta not loaded"
+	fi
+	# the supervisor's last wpa_cli reading (status never runs wpa_cli itself: outside procd's core limit a crash
+	# of it could reboot the router)
+	if [ -s "$RUN/wpa.status" ]; then
+		sed 's/^/supplicant: /' "$RUN/wpa.status"
+	else
+		echo "supplicant: not running"
+	fi
+	[ -s "$RUN/fails" ] && echo "failures:   $(cat "$RUN/fails") (last: $(cat "$RUN/last" 2>/dev/null)); 'wl-sta-uplink apply' clears the backoff"
+	if [ -e "$SYS/wlsta0" ]; then
+		echo "wlsta0:     carrier $(cat "$SYS/wlsta0/carrier" 2>/dev/null || echo -) $(ip -4 addr show dev wlsta0 2>/dev/null | sed -n 's/^ *inet \([^ ]*\).*/inet \1/p' | head -n 1)"
+	else
+		echo "wlsta0:     absent"
+	fi
+	echo "radio:      $(wl -i "$(g radio)" chanspec 2>/dev/null | head -n 1) (the uplink AP must be on this channel)"
+	dmesg 2>/dev/null | grep 'wl_sta: ' | grep -E 'refused|hold lost|attached|bound on|detached' | tail -n 3 | sed 's/^/kernel:     /'
+}
+
+case "$1" in
+	apply|remove) exec "$LIB/uplink.sh" "$1" ;;
+	status) status ;;
+	*) echo "usage: wl-sta-uplink apply | remove | status" >&2; exit 64 ;;
+esac

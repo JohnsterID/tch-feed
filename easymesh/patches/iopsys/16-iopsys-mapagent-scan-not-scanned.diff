@@ -1,0 +1,142 @@
+IOPSYS map-agent agent.h, agent_ubus_events.c and agent_cmdu.c (apply after iopsys-timestamp-readback.diff, in the
+order of easymesh/patches/series). Ours. Written 8 Nov 2026.
+- A Channel Scan Request whose channels the driver could not all scan (on the .116 the firmware rejects `wl scan`
+  right after a CAC, and for more than one channel per request off a DFS home) was reported with status 0x00 and no
+  neighbours for every channel: the controller took a rejected channel for an empty one. map-agent keeps one status
+  per radio (scan_req.status, success on scan_finished); the only per-channel override was "not supported".
+- Now the scan_finished event data may carry "not_scanned": [ch, ...] (INT32; wifimngr-tch 2026.11.08-1 sends it).
+  map-agent keeps those channels in a per-radio bitmap (cleared by every scan_finished and scan_aborted) and reports
+  each of them with status 0x04 "scan not completed" in a successful scan's report, both for a request
+  (agent_gen_ch_scan_response_opc) and for the stored/independent report (agent_gen_ch_scan_response_all). A stock
+  driver sends no list, so nothing changes for it, and a stock map-agent ignores the list (it does not read the
+  scan_finished data).
+- agent_gen_ch_scan_response_opc()'s failed-scan branch passed an uninitialized channel element to
+  agent_gen_ch_scan_response_tlv(), which reads num_neighbors before it checks the status; it is zeroed now.
+--- a/map-agent/src/agent.h
++++ b/map-agent/src/agent.h
+@@ -656,6 +656,11 @@ struct wifi_radio_element {
+ 
+ 	/* radio scan state */
+ 	enum wifi_scan_state scan_state;
++	/* tch-feed patch (scan not_scanned): channels the driver named in the
++	 * last scan_finished event's "not_scanned" list (bit per channel);
++	 * they are reported as CH_SCAN_STATUS_SCAN_NOT_COMPLETED.
++	 */
++	uint8_t scan_not_scanned[32];
+ 
+ 	struct {
+ 		bool opclass_preferences;
+--- a/map-agent/src/agent_cmdu.c
++++ b/map-agent/src/agent_cmdu.c
+@@ -729,6 +729,18 @@ struct cmdu_buff *agent_gen_vendor_specific_cmdu(struct agent *a,
+ //	return NULL;
+ }
+ 
++/* tch-feed patch (scan not_scanned): status for one channel of a scan that
++ * succeeded: 0x04 when the driver could not scan that channel.
++ */
++static uint8_t scan_ch_status(const struct wifi_radio_element *re,
++			      uint8_t channel, uint8_t status)
++{
++	if (status == CH_SCAN_STATUS_SUCCESS &&
++	    (re->scan_not_scanned[channel / 8] & (1u << (channel % 8))))
++		return CH_SCAN_STATUS_SCAN_NOT_COMPLETED;
++	return status;
++}
++
+ static int agent_gen_ch_scan_response_all(struct agent *a, struct cmdu_buff *cmdu,
+ 		struct wifi_radio_element *re, uint8_t status)
+ {
+@@ -774,8 +786,8 @@ static int agent_gen_ch_scan_response_all(struct agent *a, struct cmdu_buff *cmd
+ 			}
+ 
+ 			ret = agent_gen_ch_scan_response_tlv(a, cmdu,
+-						re->macaddr, op->opclass,
+-						ch, status);
++						re->macaddr, op->opclass, ch,
++						scan_ch_status(re, ch->channel, status));
+ 			if (ret)
+ 				return ret;
+ 
+@@ -840,7 +852,9 @@ static int agent_gen_ch_scan_response_opc(struct agent *a,
+ 
+ 		/* Scan failed: add Scan Status only */
+ 		if (status != CH_SCAN_STATUS_SUCCESS) {
+-			struct wifi_scanres_channel_element ch_elem;
++			/* tch-feed patch (scan not_scanned): zeroed, the TLV writer
++			 * reads num_neighbors before it looks at the status */
++			struct wifi_scanres_channel_element ch_elem = { 0 };
+ 
+ 			ch_elem.channel = channels[ci];
+ 			ret = agent_gen_ch_scan_response_tlv(a, cmdu, re->macaddr,
+@@ -895,6 +909,8 @@ static int agent_gen_ch_scan_response_opc(struct agent *a,
+ 								       ch->channel)) {
+ 					/* override status for not supported channels */
+ 					st = CH_SCAN_STATUS_SCAN_NOT_SUPPORTED;
++				} else {
++					st = scan_ch_status(re, ch->channel, st);
+ 				}
+ 
+ 				ret = agent_gen_ch_scan_response_tlv(a, cmdu,
+--- a/map-agent/src/agent_ubus_events.c
++++ b/map-agent/src/agent_ubus_events.c
+@@ -1578,6 +1578,43 @@ static void wifi_radio_handle_survey_evt(struct wifi_radio_element *r,
+ 	}
+ }
+ 
++/* tch-feed patch (scan not_scanned): a driver that could not scan some of the
++ * requested channels lists them in the scan_finished data as
++ * "not_scanned": [ch, ...] (INT32); they get Channel Scan status 0x04
++ * instead of a successful empty result. No list (or scan_aborted, tb_data
++ * NULL) clears the set.
++ */
++static void wifi_radio_scan_not_scanned(struct wifi_radio_element *r,
++		struct blob_attr *tb_data)
++{
++	static const struct blobmsg_policy pol[1] = {
++		[0] = { .name = "not_scanned", .type = BLOBMSG_TYPE_ARRAY },
++	};
++	struct blob_attr *data[1] = { NULL }, *cur;
++	int rem;
++
++	memset(r->scan_not_scanned, 0, sizeof(r->scan_not_scanned));
++	if (!tb_data)
++		return;
++
++	blobmsg_parse(pol, 1, data, blobmsg_data(tb_data),
++		      blobmsg_data_len(tb_data));
++	if (!data[0])
++		return;
++
++	blobmsg_for_each_attr(cur, data[0], rem) {
++		uint32_t ch;
++
++		if (blobmsg_type(cur) != BLOBMSG_TYPE_INT32)
++			continue;
++		ch = blobmsg_get_u32(cur);
++		if (ch == 0 || ch > 255)
++			continue;
++		r->scan_not_scanned[ch / 8] |= (uint8_t)(1u << (ch % 8));
++		dbg("%s: %s channel %u not scanned\n", __func__, r->name, ch);
++	}
++}
++
+ static void wifi_radio_event_handler(void *c, struct blob_attr *msg)
+ {
+ 	dbg("%s --->\n", __func__);
+@@ -1654,6 +1691,7 @@ static void wifi_radio_event_handler(void *c, struct blob_attr *msg)
+ 			return;
+ 		}
+ 		re->scan_state = SCAN_DONE;
++		wifi_radio_scan_not_scanned(re, tb[2]);
+ 
+ 		handle_wifi_radio_scan_finished(a, re);
+ 	} else if (!strcmp(event, "scan_aborted")) {
+@@ -1665,6 +1703,7 @@ static void wifi_radio_event_handler(void *c, struct blob_attr *msg)
+ 			return;
+ 		}
+ 		re->scan_state = SCAN_CANCELED;
++		wifi_radio_scan_not_scanned(re, NULL);
+ 
+ 		handle_wifi_radio_scan_finished(a, re);
+ 	} else if (!strcmp(event, "survey")) {

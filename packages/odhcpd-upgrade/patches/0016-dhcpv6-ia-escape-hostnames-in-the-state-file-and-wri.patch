@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:36:31 +1100
+Subject: [PATCH 16/33] dhcpv6-ia: escape hostnames in the state file and write
+ its lines with stdio
+
+The escaping is upstream b3c111d6; newer upstream versions write the lines with stdio too (940ecbb, f6f2ef2).
+---
+ src/dhcpv6-ia.c | 85 +++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 65 insertions(+), 20 deletions(-)
+
+diff --git a/src/dhcpv6-ia.c b/src/dhcpv6-ia.c
+index 70bb137..ddeb577 100644
+--- a/src/dhcpv6-ia.c
++++ b/src/dhcpv6-ia.c
+@@ -262,11 +262,56 @@ struct write_ctxt {
+ 	md5_ctx_t md5;
+ 	struct dhcp_assignment *c;
+ 	struct interface *iface;
+-	char *buf;
+-	int buf_len;
+-	int buf_idx;
++	FILE *line;	/* the lease's "# ..." line; a memory stream, because the hosts entries go to fp before it */
++	char *line_buf;
++	size_t line_len;
+ };
+ 
++/*
++ * Encode every byte that is not a letter, digit, '-', '_' or '.' as \xNN: a client chooses its hostname, and a space or
++ * newline in it would forge fields or records in the state file (upstream b3c111d6).
++ */
++static const char *escape_hostname(char *dst, size_t dstlen, const char *src)
++{
++	size_t pos = 0;
++
++	for (const unsigned char *c = (const unsigned char *)src; *c; c++) {
++		if ((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') ||
++		    *c == '-' || *c == '_' || *c == '.') {
++			if (pos + 1 >= dstlen)
++				break;
++			dst[pos++] = *c;
++		} else {
++			if (pos + 4 >= dstlen)
++				break;
++			pos += sprintf(&dst[pos], "\\x%02x", *c);
++		}
++	}
++
++	dst[pos] = '\0';
++	return dst;
++}
++
++static bool state_line_begin(struct write_ctxt *ctxt)
++{
++	ctxt->line_buf = NULL;
++	ctxt->line_len = 0;
++	ctxt->line = open_memstream(&ctxt->line_buf, &ctxt->line_len);
++
++	return !!ctxt->line;
++}
++
++/* Every field is followed by a space; the last one becomes the end of the line. */
++static void state_line_end(struct write_ctxt *ctxt)
++{
++	if (!fclose(ctxt->line) && ctxt->line_len > 0) {
++		ctxt->line_buf[ctxt->line_len - 1] = '\n';
++		fwrite(ctxt->line_buf, 1, ctxt->line_len, ctxt->fp);
++	}
++
++	free(ctxt->line_buf);
++}
++
+ static void dhcpv6_write_ia_addr(struct in6_addr *addr, int prefix, _unused uint32_t pref,
+ 				_unused uint32_t valid, void *arg)
+ {
+@@ -289,8 +334,7 @@ static void dhcpv6_write_ia_addr(struct in6_addr *addr, int prefix, _unused uint
+ 		md5_hash(ctxt->c->hostname, strlen(ctxt->c->hostname), &ctxt->md5);
+ 	}
+ 
+-	ctxt->buf_idx += snprintf(ctxt->buf + ctxt->buf_idx,ctxt->buf_len - ctxt->buf_idx,
+-					"%s/%d ", ipbuf, prefix);
++	fprintf(ctxt->line, "%s/%d ", ipbuf, prefix);
+ }
+ 
+ void dhcpv6_ia_write_statefile(void)
+@@ -302,7 +346,7 @@ void dhcpv6_ia_write_statefile(void)
+ 	if (config.dhcp_statefile) {
+ 		time_t now = odhcpd_time(), wall_time = time(NULL);
+ 		int fd = open(config.dhcp_statefile, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+-		char leasebuf[512];
++		char hostbuf[1024];
+ 
+ 		if (fd < 0)
+ 			return;
+@@ -320,9 +364,6 @@ void dhcpv6_ia_write_statefile(void)
+ 			return;
+ 		}
+ 
+-		ctxt.buf = leasebuf;
+-		ctxt.buf_len = sizeof(leasebuf);
+-
+ 		avl_for_each_element(&interfaces, ctxt.iface, avl) {
+ 			if (ctxt.iface->dhcpv6 != MODE_SERVER &&
+ 					ctxt.iface->dhcpv4 != MODE_SERVER)
+@@ -338,10 +379,14 @@ void dhcpv6_ia_write_statefile(void)
+ 					odhcpd_hexlify(duidbuf, ctxt.c->clid_data, ctxt.c->clid_len);
+ 
+ 					/* iface DUID iaid hostname lifetime assigned length [addrs...] */
+-					ctxt.buf_idx = snprintf(ctxt.buf, ctxt.buf_len, "# %s %s %x %s%s %ld %x %u ",
++					if (!state_line_begin(&ctxt))
++						continue;
++
++					fprintf(ctxt.line, "# %s %s %x %s%s %ld %x %u ",
+ 								ctxt.iface->ifname, duidbuf, ntohl(ctxt.c->iaid),
+ 								(ctxt.c->flags & OAF_BROKEN_HOSTNAME) ? "broken\\x20" : "",
+-								(ctxt.c->hostname ? ctxt.c->hostname : "-"),
++								escape_hostname(hostbuf, sizeof(hostbuf),
++										ctxt.c->hostname ? ctxt.c->hostname : "-"),
+ 								(ctxt.c->valid_until > now ?
+ 									(ctxt.c->valid_until - now + wall_time) :
+ 									(INFINITE_VALID(ctxt.c->valid_until) ? -1 : 0)),
+@@ -351,8 +396,7 @@ void dhcpv6_ia_write_statefile(void)
+ 						dhcpv6_ia_enum_addrs(ctxt.iface, ctxt.c, now,
+ 									dhcpv6_write_ia_addr, &ctxt);
+ 
+-					ctxt.buf[ctxt.buf_idx - 1] = '\n';
+-					fwrite(ctxt.buf, 1, ctxt.buf_idx, ctxt.fp);
++					state_line_end(&ctxt);
+ 				}
+ 			}
+ 
+@@ -368,10 +412,14 @@ void dhcpv6_ia_write_statefile(void)
+ 					odhcpd_hexlify(duidbuf, c->hwaddr, sizeof(c->hwaddr));
+ 
+ 					/* iface DUID iaid hostname lifetime assigned length [addrs...] */
+-					ctxt.buf_idx = snprintf(ctxt.buf, ctxt.buf_len, "# %s %s ipv4 %s%s %ld %x 32 ",
++					if (!state_line_begin(&ctxt))
++						continue;
++
++					fprintf(ctxt.line, "# %s %s ipv4 %s%s %ld %x 32 ",
+ 								ctxt.iface->ifname, duidbuf,
+ 								(c->flags & OAF_BROKEN_HOSTNAME) ? "broken\\x20" : "",
+-								(c->hostname ? c->hostname : "-"),
++								escape_hostname(hostbuf, sizeof(hostbuf),
++										c->hostname ? c->hostname : "-"),
+ 								(c->valid_until > now ?
+ 									(c->valid_until - now + wall_time) :
+ 									(INFINITE_VALID(c->valid_until) ? -1 : 0)),
+@@ -394,11 +442,8 @@ void dhcpv6_ia_write_statefile(void)
+ 						md5_hash(c->hostname, strlen(c->hostname), &ctxt.md5);
+ 					}
+ 
+-					ctxt.buf_idx += snprintf(ctxt.buf + ctxt.buf_idx,
+-									ctxt.buf_len - ctxt.buf_idx,
+-									"%s/32 ", ipbuf);
+-					ctxt.buf[ctxt.buf_idx - 1] = '\n';
+-					fwrite(ctxt.buf, 1, ctxt.buf_idx, ctxt.fp);
++					fprintf(ctxt.line, "%s/32 ", ipbuf);
++					state_line_end(&ctxt);
+ 				}
+ 			}
+ 		}
+-- 
+2.43.0
+

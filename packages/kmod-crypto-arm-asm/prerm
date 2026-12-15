@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: unload the modules that nothing uses. Unloading one unregisters the template instances built on it, pcrypt's
+# among them; if kmod-crypto-pcrypt had instances, its start creates them again over the generic code. A module an SA
+# still uses stays loaded until the next boot, and removal goes ahead. An upgrade keeps the loaded modules.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+had=
+[ -x /usr/sbin/pcrypt-inst ] && had=$(/usr/sbin/pcrypt-inst list 2>/dev/null)
+gone=
+for f in ghash-arm sha256-arm sha1-arm aes-arm; do
+  m=$(echo $f | tr - _)
+  grep -q "^$m " /proc/modules || continue
+  if rmmod $m 2>/dev/null; then gone=1; else echo "kmod-crypto-arm-asm: $f is in use; it stays loaded until the next boot" >&2; fi
+done
+if [ -n "$gone" ] && [ -n "$had" ] && [ -x /etc/init.d/pcrypt ]; then
+  /etc/init.d/pcrypt start || echo "kmod-crypto-arm-asm: pcrypt instances: see logread -e pcrypt" >&2
+fi
+exit 0

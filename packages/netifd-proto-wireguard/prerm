@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Without this handler netifd can't tear a wireguard interface down, so refuse while one exists.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+# opkg also runs the old package's prerm on an upgrade ("upgrade <new version>"); only a removal is refused.
+[ "$1" = upgrade ] && exit 0
+if ip -o link show type wireguard 2>/dev/null | grep -q .; then
+  echo "wireguard interfaces exist; bring them down first (ifdown <interface>)" >&2
+  exit 1
+fi
+exit 0

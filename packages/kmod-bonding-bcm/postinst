@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Loads nothing: /etc/init.d/lag (package lag) loads bonding.ko when link aggregation is enabled.
+# preinst kept the kernel from running modprobe while the .ko files were written
+[ -z "${IPKG_INSTROOT:-}" ] && [ -f /var/run/kmod-unpack ] && { echo /sbin/modprobe > /proc/sys/kernel/modprobe; rm -f /var/run/kmod-unpack; }
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+echo "kmod-bonding-bcm: installed, NOT loaded (the lag package loads it)" >&2
+exit 0

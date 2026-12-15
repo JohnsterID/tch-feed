@@ -1,0 +1,34 @@
+IOPSYS map-controller (apply after iopsys-mapagent-bsteer-fail-response.diff, in the order of
+easymesh/patches/series). Ours. Written 9 Nov 2026 (found on a DJA0231, 9 Nov 2026).
+- map-controller cntlr_map.c, the request -> expected-response map used for the 1 s resend queue: a Backhaul Steering
+  Request (0x8019) waited for the Backhaul Steering Response (0x801A). The agent ACKs the request at once (0x8000,
+  same MID) and sends the response only when the bSTA has joined (1-3 s on a DJA0231) or its 20 s steer timer has
+  expired, so the request went out resend_num (2) more times, 1 s apart, each under a new MID. map-agent cannot tell
+  those copies from new requests: each resets the steer state and the 20 s timer. On a DJA0231 (collocated
+  controller, wildcard target) one steer_backhaul gave three 0x8019 and two 0x801A, result 0 (joined) and then
+  result 5 (the late copy's timer expired with nothing to do). With resend_num 0 (config) one 0x8019 gave one
+  0x801A, result 0, in 3 s, but that removes every other retry as well. Expect the 1905 ACK instead, as the Client
+  Steering Request (iopsys-r1-agent-interop.diff) and Channel Scan Request (iopsys-mapcontroller-scan-request-ack.diff)
+  fixes do.
+--- a/map-controller/src/cntlr_map.c
++++ b/map-controller/src/cntlr_map.c
+@@ -839,7 +839,18 @@
+ 		case CMDU_HIGHER_LAYER_DATA:
+ 			return CMDU_1905_ACK;
+ 		case CMDU_BACKHAUL_STEER_REQUEST:
+-			return CMDU_BACKHAUL_STEER_RESPONSE;
++			/* tch-feed patch (bsteer request ack): the agent answers a
++			 * Backhaul Steering Request with a 1905 ACK of the same MID
++			 * at once; the Backhaul Steering Response follows only when
++			 * the bSTA has joined or its 20 s steer timer has expired.
++			 * Waiting for the response resent the request resend_num
++			 * times, 1 s apart, each with a new MID, and the agent took
++			 * each copy as a new request: a copy that arrived after a
++			 * successful join restarted the timer and produced a second,
++			 * failed response 20 s later (DJA0231, 9 Nov 2026: results 0
++			 * then 5 for one request). Same fix as the Client Steering
++			 * and Channel Scan Requests. */
++			return CMDU_1905_ACK;
+ 		case CMDU_CHANNEL_SCAN_REQUEST:
+ 			/* tch-feed patch (scan request ack): the agent answers a Channel
+ 			 * Scan Request with a 1905 ACK of the same MID; the Channel

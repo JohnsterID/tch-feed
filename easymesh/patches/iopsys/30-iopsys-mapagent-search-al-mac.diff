@@ -1,0 +1,27 @@
+IOPSYS map-agent (apply after iopsys-traffic-separation-order-client-ssid.diff, in the order of
+easymesh/patches/series). Ours. Written 13 Dec 2026.
+- handle_ap_autoconfig_search() took the sender from the CMDU's origin. ieee1905d fills that with the sender's AL MAC
+  only when it already has a link to it (i1905_process_cmdu(): "assume src-macaddr of received cmdu same as sender's
+  aladdr"), so the first search of a controller that has just started carries its interface's MAC address. The agent
+  stored that address as the controller; the next message, under the AL MAC, was then a second controller, and every
+  M2 was rejected until the first address had been silent for 80 s (HEARTBEAT_AUTOCFG_INTERVAL + 10). Seen on the first
+  mesh of two routers (DJA0230 controller, DJA0231 agent started first): the M2 arrived 1.5 s after the controller's
+  first search and was applied 75 s later.
+- The AL MAC TLV of the search is now the origin. The search is discarded without that TLV, as before.
+--- a/map-agent/src/agent_map.c
++++ b/map-agent/src/agent_map.c
+@@ -1430,6 +1430,14 @@
+ 		      __func__, MAC2STR(almac));
+ 		return -1;
+ 	}
++
++	/* tch-feed patch (search AL MAC): the sender of a search is its AL MAC
++	 * TLV. ieee1905d gives the Ethernet source as the origin until it has a
++	 * link to the sender, and a controller recorded under that address is a
++	 * "second controller" as soon as its AL MAC is known: every M2 is then
++	 * rejected for HEARTBEAT_AUTOCFG_INTERVAL + 10 seconds.
++	 */
++	memcpy(rx_cmdu->origin, almac, 6);
+ 
+ 	agent_set_link_profile(a, n, rx_cmdu);
+ 

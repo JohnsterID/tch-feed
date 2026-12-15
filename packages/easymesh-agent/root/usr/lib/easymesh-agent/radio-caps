@@ -1,0 +1,58 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# radio-caps (easymesh-agent): what each radio can offer today, from what is installed. Printed one line per radio
+# and key; the init writes it to $RUN/radio-caps for wifimngr-tch -K (map-agent's AKM Suite Capabilities and
+# Supported Cipher Suites TLVs), for the radio sections of the agent's view (map-agent's M1 authentication flags
+# and its default AKMs) and for multiap-tch-apply.lua (the sidecar route).
+#   RADIO fbss_akms SEL...    AKM suite selectors a fronthaul BSS can offer (00-0F-AC:2 PSK, :6 PSK-SHA256, :8 SAE)
+#   RADIO bbss_akms SEL...    the same for a backhaul BSS (a stock BSS with the backhaul flag)
+#   RADIO ciphers SEL...      00-0F-AC:4 CCMP-128, :2 TKIP (only with the stock WPA+WPA2 mixed mode)
+#   RADIO encryption MODE...  map-agent radio encryption names (none, psk2, psk-mixed, sae-mixed)
+#   RADIO sae_sidecar IFACE   SAE comes from the wpa3-sidecar BSS IFACE (5 GHz with the .116 SAE firmware only)
+#   RADIO bsta_disallow 1     the dongle takes Profile-1/2 bSTA disallowed on a backhaul BSS (`map_profile` answers:
+#                             the .116 4366c0; stock .4201 and the BCM4360 wl.ko say "Unsupported"); bsta-disallow
+#                             runs it and map-agent reports it only then
+# Sources: the stock wireless UCI (the radio's primary AP: supported_security_modes, pmf), the wpa3-sidecar package,
+# `wlctl -i wl1 ver` and `wlctl -i RADIO map_profile`. The stock hostapd has no SAE on either radio or board; PSK-SHA256 is what stock 'pmf
+# required' gives (wsec MFP_SHA256). Nothing here is written anywhere.
+WLCTL=${EASYMESH_WLCTL:-/usr/bin/wlctl}
+
+ap_of() { uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.iface='$1'$/\1/p" | head -1; }
+has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+
+sidecar_if() { # the sidecar's iface when the package and the .116 SAE firmware on wl1 are both there
+	local i
+	[ -x /usr/sbin/sc-hostapd ] && [ -x /etc/init.d/wpa3-sidecar ] && [ -f /etc/config/wpa3-sidecar ] || return 1
+	i=$(uci -q get wpa3-sidecar.main.iface); i=${i:-wl1_2}
+	case "$i" in wl1_[0-9]) ;; *) return 1 ;; esac
+	"$WLCTL" -i wl1 ver 2> /dev/null | grep -q '10\.10\.131\.116' || return 1
+	echo "$i"
+}
+
+for r in wl0 wl1; do
+	ap=$(ap_of $r)
+	[ -n "$ap" ] || continue
+	modes=$(uci -q get wireless.$ap.supported_security_modes)
+	akm= enc= ci=
+	if has "$modes" wpa2-psk || has "$modes" wpa-wpa2-psk; then
+		akm=000fac02
+		[ "$(uci -q get wireless.$ap.pmf)" = required ] && akm="$akm 000fac06"
+		ci=000fac04
+	fi
+	has "$modes" none && enc=none
+	has "$modes" wpa2-psk && enc="$enc psk2"
+	has "$modes" wpa-wpa2-psk && { enc="$enc psk-mixed"; ci="$ci 000fac02"; }
+	[ -n "$akm" ] && echo "$r bbss_akms $akm"
+	fb=$akm
+	if [ $r = wl1 ] && [ -n "$akm" ] && sc=$(sidecar_if); then
+		fb="$fb 000fac08"
+		enc="$enc sae-mixed"
+		echo "$r sae_sidecar $sc"
+	fi
+	[ -n "$fb" ] && echo "$r fbss_akms $fb"
+	[ -n "$ci" ] && echo "$r ciphers $ci"
+	[ -n "$enc" ] && echo "$r encryption ${enc# }"
+	"$WLCTL" -i $r map_profile 2> /dev/null | grep -q '^[0-9][0-9]*$' && echo "$r bsta_disallow 1"
+done
+exit 0

@@ -1,0 +1,278 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# Backhaul-STA (bSTA) hooks of the Homeware /lib/wifi/multiap (easymesh-agent; DJA0230/DJA0231 20.3.c, BusyBox ash).
+# /lib/wifi/multiap execs this for the bsta_*, write_bsta_config, set_network_bssid, bstas_down and uplink hooks.
+#
+# The bSTA is the wlclient package's -Dwl wpa_supplicant 2.11 (wlclient.main with backhaul '1': a bridged map=4
+# STA on wl1, ap_scan=2, one network block, control socket $WRUN/<ifname>). A hook acts only on a bSTA that is
+# both a `bsta` section of the agent's view and that wlclient STA; any other name is logged and refused.
+# - Steering and BSSID pinning go to the running supplicant (wpa_cli): fast, and no restart drops the backhaul.
+#   The pinned BSSID reaches wlclient UCI only when map-agent confirms it (write_bsta_config) or clears it.
+# - Credentials (bsta_to_wireless) go to wlclient UCI and its root-only secret file (multiap-tch-bsta.lua), then
+#   `/etc/init.d/wlclient restart` in the background when the SSID, AKM or key changed: run.sh rebuilds the
+#   supplicant config. Not through Transformer: commitapply's one 30 s worker would delay it behind GUI saves, and
+#   in backhaul mode uplink.sh apply only restarts the service anyway.
+# - enable/disable/scan hooks are runtime only (ENABLE_NETWORK/DISABLE_NETWORK/DISCONNECT/RECONNECT), as upstream.
+# - The uplink hooks write /var/run/multiap/multiap.backhaul, which map-agent reads back (backhaul type, ifname).
+# Prints only what map-agent parses: bsta_steer* print 0 (accepted) or 1 (failed: map-agent answers a Backhaul
+# Steering Request at once). No key or SSID is logged. The stock wireless config and hostapd are not touched.
+CONF=${MULTIAP_CONFDIR:-/etc/config}
+D=$(dirname "$(readlink -f "$0")")
+STATE=${MULTIAP_BSTA_STATE:-/var/run/easymesh-agent/bsta}
+MAPFILE=${MULTIAP_MAPFILE:-/var/run/multiap/multiap.backhaul}
+WRUN=${MULTIAP_WLCLIENT_RUN:-/var/run/wlclient}
+INITD=${MULTIAP_INITD:-/etc/init.d}
+DUP=${MULTIAP_STEER_DUP:-25}	# s: a repeat of the same steer within this is the controller's resend (resend_num)
+NET=0	# wlclient's run.sh writes exactly one network block
+H='[0-9a-fA-F][0-9a-fA-F]'
+log() { logger -t multiap-tch "$*"; }
+lua_bsta() { lua "$D/multiap-tch-bsta.lua" "$@"; }
+
+# $1 -> lower-case MAC, or "any" for any/zero/broadcast; status 1 if neither
+bssid_arg() {
+	case "$1" in
+	any | 00:00:00:00:00:00 | ff:ff:ff:ff:ff:ff | FF:FF:FF:FF:FF:FF) echo any ;;
+	$H:$H:$H:$H:$H:$H) echo "$1" | tr 'A-F' 'a-f' ;;
+	*) return 1 ;;
+	esac
+}
+
+ifname_ok() {
+	case "$1" in "" | *[!a-z0-9_]*) return 1 ;; esac
+	[ ${#1} -le 15 ]
+}
+
+# 0 when $1 is a bsta of the agent's view and wlclient's backhaul STA
+managed() {
+	ifname_ok "$1" || return 1
+	[ "$(uci -q get wlclient.main.ifname)" = "$1" ] && [ "$(uci -q get wlclient.main.backhaul)" = 1 ] || return 1
+	lua_bsta list "$CONF" | grep -q "^$1 "
+}
+
+refuse() { log "$cmd $1: not a wlclient backhaul STA of the agent (wlclient.main.ifname/backhaul) - ignored"; }
+
+wcli() { wpa_cli -p "$WRUN" -i "$ifname" "$@" 2> /dev/null; }
+w_ok() { [ "$(wcli "$@")" = OK ]; }
+wstatus() { # sets wstate and wbssid
+	local s
+	s=$(wcli status)
+	wstate=$(echo "$s" | sed -n 's/^wpa_state=//p')
+	wbssid=$(echo "$s" | sed -n 's/^bssid=//p' | tr 'A-F' 'a-f')
+}
+w_down() { w_ok disconnect; w_ok disable_network $NET; }
+w_up() { w_ok enable_network $NET; w_ok reconnect; }
+# A new attempt at once. After failed handshakes or SAE exchanges the supplicant disables the network for a while;
+# only disable_network + enable_network clears that (enable_network alone, reconnect and reassociate don't).
+w_rejoin() { w_ok disconnect && w_ok disable_network $NET && w_ok enable_network $NET && w_ok reconnect; }
+
+# the agent view's bsta lines (IFNAME ENABLED ONBOARDED PRIORITY BSSID|-) for managed bSTAs only
+managed_list() {
+	lua_bsta list "$CONF" | while read -r i e o p b; do
+		managed "$i" && echo "$i $e $o $p $b"
+	done
+}
+
+steer() { # IFNAME BSSID|any
+	ifname=$1
+	managed "$ifname" || { refuse "$1"; echo 1; return; }
+	target=$(bssid_arg "$2") || { log "$cmd $ifname: bad BSSID - refused"; echo 1; return; }
+	if [ "$target" != any ] && grep -qw "$target" "$STATE/$ifname.ignore" 2> /dev/null; then
+		log "$cmd $ifname $target: on the bSTA's ignore list (a downstream BSS) - refused"
+		echo 1
+		return
+	fi
+	now=$(date +%s)
+	if [ -f "$STATE/$ifname.steer" ] && read -r t b < "$STATE/$ifname.steer" && [ "$b" = "$target" ] && [ $((now - t)) -lt "$DUP" ]; then
+		log "$cmd $ifname $target: repeat within ${DUP}s (controller resend) - attempt kept"
+		echo 0
+		return
+	fi
+	if w_ok set_network $NET bssid "$target" && w_rejoin; then
+		mkdir -p "$STATE" && echo "$now $target" > "$STATE/$ifname.steer"
+		log "$cmd $ifname -> $target"
+		echo 0
+	else
+		log "$cmd $ifname -> $target: supplicant refused or not running"
+		echo 1
+	fi
+}
+
+uplink_write() { # from $STATE/uplink: type ifname macaddr [device_id backhaul_mac]
+	local t i m di dm extra
+	read -r t i m di dm < "$STATE/uplink" || return 1
+	[ -n "$di" ] && extra=",\"backhaul_device_id\":\"$di\",\"backhaul_macaddr\":\"$dm\""
+	mkdir -p "${MAPFILE%/*}" &&
+		printf '{"type":"%s","ifname":"%s","macaddr":"%s"%s}\n' "$t" "$i" "$m" "$extra" > "$MAPFILE.tmp" &&
+		mv "$MAPFILE.tmp" "$MAPFILE"
+}
+
+uplink_ifname() { [ -f "$STATE/uplink" ] && read -r t i m < "$STATE/uplink" && echo "$i"; }
+
+cmd=$1; [ $# -gt 0 ] && shift
+mkdir -p "$STATE" && chmod 700 "$STATE"
+case "$cmd" in
+bsta_steer)
+	steer "$1" "$2"
+	;;
+bsta_steer_with_disassoc)
+	# IOPSYS: take the current backhaul bSTA down first, then steer. One wlclient STA here, so that is the same
+	# link unless the uplink is another bSTA, which is taken down too.
+	ul=$(uplink_ifname)
+	if [ -n "$ul" ] && [ "$ul" != "$1" ] && managed "$ul"; then ifname=$ul; w_down; log "$cmd: $ul down"; fi
+	steer "$1" "$2"
+	;;
+set_network_bssid)
+	# map-agent's steer timeout: back to the previous BSSID (rollback of a failed Backhaul Steering)
+	ifname=$1
+	managed "$ifname" || { refuse "$1"; exit 0; }
+	target=$(bssid_arg "$2") || { log "$cmd $ifname: bad BSSID - refused"; exit 0; }
+	rm -f "$STATE/$ifname.steer"
+	w_ok set_network $NET bssid "$target"
+	w_ok enable_network $NET
+	wstatus
+	if [ "$wstate" = COMPLETED ] && { [ "$target" = any ] || [ "$wbssid" = "$target" ]; }; then
+		log "$cmd $ifname -> $target (already there)"
+	else
+		w_rejoin
+		log "$cmd $ifname -> $target (rejoin)"
+	fi
+	;;
+write_bsta_config)
+	# after a connect (and a successful steer) map-agent wrote the BSSID into its view: pin it in wlclient too
+	ifname=$1
+	managed "$ifname" || { refuse "$1"; exit 0; }
+	b=$(lua_bsta list "$CONF" | sed -n "s/^$ifname [01] [01] [^ ]* //p")
+	[ "$b" = - ] && b=
+	out=$(lua_bsta bssid "$CONF" "$b")
+	w_ok set_network $NET bssid "${b:-any}"
+	log "$cmd $ifname: bssid ${b:-any} ($out)"
+	;;
+bsta_clear_bssid)
+	lua_bsta agent "$CONF" clear-bssid "${1:-all}"
+	managed_list | while read -r ifname e o p b; do
+		[ -n "$1" ] && [ "$1" != "$ifname" ] && continue
+		out=$(lua_bsta bssid "$CONF" "")
+		w_ok set_network $NET bssid any
+		rm -f "$STATE/$ifname.steer"
+		log "$cmd $ifname ($out)"
+	done
+	;;
+bsta_blacklist_bssid_set)
+	# IOPSYS bssid_ignore. With ap_scan=2 the supplicant has no scan results to filter and the firmware's join
+	# scan picks the BSS, so the list is recorded and set but not enforced (I); steers to a listed BSSID are refused.
+	ifname=$1
+	managed "$ifname" || { refuse "$1"; exit 0; }
+	shift
+	list=
+	for m in "$@"; do
+		m=$(bssid_arg "$m") && [ "$m" != any ] || { log "$cmd $ifname: bad BSSID - refused"; exit 0; }
+		list="${list:+$list }$m"
+	done
+	echo "$list" > "$STATE/$ifname.ignore"
+	w_ok set_network $NET bssid_ignore "$list"
+	log "$cmd $ifname: $# BSSID(s) recorded (not enforced by the ap_scan=2 join)"
+	;;
+bsta_blacklist_bssid_clear)
+	managed_list | while read -r ifname e o p b; do
+		rm -f "$STATE/$ifname.ignore"
+		w_ok set_network $NET bssid_ignore ""
+		log "$cmd $ifname"
+	done
+	;;
+bsta_to_wireless)
+	# credentials from a BSS Configuration (M2 with eth_onboards_wifi_bhs), WPS or DPP, in the agent's view
+	managed_list | while read -r ifname e o p b; do
+		if [ "$o" != 1 ]; then log "$cmd $ifname: not onboarded (no credentials yet)"; continue; fi
+		out=$(lua_bsta creds "$CONF" "$ifname")
+		case "$out" in
+		changed)
+			if [ "$(uci -q get wlclient.main.enabled)" = 1 ]; then
+				("$INITD/wlclient" restart) < /dev/null > /dev/null 2>&1 &
+				log "$cmd $ifname: credentials changed; wlclient restarting"
+			else
+				log "$cmd $ifname: credentials changed; wlclient is disabled (wlclient.main.enabled)"
+			fi
+			;;
+		bssid) w_ok set_network $NET bssid "$(bssid_arg "$b" || echo any)"; log "$cmd $ifname: bssid only" ;;
+		unchanged) log "$cmd $ifname: unchanged" ;;
+		*) log "$cmd $ifname: $out" ;;
+		esac
+		[ "$e" = 0 ] && { w_down; log "$cmd $ifname: disabled by the agent"; }
+	done
+	;;
+bsta_enable_all)
+	lua_bsta agent "$CONF" enable all
+	"$0" bsta_scan_on_enabled
+	;;
+bsta_scan_on_enabled)
+	managed_list | while read -r ifname e o p b; do
+		[ "$e" = 1 ] && [ "$o" = 1 ] || continue
+		w_up
+		log "$cmd $ifname"
+	done
+	;;
+bsta_scan)
+	ifname=$1
+	managed "$ifname" || { refuse "$1"; exit 0; }
+	w_up
+	log "$cmd $ifname"
+	;;
+bsta_disable_lower_priority)
+	ifname_ok "$1" || { log "$cmd: bad ifname - refused"; exit 0; }
+	for ifname in $(lua_bsta agent "$CONF" disable-lower "$1"); do
+		managed "$ifname" && { w_down; log "$cmd $1: $ifname down"; }
+	done
+	;;
+bsta_use_link)
+	# every bSTA but $1 ("none": all) disconnected and disabled
+	managed_list | while read -r ifname e o p b; do
+		[ "$ifname" = "$1" ] && continue
+		w_down
+		log "$cmd $1: $ifname down"
+	done
+	;;
+bstas_down)
+	rm -f "$MAPFILE" "$STATE/uplink"
+	managed_list | while read -r ifname e o p b; do w_down; log "$cmd: $ifname down"; done
+	;;
+bsta_updown)
+	ifname=$1
+	managed "$ifname" || { refuse "$1"; exit 0; }
+	case "$2" in
+	down) w_down ;;
+	up) [ "$3" = 0 ] || w_up ;;
+	*) log "$cmd $ifname: action '$2' refused"; exit 0 ;;
+	esac
+	log "$cmd $ifname $2"
+	;;
+bsta_set_channel)
+	# IOPSYS moves the radio only on ath12k; here the radio's channel is the stock wireless config's
+	log "$cmd $1 $2 $3 (no Homeware action)"
+	;;
+set_uplink)
+	t=$1 i=$2 m=$(bssid_arg "$3")
+	case "$t" in eth | wifi) ;; *) log "$cmd: type '$t' refused"; exit 0 ;; esac
+	case "$i" in "" | *[!A-Za-z0-9_.-]*) log "$cmd: ifname refused"; exit 0 ;; esac
+	[ ${#i} -le 15 ] && [ -n "$m" ] && [ "$m" != any ] || { log "$cmd: ifname or MAC refused"; exit 0; }
+	echo "$t $i $m" > "$STATE/uplink" && uplink_write
+	# IOPSYS also re-points the WAN switch ports (ethswctl) for an eth uplink and redoes ACS: not on Homeware
+	log "$cmd $t $i $m"
+	;;
+unset_uplink)
+	t=
+	[ -f "$STATE/uplink" ] && read -r t i m < "$STATE/uplink"
+	if [ "$t" = "${1:-wifi}" ]; then rm -f "$MAPFILE" "$STATE/uplink"; log "$cmd $t ($i)"; fi
+	;;
+set_uplink_backhaul_info)
+	di=$(bssid_arg "$1") && dm=$(bssid_arg "$2") && [ "$di" != any ] && [ "$dm" != any ] ||
+		{ log "$cmd: bad MAC - refused"; exit 0; }
+	[ -f "$STATE/uplink" ] && read -r t i m x < "$STATE/uplink" || { log "$cmd: no uplink recorded"; exit 0; }
+	echo "$t $i $m $di $dm" > "$STATE/uplink" && uplink_write
+	log "$cmd $di $dm"
+	;;
+*)
+	log "multiap-bsta: unknown hook $cmd"
+	;;
+esac
+exit 0

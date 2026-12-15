@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:19:20 +1100
+Subject: [PATCH 17/33] dhcpv6: set the length of the reply's client ID instead
+ of adding to it
+
+Upstream a3bf57a (dhcpv6: split clientid to a separate struct) sets it; this keeps the struct of this version.
+---
+ src/dhcpv6.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/dhcpv6.c b/src/dhcpv6.c
+index 844eb96..bfd86c2 100644
+--- a/src/dhcpv6.c
++++ b/src/dhcpv6.c
+@@ -398,7 +398,7 @@ static void handle_client_request(void *addr, void *data, size_t len,
+ 		if (otype == DHCPV6_OPT_CLIENTID && olen <= 130) {
+ 			dest.clientid_length = htons(olen);
+ 			memcpy(dest.clientid_buf, odata, olen);
+-			iov[IOV_DEST].iov_len += 4 + olen;
++			iov[IOV_DEST].iov_len = dest.clientid_buf + olen - (uint8_t *)&dest;
+ 		} else if (otype == DHCPV6_OPT_SERVERID) {
+ 			if (olen != ntohs(dest.serverid_length) ||
+ 					memcmp(odata, &dest.duid_type, olen))
+-- 
+2.43.0
+

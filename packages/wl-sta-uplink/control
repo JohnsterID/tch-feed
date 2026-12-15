@@ -1,0 +1,18 @@
+Package: wl-sta-uplink
+Version: 2026.12.12-3
+Architecture: arm_cortex-a9
+Depends: kmod-wl-sta (>= 2026.12.08-2), wpa-supplicant-wl (>= 2.11-4)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: packages/wl-sta-uplink/root
+SourceDateEpoch: 1797033600
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Description: Wi-Fi backup uplink on the DJA0230's 2.4 GHz radio through kmod-wl-sta (disabled by default).
+ A procd service that loads kmod-wl-sta in its join mode for one configured BSSID, runs wpa_supplicant -Dwl
+ (WPA2-PSK with optional PMF, or WPA3-SAE) on wlsta0 and keeps the link alive with a unicast keepalive, restarting
+ it when the supplicant exits, the module loses its hold on the radio or the link stays down; a stop unloads the
+ module. `wl-sta-uplink apply` adds network.wlsta (static IPv4, metric 20) to the wan zone; `wl-sta-uplink status`
+ shows the state. Broadcast and multicast frames from the uplink AP are not received while the radio also serves
+ your own Wi-Fi network, so the uplink uses static addressing and no IPv6 (see
+ /usr/share/doc/wl-sta-uplink/README). The install enables and starts nothing.

@@ -1,0 +1,351 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# dropbear-upgrade: run dropbear 2026.95 (static) in place of the stock 20.3.c dropbear 2019.78 without changing the
+# firmware's files.
+#
+# /usr/lib/dropbear-upgrade/dropbear is bind-mounted over /usr/sbin/dropbear (S18 at boot, before S19dropbear; or live
+# with `apply`, which restarts dropbear; open sessions stay). ssh, scp, dbclient and dropbearkey are links to that file,
+# so they change with it. The stock binary is never written: unmounting (`revert`, removal, a reboot with the package
+# disabled or held) brings it back. /etc/config/dropbear, the stock init script, the host keys and authorized_keys stay
+# as they are.
+#
+# Fail-safe: before binding, a "pending" mark is written to flash (and read back: a boot that can't write it doesn't
+# bind); a detached check clears it once every dropbear instance has run from the packaged file for `confirm_after`
+# seconds and a connection to it gets through the key exchange (it doesn't log in). If that doesn't happen by
+# `confirm_after` + `confirm_window` seconds, the check unbinds, restarts the stock dropbear and counts a failed attempt.
+# Without an instance all that time (SSH off in /etc/config/dropbear, its interface down) there is nothing to judge, and
+# the start counts as confirmed. A boot that ends before the check (a power cut, a crash) leaves the mark, and the next
+# boot counts it.
+# After the confirmation the check keeps watching: if procd stops respawning dropbear (it gives up after repeated
+# crashes), it unbinds, restarts the stock dropbear and counts a failed attempt.
+# Soak: a bound boot that the firmware records as ended by a crash or the watchdog (reboot reason CRASH or WATCHDOG,
+# whichever process crashed) within `soak` seconds (an hour) of the bind counts as failed too, also after its
+# confirmation; only a boot that stays healthy that long clears the failed count (a confirmation doesn't, so a crash
+# loop adds up). After `max_failed` failed attempts the package keeps the stock dropbear until
+# `/etc/init.d/dropbear-upgrade reset`.
+# With the dropbear service disabled (/etc/init.d/dropbear disable), the bind is made and nothing is started.
+#
+#   state   read-only report                 apply   bind now and restart dropbear (live)
+#   revert  unbind now, restart the stock dropbear and keep it (also across reboots) until `apply`
+#   confirm / reset   as their help says
+# The boot hook binds only at boot; `start` or `restart` by hand changes nothing (use `apply`).
+START=18
+EXTRA_COMMANDS="state apply revert confirm reset check_boot unbind settle"
+EXTRA_HELP="	state	Show what runs, the fail-safe counters
+	apply	Bind dropbear 2026.95 now and restart dropbear (also after a revert)
+	revert	Unbind now, restart the stock dropbear and keep it until apply
+	confirm	Clear the pending mark now (the check does it by itself; the count clears after the soak)
+	reset	Clear the failed count after a hold"
+
+LIB=${DROPBEAR_UPGRADE_LIB:-/usr/lib/dropbear-upgrade}
+VAR=${DROPBEAR_UPGRADE_VAR:-/etc/dropbear-upgrade}
+RUN=${DROPBEAR_UPGRADE_RUN:-/var/run/dropbear-upgrade}
+PROCD_=${DROPBEAR_UPGRADE_PROC:-/proc}
+ROM=${DROPBEAR_UPGRADE_ROM:-/rom}
+SVC=${DROPBEAR_UPGRADE_INIT:-/etc/init.d/dropbear}
+TARGET=/usr/sbin/dropbear
+# stock dropbear 2019.78-4 and /etc/init.d/dropbear: DJA0230 and DJA0231 20.3.c MR21.1, DJA0231 MR22.1
+STOCK_BIN=acda60071d52926b099cf016f1a844ac0a45a436ba59a86a7ce5efb0d820256b
+STOCK_INIT=622b47d80bf12508a052af8fa2f3c5b7298d0134414c28ba09db5deee0c924f5
+# the packaged dropbear (scripts/build-dropbear.py)
+NEW_BIN=a2cd26d3c470270eb342112812ea537279b81fdf4c27dd327fe54ef8287aecc9
+
+say() {
+	logger -t dropbear-upgrade "$*" 2>/dev/null
+	mkdir -p "$RUN" 2>/dev/null && echo "$(cut -d' ' -f1 "$PROCD_/uptime" 2>/dev/null) $*" >>"$RUN/log" 2>/dev/null
+	return 0
+}
+sha() { [ -f "$1" ] && sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+mounted() { awk -v k="$1" '$2 == k { f = 1 } END { exit(f ? 0 : 1) }' "$PROCD_/mounts" 2>/dev/null; }
+opt() { v=$(uci -q get "dropbear-upgrade.main.$1"); echo "${v:-$2}"; }
+num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+uptime_s() { cut -d. -f1 "$PROCD_/uptime" 2>/dev/null; }
+result() { mkdir -p "$RUN" 2>/dev/null; { echo "result=$1"; echo "reason=$2"; } >"$RUN/status" 2>/dev/null; }
+hold() {
+	say "not binding: $*; the stock dropbear runs"; result stock "$*"
+	[ -n "$BOOTING" ] || echo "dropbear-upgrade: not binding: $*" >&2
+	return 1
+}
+# Flash writes the fail-safe depends on are read back: a full or read-only overlay must not leave a bind unguarded.
+# (in a subshell: a failed redirection of the special built-in ':' would end the script)
+mark() { ( : >"$1" ) 2>/dev/null; sync; [ -e "$1" ]; }
+put_failed() {
+	{ echo "$1" >"$VAR/failed.tmp" && mv -f "$VAR/failed.tmp" "$VAR/failed"; } 2>/dev/null; sync
+	[ "$(cat "$VAR/failed" 2>/dev/null)" = "$1" ]
+}
+# One more failed attempt. The pending and bound-boot marks are removed only once the count is written.
+count_failed() {
+	failed=$(( $(num "$(cat "$VAR/failed" 2>/dev/null)" 0) + 1 ))
+	put_failed "$failed" || { say "cannot write $VAR/failed"; return 1; }
+	rm -f "$VAR/pending" "$VAR/bound-boot"; sync
+}
+# The previous boot's reboot reason as the firmware records it (/lib/functions/reboot_reason.sh): S11warmboot keeps
+# it in /var/state (system.warmboot.reboot), after turning a kernel panic record into CRASH or WATCHDOG.
+# 1 = CRASH (core-handler sets it before a coredump reboot), 13 = WATCHDOG.
+prev_crash() {
+	r=$(uci -q -P /var/state get system.warmboot.reboot 2>/dev/null)
+	if [ -z "$r" ]; then
+		r=$(cat "$PROCD_/prozone/reboot" 2>/dev/null)
+		# the proc file reports no size: copy it first (as warmboot does)
+		if [ "$r" = 0 ]; then
+			cat "$PROCD_/prozone/panic" >"$RUN/panic" 2>/dev/null
+			[ -s "$RUN/panic" ] && r=1
+			rm -f "$RUN/panic"
+		fi
+	fi
+	case "$r" in 1|13) return 0 ;; esac
+	return 1
+}
+stop_check() {
+	p=$(cat "$RUN/check.pid" 2>/dev/null)
+	[ -n "$p" ] && [ "$p" != "$$" ] && grep -q check_boot "$PROCD_/$p/cmdline" 2>/dev/null && kill "$p" 2>/dev/null
+	rm -f "$RUN/check.pid"
+}
+# What procd says about dropbear, one line for each instance (one per enabled section of /etc/config/dropbear whose
+# interface is up): its PID while it runs, "stopped" once procd no longer runs it (it gives up respawning after
+# repeated exits). "none" when procd gave no usable answer, and nothing when it answered without an instance.
+instances() {
+	. /usr/share/libubox/jshn.sh
+	# (jshn prints its warnings on stdout)
+	j=$(ubus -t 5 call service list '{"name":"dropbear"}' 2>/dev/null)
+	[ -n "$j" ] && json_load "$j" >/dev/null 2>&1 || { echo none; return 0; }
+	json_select dropbear >/dev/null 2>&1 && json_select instances >/dev/null 2>&1 || return 0
+	json_get_keys keys >/dev/null 2>&1
+	for k in $keys; do
+		running= pid=
+		json_select "$k" >/dev/null 2>&1 || continue
+		json_get_vars running pid >/dev/null 2>&1
+		if [ "$running" = 1 ] && [ -n "$pid" ]; then echo "$pid"; else echo stopped; fi
+		json_select .. >/dev/null 2>&1
+	done
+}
+# The first address and port a dropbear process was told to listen on (-p [ADDRESS:]PORT), as "ADDRESS PORT".
+listens() {
+	tr '\0' '\n' <"$PROCD_/$1/cmdline" 2>/dev/null | awk '
+		p { n = split($0, a, ":"); port = a[n]; host = substr($0, 1, length($0) - length(port) - 1)
+			print (host == "" ? "127.0.0.1" : host), port; exit }
+		$0 == "-p" { p = 1 }'
+}
+# A connection that gets through the key exchange and the host key, and then offers no login.
+handshake() {
+	timeout 20 /usr/bin/dbclient -y -y -o BatchMode=yes -p "$2" "dropbear-upgrade-check@$1" true </dev/null 2>&1 |
+		grep -q 'No auth methods could be used'
+}
+
+# The gates and the bind, shared by the boot path and `apply`. Returns 0 when bound.
+bind_new() {
+	mkdir -p "$VAR" "$RUN" 2>/dev/null
+	[ "$(opt enabled 0)" = 1 ] || { hold "disabled (dropbear-upgrade.main.enabled)"; return 1; }
+	mounted "$TARGET" && { say "$TARGET is already a mount point (applied?)"; echo "dropbear-upgrade: $TARGET is already a mount point (applied?)"; return 1; }
+	[ -e "$VAR/reverted" ] && { hold "reverted by hand; run '/etc/init.d/dropbear-upgrade apply' to switch again"; return 1; }
+	failed=$(num "$(cat "$VAR/failed" 2>/dev/null)" 0)
+	max=$(num "$(opt max_failed 1)" 1)
+	if [ -e "$VAR/pending" ]; then
+		count_failed || { hold "cannot record a failed attempt in $VAR (the pending mark stays)"; return 1; }
+		say "the previous start of dropbear 2026.95 was not confirmed (failed: $failed of $max)"
+	elif [ -n "$BOOTING" ] && [ -e "$VAR/bound-boot" ] && prev_crash; then
+		# a count that can't be written is kept as a pending mark, which the next boot counts whatever its reason
+		count_failed || { mark "$VAR/pending"; hold "cannot record a failed attempt in $VAR"; return 1; }
+		say "the previous boot ran dropbear 2026.95 and ended in a crash or watchdog reboot within its soak (failed: $failed of $max)"
+	fi
+	rm -f "$VAR/bound-boot"
+	[ "$failed" -lt "$max" ] || { hold "$failed failed attempt(s); run '/etc/init.d/dropbear-upgrade reset' to try again"; return 1; }
+	[ "$(cat "$PROCD_/sys/kernel/osrelease" 2>/dev/null)" = 4.1.52 ] || { hold "kernel release is not 4.1.52"; return 1; }
+	[ "$(sha "$TARGET")" = "$STOCK_BIN" ] || { hold "$TARGET is not the stock 20.3.c dropbear"; return 1; }
+	[ "$(sha "$ROM$TARGET")" = "$STOCK_BIN" ] || { hold "$ROM$TARGET (the firmware's own copy) is missing or changed"; return 1; }
+	[ "$(sha /etc/init.d/dropbear)" = "$STOCK_INIT" ] || { hold "/etc/init.d/dropbear is not the stock 20.3.c init script"; return 1; }
+	[ "$(sha "$LIB/dropbear")" = "$NEW_BIN" ] || { hold "$LIB/dropbear is not the packaged dropbear"; return 1; }
+
+	# From here an attempt that isn't confirmed counts as failed (also a crash of the probe below), and so does a
+	# crash reboot of this boot after its confirmation.
+	mark "$VAR/pending" && mark "$VAR/bound-boot" ||
+		{ rm -f "$VAR/pending" "$VAR/bound-boot"; sync; hold "cannot write the fail-safe marks in $VAR (overlay full or read-only?)"; return 1; }
+	"$LIB/dropbear" -V 2>&1 | grep -q 'Dropbear v2026.95' ||
+		{ rm -f "$VAR/pending" "$VAR/bound-boot"; sync; hold "the packaged dropbear does not run on this kernel"; return 1; }
+	if ! mount -o bind "$LIB/dropbear" "$TARGET" 2>>"$RUN/log" || [ "$(sha "$TARGET")" != "$NEW_BIN" ]; then
+		umount "$TARGET" 2>/dev/null
+		rm -f "$VAR/pending" "$VAR/bound-boot"; sync
+		hold "bind over $TARGET failed or its hash is wrong (undone)"
+		return 1
+	fi
+	echo $(( $(num "$(uptime_s)" 0) + $(num "$(opt confirm_after 90)" 90) )) >"$RUN/deadline"
+	uptime_s >"$RUN/bound_at"
+	result bound "pending confirmation"
+	return 0
+}
+
+start_check() {
+	stop_check
+	start-stop-daemon -S -b -m -p "$RUN/check.pid" -x /bin/sh -- /etc/rc.common /etc/init.d/dropbear-upgrade check_boot
+}
+
+# The boot path. rc.common's start, restart and reload come here too; by hand they change nothing, because a bind
+# needs a dropbear restart (apply) and the boot's bind comes before S19dropbear.
+boot() {
+	BOOTING=1
+	# a boot that doesn't bind runs the stock dropbear: its crash reboot is not ours
+	bind_new || { rm -f "$VAR/bound-boot"; sync; return 0; }
+	say "bound dropbear 2026.95 over $TARGET for this boot"
+	start_check
+}
+
+start() {
+	[ -n "$BOOTING" ] && return 0
+	echo "dropbear-upgrade: binds at boot; to switch now, run '/etc/init.d/dropbear-upgrade apply'" >&2
+	return 0
+}
+
+apply() {
+	rm -f "$VAR/reverted"; sync
+	bind_new || return 1
+	say "bound dropbear 2026.95 over $TARGET; restarting dropbear"
+	"$SVC" enabled && "$SVC" restart
+	start_check
+	echo "dropbear-upgrade: dropbear 2026.95 runs; it is confirmed after $(opt confirm_after 90) s of healthy service, or reverted to stock"
+	echo "dropbear-upgrade: keep this session open and log in with a second one; if that fails: /etc/init.d/dropbear-upgrade revert"
+}
+
+# Unbind (lazily: running processes keep their file until they exit). With "restart", restart dropbear on stock.
+unbind() {
+	stop_check
+	mounted "$TARGET" || return 0
+	umount "$TARGET" 2>/dev/null || umount -l "$TARGET" 2>/dev/null
+	mounted "$TARGET" && { say "could not unmount $TARGET"; return 1; }
+	rm -f "$VAR/pending" "$VAR/bound-boot"; sync
+	[ "$1" = restart ] && "$SVC" enabled && "$SVC" restart
+	return 0
+}
+
+# After an upgrade whose apply is held: the previous version's dropbear (unbound by its prerm) may still run, so
+# restart dropbear on stock unless something is bound.
+settle() {
+	mounted "$TARGET" && return 0
+	"$SVC" enabled && "$SVC" restart
+	return 0
+}
+
+revert() {
+	stop_check
+	mkdir -p "$VAR" 2>/dev/null
+	mark "$VAR/reverted" || echo "dropbear-upgrade: cannot write $VAR/reverted; the next boot binds dropbear 2026.95 again" >&2
+	if mounted "$TARGET"; then
+		unbind restart || return 1
+		say "reverted to the stock dropbear (kept until apply)"
+	fi
+	result stock "reverted by hand"
+	echo "dropbear-upgrade: the stock dropbear runs, also after a reboot, until '/etc/init.d/dropbear-upgrade apply'"
+}
+
+# 0 healthy, 1 not healthy (`why`), 2 nothing to judge: no instance (SSH off in /etc/config/dropbear, no interface up)
+healthy() {
+	why=
+	"$SVC" enabled || return 0
+	pids=$(instances)
+	[ -n "$pids" ] || { why="no dropbear instance"; return 2; }
+	for pid in $pids; do
+		[ "$pid" = none ] && { why="procd doesn't answer"; return 1; }
+		[ "$pid" = stopped ] && { why="dropbear is not running (stopped)"; return 1; }
+		# (by content: the path of a bind-mounted program changes when the mount goes)
+		[ "$(sha "$PROCD_/$pid/exe")" = "$NEW_BIN" ] || { why="dropbear (pid $pid) runs another program"; return 1; }
+		at=$(listens "$pid")
+		[ -n "$at" ] && handshake $at || { why="dropbear (pid $pid) does not complete a key exchange on ${at:-an unknown address}"; return 1; }
+	done
+	return 0
+}
+
+check_boot() {
+	deadline=$(num "$(cat "$RUN/deadline" 2>/dev/null)" 90)
+	limit=$((deadline + $(num "$(opt confirm_window 300)" 300)))
+	while :; do
+		mounted "$TARGET" || { rm -f "$RUN/check.pid"; exit 0; }
+		# confirmed by hand: watch from here
+		[ -e "$VAR/pending" ] || watch
+		up=$(num "$(uptime_s)" 0)
+		if [ "$up" -ge "$deadline" ] && healthy; then
+			# the count stays until the soak (a crash loop after each confirmation must add up)
+			rm -f "$VAR/pending"; sync
+			say "confirmed: dropbear healthy at ${up}s"
+			result confirmed "healthy at ${up}s"
+			watch
+		fi
+		if [ "$up" -ge "$limit" ]; then
+			healthy; rc=$?
+			[ "$rc" = 1 ] && revert_failed "not healthy by ${limit}s (${why})"
+			rm -f "$VAR/pending"; sync
+			[ "$rc" = 0 ] || why="nothing to check: $why"
+			say "confirmed at ${up}s (${why:-healthy})"
+			result confirmed "${why:-healthy} at ${up}s"
+			watch
+		fi
+		sleep 5
+	done
+}
+
+# Count a failed attempt, unbind and restart the stock dropbear, and end the check.
+revert_failed() {
+	if count_failed; then
+		unbind restart
+	else
+		unbind restart
+		mark "$VAR/pending" && mark "$VAR/bound-boot"
+		say "cannot record the failed attempt; the pending mark stays, so the next boot counts it"
+	fi
+	say "$1; reverted to the stock dropbear (failed: $failed)"
+	result reverted "$1"
+	rm -f "$RUN/check.pid"
+	exit 0
+}
+
+# After the confirmation, for as long as dropbear 2026.95 is bound: every 30 s, revert when procd has stopped
+# respawning it (twice in a row); once the bind is `soak` seconds old and healthy, end the soak (the bound-boot mark
+# goes, so a later crash reboot doesn't count, and the failed count is cleared).
+watch() {
+	n=0 rounds=0
+	while :; do
+		sleep "${DROPBEAR_UPGRADE_WATCH_SLEEP:-30}"
+		# (tests: stop after this many rounds)
+		rounds=$((rounds + 1))
+		[ -n "${DROPBEAR_UPGRADE_WATCH_ROUNDS:-}" ] && [ "$rounds" -gt "$DROPBEAR_UPGRADE_WATCH_ROUNDS" ] && exit 0
+		mounted "$TARGET" || { rm -f "$RUN/check.pid"; exit 0; }
+		if instances | grep -q stopped; then
+			n=$((n + 1))
+			[ "$n" -ge 2 ] && revert_failed "procd stopped respawning dropbear"
+			continue
+		fi
+		n=0
+		if [ -e "$VAR/bound-boot" ] && [ $(( $(num "$(uptime_s)" 0) - $(num "$(cat "$RUN/bound_at" 2>/dev/null)" 0) )) -ge \
+			"$(num "$(opt soak 3600)" 3600)" ]; then
+			# the window closes at `soak` either way; only a healthy bind clears the count
+			healthy
+			if [ $? != 1 ]; then
+				put_failed 0 && rm -f "$VAR/bound-boot" && sync && say "soaked: healthy for $(opt soak 3600) s since the bind"
+			else
+				rm -f "$VAR/bound-boot"; sync
+				say "soak ended unhealthy (${why}); the failed count stays"
+			fi
+		fi
+	done
+}
+
+state() {
+	echo "enabled=$(opt enabled 0) max_failed=$(opt max_failed 1) confirm_after=$(opt confirm_after 90)"
+	echo "failed=$(cat "$VAR/failed" 2>/dev/null || echo 0) pending=$([ -e "$VAR/pending" ] && echo yes || echo no) reverted=$([ -e "$VAR/reverted" ] && echo yes || echo no) soak=$([ -e "$VAR/bound-boot" ] && echo running || echo no)"
+	cat "$RUN/status" 2>/dev/null || echo "result=none"
+	h=$(sha "$TARGET")
+	case "$h" in
+		"$STOCK_BIN") w="stock dropbear" ;;
+		"$NEW_BIN") w="the packaged dropbear" ;;
+		*) w="other ($h)" ;;
+	esac
+	echo "$TARGET: $w$(mounted "$TARGET" && echo ', bound')"
+	uci -q get system.@coredump[0].reboot_exceptions | grep -qw dropbear &&
+		echo "coredump: dropbear is in reboot_exceptions (an abort doesn't reboot)" ||
+		echo "coredump: dropbear is not in reboot_exceptions (an abort reboots the router; dropbear catches segfaults itself)"
+	return 0
+}
+
+confirm() { mkdir -p "$VAR"; rm -f "$VAR/pending"; sync; say "confirmed by hand (the failed count clears after the soak)"; }
+reset() { mkdir -p "$VAR"; mounted "$TARGET" || rm -f "$VAR/pending" "$VAR/bound-boot"; put_failed 0 || echo "dropbear-upgrade: cannot write $VAR/failed" >&2; say "failed count reset"; }
+
+stop() { return 0; }

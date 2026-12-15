@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A new install loads the modules, enables /etc/init.d/pcrypt and starts it (the instances), so SAs set up from now
+# on use pcrypt; established SAs keep their algorithm until they are re-keyed or set up again. An upgrade keeps the
+# loaded modules and the instances until the next boot.
+# preinst kept the kernel from running modprobe while the .ko files were written
+[ -z "${IPKG_INSTROOT:-}" ] && [ -f /var/run/kmod-unpack ] && { echo /sbin/modprobe > /proc/sys/kernel/modprobe; rm -f /var/run/kmod-unpack; }
+[ -n "$IPKG_INSTROOT" ] && {
+	mkdir -p "$IPKG_INSTROOT/etc/rc.d"
+	ln -sf ../init.d/pcrypt "$IPKG_INSTROOT/etc/rc.d/S89pcrypt"
+	ln -sf ../init.d/pcrypt "$IPKG_INSTROOT/etc/rc.d/K11pcrypt"
+	exit 0
+}
+if [ "${PKG_UPGRADE:-0}" = 1 ]; then
+	grep -q '^pcrypt ' /proc/modules &&
+		echo "kmod-crypto-pcrypt: the loaded modules stay the previous version until the next boot."
+	exit 0
+fi
+/etc/init.d/pcrypt enable
+/etc/init.d/pcrypt start || echo "kmod-crypto-pcrypt: see logread -e pcrypt" >&2
+echo "kmod-crypto-pcrypt: IPsec SAs set up from now on use pcrypt (re-establish existing ones to use it)."
+exit 0

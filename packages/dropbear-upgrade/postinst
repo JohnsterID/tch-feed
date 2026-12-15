@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Enable the boot hook and switch now: bind dropbear 2026.95 over /usr/sbin/dropbear and restart dropbear. A new version
+# gets a fresh try (the failed count is reset), except that an upgrade keeps a revert by hand (the stock dropbear until
+# `apply`). If a gate refuses, the stock dropbear runs and the package says why; after an upgrade, dropbear is restarted
+# then, so that the previous version's program (unbound by its prerm, still running) doesn't stay.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+/etc/init.d/dropbear-upgrade enable
+/etc/init.d/dropbear-upgrade reset >/dev/null
+if [ "${PKG_UPGRADE:-0}" = 1 ] && [ -e /etc/dropbear-upgrade/reverted ]; then
+	echo "dropbear-upgrade: kept the stock dropbear (reverted by hand); '/etc/init.d/dropbear-upgrade apply' switches"
+	exit 0
+fi
+/etc/init.d/dropbear-upgrade apply && exit 0
+echo "dropbear-upgrade: not applied ($(sed -n 's/^reason=//p' "${DROPBEAR_UPGRADE_RUN:-/var/run/dropbear-upgrade}/status" 2>/dev/null)); the stock dropbear runs"
+[ "${PKG_UPGRADE:-0}" = 1 ] && /etc/init.d/dropbear-upgrade settle
+exit 0

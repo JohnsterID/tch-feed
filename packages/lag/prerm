@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: take bond0 down (members back in the bridge, modules unloaded) and remove the boot link. An upgrade keeps
+# the running bond.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+/etc/init.d/lag stop
+/etc/init.d/lag disable
+exit 0

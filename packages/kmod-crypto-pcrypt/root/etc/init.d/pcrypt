@@ -1,0 +1,44 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# kmod-crypto-pcrypt: create the pcrypt instances of the AEADs in /etc/pcrypt.conf (boot loads padata and pcrypt
+# from /etc/modules.d), before ipsec (START=90) sets up SAs. stop deletes them; one an SA still uses stays registered
+# (pcrypt-inst says so), and rekeys and new SAs keep using it until a later stop or the next boot. crypto_user (the
+# netlink interface) is loaded only while instances are created or deleted.
+
+START=89
+STOP=11
+
+aeads() {
+	sed -e 's/#.*//' -e 's/[[:space:]]//g' /etc/pcrypt.conf 2>/dev/null | grep -v '^$'
+}
+
+load() {
+	local m rc=0
+	for m in "$@"; do
+		grep -q "^$m " /proc/modules || insmod /lib/modules/4.1.52/$m.ko || rc=1
+	done
+	return $rc
+}
+
+start() {
+	local a rc=0
+	load padata pcrypt crypto_user || rc=1
+	for a in $(aeads); do
+		/usr/sbin/pcrypt-inst add "$a" > /dev/null || { logger -t pcrypt "pcrypt($a) not created"; rc=1; }
+	done
+	rmmod crypto_user 2>/dev/null
+	logger -t pcrypt "instances: $(/usr/sbin/pcrypt-inst list | cut -d' ' -f1 | tr '\n' ' ')"
+	return $rc
+}
+
+stop() {
+	local n
+	grep -q '^pcrypt ' /proc/modules || return 0
+	load crypto_user
+	# list prints the inner AEAD's name first (a 4.1 pcrypt instance keeps it), then its pcrypt(...) driver
+	for n in $(/usr/sbin/pcrypt-inst list | cut -d' ' -f1); do
+		/usr/sbin/pcrypt-inst del "$n"
+	done
+	rmmod crypto_user 2>/dev/null
+	return 0
+}

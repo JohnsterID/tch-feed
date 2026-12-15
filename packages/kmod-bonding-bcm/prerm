@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: unload bonding.ko if no bond exists (the lag package's prerm has removed bond0 by then); a loaded module
+# with bonds stays loaded until the next boot. An upgrade keeps the loaded module.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+grep -q '^bonding ' /proc/modules || exit 0
+if [ -z "$(cat /sys/class/net/bonding_masters 2>/dev/null)" ]; then
+	rmmod bonding || echo "kmod-bonding-bcm: rmmod bonding failed; it stays loaded until the next boot" >&2
+else
+	echo "kmod-bonding-bcm: bonds exist ($(cat /sys/class/net/bonding_masters)); bonding stays loaded until the next boot" >&2
+fi
+exit 0

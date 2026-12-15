@@ -1,0 +1,348 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# dnsmasq-upgrade: run dnsmasq 2.93 (static, with the prpl ubus-loss fix) in place of the stock 20.3.c dnsmasq 2.83
+# without changing the firmware's files.
+#
+# /usr/lib/dnsmasq-upgrade/dnsmasq.sh is bind-mounted over /usr/sbin/dnsmasq (S18 at boot, before S19dnsmasq; or
+# live with `apply`, which restarts dnsmasq). The stock binary is never written: unmounting (`revert`, removal, a
+# reboot with the package disabled or held) brings it back. The wrapper keeps the stock 2.83 for any instance whose
+# configuration 2.93 can't serve, and leaves the ubus object to one instance (see the wrapper's header).
+#
+# Fail-safe: before binding, a "pending" mark is written to flash (and read back: a boot that can't write it doesn't
+# bind); a detached check clears it once every dnsmasq instance runs and DNS answers on 127.0.0.1 (and the ubus
+# object is back) after `confirm_after` seconds. If that doesn't happen by `confirm_after` + `confirm_window`
+# seconds, the check unbinds, restarts the stock dnsmasq and counts a failed attempt. A boot that ends before the
+# check (a dnsmasq crash reboots these routers unless dnsmasq is in system.@coredump[0].reboot_exceptions; a power
+# cut) leaves the mark, and the next boot counts it. After the confirmation the check keeps watching: if procd stops
+# respawning a dnsmasq instance (it gives up after repeated crashes; the stock reboot_exceptions keep a dnsmasq crash
+# from rebooting), it unbinds, restarts the stock dnsmasq and counts a failed attempt.
+# Soak: a bound boot that the firmware records as ended by a crash or the watchdog (reboot reason CRASH or WATCHDOG,
+# whichever process crashed) within `soak` seconds (an hour) of the bind counts as failed too, also after its
+# confirmation; only a boot that stays healthy that long clears the failed count (a confirmation doesn't, so a crash
+# loop adds up). After `max_failed` failed attempts the package keeps the stock dnsmasq until
+# `/etc/init.d/dnsmasq-upgrade reset`.
+#
+#   state   read-only report                 apply   bind now and restart dnsmasq (live)
+#   revert  unbind now, restart the stock dnsmasq and keep it (also across reboots) until `apply`
+#   confirm / reset   as their help says
+# The boot hook binds only at boot; `start` or `restart` by hand changes nothing (use `apply`).
+START=18
+EXTRA_COMMANDS="state apply revert confirm reset check_boot unbind settle"
+EXTRA_HELP="	state	Show what runs, the fail-safe counters and the configuration checks
+	apply	Bind dnsmasq 2.93 now and restart dnsmasq (also after a revert)
+	revert	Unbind now, restart the stock dnsmasq and keep it until apply
+	confirm	Clear the pending mark now (the check does it by itself; the count clears after the soak)
+	reset	Clear the failed count after a hold"
+
+LIB=${DNSMASQ_UPGRADE_LIB:-/usr/lib/dnsmasq-upgrade}
+VAR=${DNSMASQ_UPGRADE_VAR:-/etc/dnsmasq-upgrade}
+RUN=${DNSMASQ_UPGRADE_RUN:-/var/run/dnsmasq-upgrade}
+PROCD_=${DNSMASQ_UPGRADE_PROC:-/proc}
+ROM=${DNSMASQ_UPGRADE_ROM:-/rom}
+SVC=${DNSMASQ_UPGRADE_INIT:-/etc/init.d/dnsmasq}
+TARGET=/usr/sbin/dnsmasq
+# stock dnsmasq-full 2.83-1 and /etc/init.d/dnsmasq: DJA0230 and DJA0231 20.3.c MR21.1, DJA0231 MR22.1
+STOCK_BIN=83d1451c783793e420d077f847360119325e8284c2f671c45f69afb4dda3bf01
+STOCK_INIT=0d7d38dc64795dfe32cfe0ce80e3ba7879338903fe175a6176655f830ed02be5
+# dnsmasq 2.93, tch-static 011ce74 recipe (scripts/build-dnsmasq.py)
+NEW_BIN=bc4bfb2f33404684cb46b02e3b45276d6a2a6f9718f4058004ff3acc6ef058d2
+
+say() {
+	logger -t dnsmasq-upgrade "$*" 2>/dev/null
+	mkdir -p "$RUN" 2>/dev/null && echo "$(cut -d' ' -f1 "$PROCD_/uptime" 2>/dev/null) $*" >>"$RUN/log" 2>/dev/null
+	return 0
+}
+sha() { [ -f "$1" ] && sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+mounted() { awk -v k="$1" '$2 == k { f = 1 } END { exit(f ? 0 : 1) }' "$PROCD_/mounts" 2>/dev/null; }
+opt() { v=$(uci -q get "dnsmasq-upgrade.main.$1"); echo "${v:-$2}"; }
+num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+uptime_s() { cut -d. -f1 "$PROCD_/uptime" 2>/dev/null; }
+result() { mkdir -p "$RUN" 2>/dev/null; { echo "result=$1"; echo "reason=$2"; } >"$RUN/status" 2>/dev/null; }
+hold() {
+	say "not binding: $*; the stock dnsmasq runs"; result stock "$*"
+	[ -n "$BOOTING" ] || echo "dnsmasq-upgrade: not binding: $*" >&2
+	return 1
+}
+# Flash writes the fail-safe depends on are read back: a full or read-only overlay must not leave a bind unguarded.
+# (in a subshell: a failed redirection of the special built-in ':' would end the script)
+mark() { ( : >"$1" ) 2>/dev/null; sync; [ -e "$1" ]; }
+put_failed() {
+	{ echo "$1" >"$VAR/failed.tmp" && mv -f "$VAR/failed.tmp" "$VAR/failed"; } 2>/dev/null; sync
+	[ "$(cat "$VAR/failed" 2>/dev/null)" = "$1" ]
+}
+# One more failed attempt. The pending and bound-boot marks are removed only once the count is written.
+count_failed() {
+	failed=$(( $(num "$(cat "$VAR/failed" 2>/dev/null)" 0) + 1 ))
+	put_failed "$failed" || { say "cannot write $VAR/failed"; return 1; }
+	rm -f "$VAR/pending" "$VAR/bound-boot"; sync
+}
+# The previous boot's reboot reason as the firmware records it (/lib/functions/reboot_reason.sh): S11warmboot keeps
+# it in /var/state (system.warmboot.reboot), after turning a kernel panic record into CRASH or WATCHDOG.
+# 1 = CRASH (core-handler sets it before a coredump reboot), 13 = WATCHDOG.
+prev_crash() {
+	r=$(uci -q -P /var/state get system.warmboot.reboot 2>/dev/null)
+	if [ -z "$r" ]; then
+		r=$(cat "$PROCD_/prozone/reboot" 2>/dev/null)
+		# the proc file reports no size: copy it first (as warmboot does)
+		if [ "$r" = 0 ]; then
+			cat "$PROCD_/prozone/panic" >"$RUN/panic" 2>/dev/null
+			[ -s "$RUN/panic" ] && r=1
+			rm -f "$RUN/panic"
+		fi
+	fi
+	case "$r" in 1|13) return 0 ;; esac
+	return 1
+}
+# The dnsmasq sections in order, by their real names, and those that aren't disabled.
+sections() { uci -q -X show dhcp 2>/dev/null | tr -d "'" | awk -F'[.=]' -v ubus="$1" '
+	NF == 3 && $3 == "dnsmasq" { order[++n] = $2; next }
+	$3 == "disabled" && $4 ~ /^(1|on|true|yes|enabled)$/ { off[$2] = 1 }
+	ubus && $3 == "ubus" && $4 ~ /^(0|off|false|no|disabled)$/ { off[$2] = 1 }
+	END { for (i = 1; i <= n; i++) if (!(order[i] in off)) { print order[i]; if (ubus) exit } }'; }
+stop_check() {
+	p=$(cat "$RUN/check.pid" 2>/dev/null)
+	[ -n "$p" ] && [ "$p" != "$$" ] && grep -q check_boot "$PROCD_/$p/cmdline" 2>/dev/null && kill "$p" 2>/dev/null
+	rm -f "$RUN/check.pid"
+}
+# Instances on dnsmasq 2.93 that procd still has but no longer runs (it stops respawning after repeated exits), one
+# name per line. An instance the wrapper keeps on the stock 2.83 is not ours to judge.
+stopped_instances() {
+	. /usr/share/libubox/jshn.sh
+	# (jshn prints its warnings on stdout)
+	j=$(ubus -t 5 call service list '{"name":"dnsmasq"}' 2>/dev/null)
+	[ -n "$j" ] && json_load "$j" >/dev/null 2>&1 || return 0
+	json_select dnsmasq >/dev/null 2>&1 && json_select instances >/dev/null 2>&1 || return 0
+	json_get_keys keys >/dev/null 2>&1
+	for k in $keys; do
+		running=
+		json_select "$k" >/dev/null 2>&1 && json_get_var running running >/dev/null 2>&1 && json_select .. >/dev/null 2>&1
+		[ "$running" = 0 ] && grep -q '^binary=2.93$' "$RUN/instance.$k" 2>/dev/null && echo "$k"
+	done
+	return 0
+}
+
+# The gates and the bind, shared by the boot path and `apply`. Returns 0 when bound.
+bind_new() {
+	mkdir -p "$VAR" "$RUN" 2>/dev/null
+	[ "$(opt enabled 0)" = 1 ] || { hold "disabled (dnsmasq-upgrade.main.enabled)"; return 1; }
+	mounted "$TARGET" && { say "$TARGET is already a mount point (applied?)"; echo "dnsmasq-upgrade: $TARGET is already a mount point (applied?)"; return 1; }
+	[ -e "$VAR/reverted" ] && { hold "reverted by hand; run '/etc/init.d/dnsmasq-upgrade apply' to switch again"; return 1; }
+	failed=$(num "$(cat "$VAR/failed" 2>/dev/null)" 0)
+	max=$(num "$(opt max_failed 1)" 1)
+	if [ -e "$VAR/pending" ]; then
+		count_failed || { hold "cannot record a failed attempt in $VAR (the pending mark stays)"; return 1; }
+		say "the previous dnsmasq 2.93 start was not confirmed (failed: $failed of $max)"
+	elif [ -n "$BOOTING" ] && [ -e "$VAR/bound-boot" ] && prev_crash; then
+		# a count that can't be written is kept as a pending mark, which the next boot counts whatever its reason
+		count_failed || { mark "$VAR/pending"; hold "cannot record a failed attempt in $VAR"; return 1; }
+		say "the previous boot ran dnsmasq 2.93 and ended in a crash or watchdog reboot within its soak (failed: $failed of $max)"
+	fi
+	rm -f "$VAR/bound-boot"
+	[ "$failed" -lt "$max" ] || { hold "$failed failed attempt(s); run '/etc/init.d/dnsmasq-upgrade reset' to try again"; return 1; }
+	[ "$(cat "$PROCD_/sys/kernel/osrelease" 2>/dev/null)" = 4.1.52 ] || { hold "kernel release is not 4.1.52"; return 1; }
+	[ "$(sha "$TARGET")" = "$STOCK_BIN" ] || { hold "$TARGET is not the stock 20.3.c dnsmasq 2.83"; return 1; }
+	[ "$(sha "$ROM$TARGET")" = "$STOCK_BIN" ] || { hold "$ROM$TARGET (the stock copy the wrapper falls back to) is missing or changed"; return 1; }
+	[ "$(sha /etc/init.d/dnsmasq)" = "$STOCK_INIT" ] || { hold "/etc/init.d/dnsmasq is not the stock 20.3.c init script"; return 1; }
+	[ "$(sha "$LIB/dnsmasq")" = "$NEW_BIN" ] || { hold "$LIB/dnsmasq is not the packaged dnsmasq 2.93"; return 1; }
+	[ -x "$LIB/dnsmasq.sh" ] || { hold "$LIB/dnsmasq.sh is missing"; return 1; }
+
+	# From here an attempt that isn't confirmed counts as failed (also a crash of the probe below), and so does a
+	# crash reboot of this boot after its confirmation.
+	mark "$VAR/pending" && mark "$VAR/bound-boot" ||
+		{ rm -f "$VAR/pending" "$VAR/bound-boot"; sync; hold "cannot write the fail-safe marks in $VAR (overlay full or read-only?)"; return 1; }
+	"$LIB/dnsmasq" --version 2>/dev/null | head -n 1 | grep -q '^Dnsmasq version 2\.93 ' ||
+		{ rm -f "$VAR/pending" "$VAR/bound-boot"; sync; hold "dnsmasq 2.93 --version failed on this kernel"; return 1; }
+	if ! mount -o bind "$LIB/dnsmasq.sh" "$TARGET" 2>>"$RUN/log" || [ "$(sha "$TARGET")" != "$(sha "$LIB/dnsmasq.sh")" ]; then
+		umount "$TARGET" 2>/dev/null
+		rm -f "$VAR/pending" "$VAR/bound-boot"; sync
+		hold "bind over $TARGET failed or its hash is wrong (undone)"
+		return 1
+	fi
+	rm -f "$RUN"/instance.* "$RUN"/dnsmasq.conf.*
+	echo $(( $(num "$(uptime_s)" 0) + $(num "$(opt confirm_after 90)" 90) )) >"$RUN/deadline"
+	uptime_s >"$RUN/bound_at"
+	result bound "pending confirmation"
+	return 0
+}
+
+start_check() {
+	stop_check
+	start-stop-daemon -S -b -m -p "$RUN/check.pid" -x /bin/sh -- /etc/rc.common /etc/init.d/dnsmasq-upgrade check_boot
+}
+
+# The boot path. rc.common's start, restart and reload come here too; by hand they change nothing, because a bind
+# needs a dnsmasq restart (apply) and the boot's bind comes before S19dnsmasq.
+boot() {
+	BOOTING=1
+	# a boot that doesn't bind runs the stock dnsmasq: its crash reboot is not ours
+	bind_new || { rm -f "$VAR/bound-boot"; sync; return 0; }
+	say "bound dnsmasq 2.93 over $TARGET for this boot"
+	start_check
+}
+
+start() {
+	[ -n "$BOOTING" ] && return 0
+	echo "dnsmasq-upgrade: binds at boot; to switch now, run '/etc/init.d/dnsmasq-upgrade apply'" >&2
+	return 0
+}
+
+apply() {
+	rm -f "$VAR/reverted"; sync
+	bind_new || return 1
+	say "bound dnsmasq 2.93 over $TARGET; restarting dnsmasq"
+	"$SVC" restart
+	start_check
+	echo "dnsmasq-upgrade: dnsmasq 2.93 runs; it is confirmed after $(opt confirm_after 90) s of healthy service, or reverted to stock"
+}
+
+# Unbind (lazily: running processes keep their file until they exit). With "restart", restart dnsmasq on stock.
+unbind() {
+	stop_check
+	mounted "$TARGET" || return 0
+	umount "$TARGET" 2>/dev/null || umount -l "$TARGET" 2>/dev/null
+	mounted "$TARGET" && { say "could not unmount $TARGET"; return 1; }
+	rm -f "$VAR/pending" "$VAR/bound-boot"; sync
+	[ "$1" = restart ] && "$SVC" enabled && "$SVC" restart
+	return 0
+}
+
+# After an upgrade whose apply is held: the previous version's 2.93 (unbound by its prerm) may still run, so restart
+# dnsmasq on stock unless something is bound.
+settle() {
+	mounted "$TARGET" && return 0
+	"$SVC" enabled && "$SVC" restart
+	return 0
+}
+
+revert() {
+	stop_check
+	mkdir -p "$VAR" 2>/dev/null
+	mark "$VAR/reverted" || echo "dnsmasq-upgrade: cannot write $VAR/reverted; the next boot binds dnsmasq 2.93 again" >&2
+	if mounted "$TARGET"; then
+		unbind restart || return 1
+		say "reverted to the stock dnsmasq (kept until apply)"
+	fi
+	result stock "reverted by hand"
+	echo "dnsmasq-upgrade: the stock dnsmasq runs, also after a reboot, until '/etc/init.d/dnsmasq-upgrade apply'"
+}
+
+healthy() {
+	why=
+	for s in $(sections); do
+		grep -q '^binary=stock-ubus$' "$RUN/instance.$s" 2>/dev/null &&
+			{ why="instance $s runs the stock dnsmasq with enable-ubus (its configuration copy couldn't be written)"; return 1; }
+		p=$(cat "/var/run/dnsmasq/dnsmasq.$s.pid" 2>/dev/null)
+		exe=$(readlink "$PROCD_/${p:-none}/exe" 2>/dev/null)
+		case "$exe" in
+			"$LIB/dnsmasq"|"$ROM$TARGET") ;;
+			*) why="instance $s is not running (pid '${p}', exe '${exe}')"; return 1 ;;
+		esac
+		[ -f "$RUN/instance.$s" ] || { why="instance $s didn't start through the wrapper"; return 1; }
+	done
+	owner=$(sections ubus)
+	if [ -n "$owner" ] && grep -q '^binary=2.93$' "$RUN/instance.$owner" 2>/dev/null; then
+		ubus -t 5 list dnsmasq >/dev/null 2>&1 || { why="the dnsmasq ubus object is missing"; return 1; }
+	fi
+	if [ "$(uci -q get "dhcp.${owner:-main}.port")" != 0 ]; then
+		nslookup localhost 127.0.0.1 >/dev/null 2>&1 || { why="no DNS answer on 127.0.0.1"; return 1; }
+	fi
+	return 0
+}
+
+check_boot() {
+	deadline=$(num "$(cat "$RUN/deadline" 2>/dev/null)" 90)
+	limit=$((deadline + $(num "$(opt confirm_window 300)" 300)))
+	while :; do
+		mounted "$TARGET" || { rm -f "$RUN/check.pid"; exit 0; }
+		# confirmed by hand: watch from here
+		[ -e "$VAR/pending" ] || watch
+		up=$(num "$(uptime_s)" 0)
+		if [ "$up" -ge "$deadline" ] && healthy; then
+			# the count stays until the soak (a crash loop after each confirmation must add up)
+			rm -f "$VAR/pending"; sync
+			say "confirmed: dnsmasq healthy at ${up}s"
+			result confirmed "healthy at ${up}s"
+			watch
+		fi
+		if [ "$up" -ge "$limit" ]; then
+			healthy || :
+			revert_failed "not healthy by ${limit}s (${why})"
+		fi
+		sleep 5
+	done
+}
+
+# Count a failed attempt, unbind and restart the stock dnsmasq, and end the check.
+revert_failed() {
+	if count_failed; then
+		unbind restart
+	else
+		unbind restart
+		mark "$VAR/pending" && mark "$VAR/bound-boot"
+		say "cannot record the failed attempt; the pending mark stays, so the next boot counts it"
+	fi
+	say "$1; reverted to the stock dnsmasq (failed: $failed)"
+	result reverted "$1"
+	rm -f "$RUN/check.pid"
+	exit 0
+}
+
+# After the confirmation, for as long as dnsmasq 2.93 is bound: every 30 s, revert when procd has stopped respawning
+# a 2.93 instance (twice in a row); once the bind is `soak` seconds old and healthy, end the soak (the bound-boot mark
+# goes, so a later crash reboot doesn't count, and the failed count is cleared).
+watch() {
+	n=0 rounds=0
+	while :; do
+		sleep "${DNSMASQ_UPGRADE_WATCH_SLEEP:-30}"
+		# (tests: stop after this many rounds)
+		rounds=$((rounds + 1))
+		[ -n "${DNSMASQ_UPGRADE_WATCH_ROUNDS:-}" ] && [ "$rounds" -gt "$DNSMASQ_UPGRADE_WATCH_ROUNDS" ] && exit 0
+		mounted "$TARGET" || { rm -f "$RUN/check.pid"; exit 0; }
+		down=$(stopped_instances | tr '\n' ' ')
+		if [ -n "$down" ]; then
+			n=$((n + 1))
+			[ "$n" -ge 2 ] && revert_failed "procd stopped respawning dnsmasq instance(s) ${down% }"
+			continue
+		fi
+		n=0
+		if [ -e "$VAR/bound-boot" ] && [ $(( $(num "$(uptime_s)" 0) - $(num "$(cat "$RUN/bound_at" 2>/dev/null)" 0) )) -ge \
+			"$(num "$(opt soak 3600)" 3600)" ]; then
+			# the window closes at `soak` either way; only a healthy bind clears the count
+			if healthy; then
+				put_failed 0 && rm -f "$VAR/bound-boot" && sync && say "soaked: healthy for $(opt soak 3600) s since the bind"
+			else
+				rm -f "$VAR/bound-boot"; sync
+				say "soak ended unhealthy (${why}); the failed count stays"
+			fi
+		fi
+	done
+}
+
+state() {
+	echo "enabled=$(opt enabled 0) max_failed=$(opt max_failed 1) confirm_after=$(opt confirm_after 90)"
+	echo "failed=$(cat "$VAR/failed" 2>/dev/null || echo 0) pending=$([ -e "$VAR/pending" ] && echo yes || echo no) reverted=$([ -e "$VAR/reverted" ] && echo yes || echo no) soak=$([ -e "$VAR/bound-boot" ] && echo running || echo no)"
+	cat "$RUN/status" 2>/dev/null || echo "result=none"
+	h=$(sha "$TARGET")
+	case "$h" in
+		"$STOCK_BIN") w="stock dnsmasq 2.83" ;;
+		"$(sha "$LIB/dnsmasq.sh")") w="dnsmasq-upgrade wrapper (2.93)" ;;
+		*) w="other ($h)" ;;
+	esac
+	echo "$TARGET: $w$(mounted "$TARGET" && echo ', bound')"
+	for f in "$RUN"/instance.*; do
+		[ -f "$f" ] && echo "instance ${f##*/instance.}: $(tr '\n' ' ' <"$f")"
+	done
+	uci -q show dhcp | grep -qE '=dnsrule$' && echo "config: dhcp has dnsrule sections (those instances run the stock dnsmasq)"
+	uci -q show dhcp | grep -qE '\.sticky_servers=' && echo "config: dhcp sets sticky_servers"
+	uci -q show network | grep -q '\.dnsset=' && echo "config: an interface has option dnsset (instances run the stock dnsmasq)"
+	uci -q get system.@coredump[0].reboot_exceptions | grep -qw dnsmasq &&
+		echo "coredump: dnsmasq is in reboot_exceptions (a crash doesn't reboot)" ||
+		echo "coredump: dnsmasq is not in reboot_exceptions (a crash reboots the router)"
+	return 0
+}
+
+confirm() { mkdir -p "$VAR"; rm -f "$VAR/pending"; sync; say "confirmed by hand (the failed count clears after the soak)"; }
+reset() { mkdir -p "$VAR"; mounted "$TARGET" || rm -f "$VAR/pending" "$VAR/bound-boot"; put_failed 0 || echo "dnsmasq-upgrade: cannot write $VAR/failed" >&2; say "failed count reset"; }
+
+stop() { return 0; }

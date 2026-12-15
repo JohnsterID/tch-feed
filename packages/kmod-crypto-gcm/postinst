@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Load the modules now, in dependency order (boot loads them from /etc/modules.d). On an upgrade a loaded module
+# stays loaded until the next boot (the modules carry no srcversion to compare); say so.
+# preinst kept the kernel from running modprobe while the .ko files were written
+[ -z "${IPKG_INSTROOT:-}" ] && [ -f /var/run/kmod-unpack ] && { echo /sbin/modprobe > /proc/sys/kernel/modprobe; rm -f /var/run/kmod-unpack; }
+[ -n "$IPKG_INSTROOT" ] && exit 0
+for f in gf128mul ghash-generic ctr gcm; do
+  m=$(echo $f | tr - _)
+  ko=/lib/modules/4.1.52/$f.ko
+  if ! grep -q "^$m " /proc/modules; then
+    insmod $ko || echo "kmod-crypto-gcm: insmod $f failed; see dmesg" >&2
+  elif [ "${PKG_UPGRADE:-0}" = 1 ]; then
+    upgraded=1
+  fi
+done
+[ -n "${upgraded:-}" ] && echo "kmod-crypto-gcm: loaded modules stay the previous version until the next boot."
+exit 0

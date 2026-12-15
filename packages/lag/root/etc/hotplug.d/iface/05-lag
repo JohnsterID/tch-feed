@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# /etc/hotplug.d/iface/05-lag (package lag). A 'network restart' rebuilds the bridge from its UCI members
+# and leaves bond0 out and down, with its members admin-down (seen on a DJA0231, 26 Oct 2026). When the bridge's interface
+# comes up again, raise the members and bond0 and put bond0 back, so the BCM bridge notifier fires and the glue
+# restores the trunk map and port isolation. A plain 'network reload' without changes doesn't touch the bond, but a
+# GUI LAN save (Transformer commitapply: dnsmasq restart, firewall reload, network reload with the changed lan
+# section) takes lan down and rebuilds the bridge too (DJA0231, 1 Nov 2026). Numbered 05 so it runs before the slower
+# iface hooks (15-mwan, 20-firewall, ...): bond0 was back ~2 s after 'lan is now up' as 05-lag, ~9 s as 50-lag.
+[ "$ACTION" = ifup ] || exit 0
+[ -d /sys/class/net/bond0/bonding ] || exit 0
+. /lib/functions.sh
+config_load lag
+config_get_bool en global enabled 0
+[ "$en" = 1 ] || exit 0
+config_get br bond0 bridge br-lan
+[ "$DEVICE" = "$br" ] || exit 0
+[ -e "/sys/class/net/$br/brif/bond0" ] && exit 0
+for m in $(cat /sys/class/net/bond0/bonding/slaves); do
+	# a netifd restart forgets the deferral 'lag start' made: defer again, so the next lan restart leaves it alone
+	ubus call network.device set_state "{\"name\":\"$m\",\"defer\":true}" >/dev/null 2>&1
+	ifconfig "$m" up
+done
+ifconfig bond0 up
+brctl addif "$br" bond0 && logger -t lag "bond0 back in $br after ifup $INTERFACE"
+fcctl flush >/dev/null 2>&1
+exit 0

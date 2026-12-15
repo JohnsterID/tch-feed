@@ -1,0 +1,328 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# libopenssl1.1-upgrade: run the stock 20.3.c OpenSSL consumers (nginx, Transformer's Lua modules, hostapd, cwmpd,
+# curl, ...) on OpenSSL 1.1.1zj-jz3 instead of the stock 1.1.1g, without changing the firmware's files.
+#
+# At S00, before any consumer starts, the packaged libcrypto.so.1.1 and libssl.so.1.1 are bind-mounted over the stock
+# ones in /usr/lib (libcrypto first, so a process can never pair the new libssl with the old libcrypto). They keep the
+# stock SONAMEs, version nodes and exports (four exports added), so every consumer binds to them unchanged. The stock
+# files are never written: unmounting (removal, a reboot with the package disabled or held) brings them back.
+# Changes take effect at a boot, so all consumers load the same pair from their start.
+#
+# Fail-safe: before binding, a "pending" mark is written to flash (and read back: a boot that can't write it doesn't
+# bind); a detached check clears it once the GUI's nginx runs on the new pair and completes a TLS handshake on
+# 127.0.0.1:443, after `confirm_after` seconds. If that doesn't happen within the window, the check unbinds, restarts
+# nginx on the stock pair and counts a failed boot (the other consumers keep the new pair until the next boot, which
+# is stock). A boot that ends before the check (a crashing consumer reboots these routers; a power cut) leaves the
+# mark, and the next boot counts it. Soak: a bound boot that the firmware records as ended by a crash or the watchdog
+# (reboot reason CRASH or WATCHDOG, whichever process crashed) within `soak` seconds (an hour) of the bind counts as
+# failed too, also after its confirmation; only a boot that stays healthy that long clears the failed count (a
+# confirmation doesn't, so a crash loop adds up). After `max_failed` failed boots the package keeps the stock
+# libraries until `/etc/init.d/libopenssl1.1-upgrade reset`.
+#
+#   state   read-only report
+#   revert  unbind now, restart nginx (other consumers until reboot) and keep the stock pair, also across reboots,
+#           until `apply`
+#   apply   undo a revert: the pair binds again at the next boot
+START=00
+EXTRA_COMMANDS="state revert apply confirm reset check_boot"
+EXTRA_HELP="	state	Show what is bound, which processes map it and the fail-safe counters
+	revert	Unbind now, restart nginx on the stock pair and keep it until apply (other consumers switch at the next boot)
+	apply	Undo a revert: OpenSSL 1.1.1zj-jz3 binds again at the next boot
+	confirm	Clear this boot's pending mark (the check does it by itself)
+	reset	Clear the failed-boot count after a hold"
+
+LIB=${OSSLU_LIB:-/usr/lib/libopenssl1.1-upgrade}
+VAR=${OSSLU_VAR:-/etc/libopenssl1.1-upgrade}
+RUN=${OSSLU_RUN:-/var/run/libopenssl1.1-upgrade}
+PROCD_=${OSSLU_PROC:-/proc}
+NGINX=${OSSLU_NGINX:-/etc/init.d/nginx}
+CRYPTO=/usr/lib/libcrypto.so.1.1
+SSL=/usr/lib/libssl.so.1.1
+# stock libopenssl1.1 1.1.1g-2: libssl is the same file on MR21.1 and MR22.1; libcrypto differs only in its
+# "built on:" date (MR21.1 DJA0230/DJA0231, DJA0231 MR22.1)
+STOCK_SSL=739f13b2cfff7d4b43cd33d16d2d99eec35fb5ef2d165903203de934ca85576b
+STOCK_CRYPTO_MR21=811844e58805a391363e178998c42fc63e3208a2a2856d0c6cf7134a5c0879aa
+STOCK_CRYPTO_MR22=88c3bf1360b7584c1c4452269fd311cfed25094fd993b8e381164e78158b76cf
+# OpenSSL 1.1.1zj-jz3, scripts/build-openssl-shared.sh
+NEW_CRYPTO=077a3ff630dcfec518c1f1a636c21139db4d539147bd00f08c88547ca88f9fd8
+NEW_SSL=d52c8032b26d44463ac84dc61bdefd0c9822bcc8b028dc318be9932d2de2ccca
+CONSUMERS="nginx hostapd transformer cwmpd mosquitto"
+
+say() {
+	logger -t libopenssl1.1-upgrade "$*" 2>/dev/null
+	mkdir -p "$RUN" 2>/dev/null && echo "$(cut -d' ' -f1 "$PROCD_/uptime" 2>/dev/null) $*" >>"$RUN/log" 2>/dev/null
+	return 0
+}
+sha() { [ -f "$1" ] && sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+mounted() { awk -v k="$1" '$2 == k { f = 1 } END { exit(f ? 0 : 1) }' "$PROCD_/mounts" 2>/dev/null; }
+opt() { v=$(uci -q get "libopenssl-upgrade.main.$1"); echo "${v:-$2}"; }
+num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+uptime_s() { cut -d. -f1 "$PROCD_/uptime" 2>/dev/null; }
+result() { mkdir -p "$RUN" 2>/dev/null; { echo "result=$1"; echo "reason=$2"; } >"$RUN/status" 2>/dev/null; }
+hold() { say "not binding: $*; the stock OpenSSL is used"; result stock "$*"; return 0; }
+# Flash writes the fail-safe depends on are read back: a full or read-only overlay must not leave a bind unguarded.
+# (in a subshell: a failed redirection of the special built-in ':' would end the script)
+mark() { ( : >"$1" ) 2>/dev/null; sync; [ -e "$1" ]; }
+put_failed() {
+	{ echo "$1" >"$VAR/failed.tmp" && mv -f "$VAR/failed.tmp" "$VAR/failed"; } 2>/dev/null; sync
+	[ "$(cat "$VAR/failed" 2>/dev/null)" = "$1" ]
+}
+# a boot that runs the stock pair: its crash reboot is not ours
+not_bound_boot() { rm -f "$VAR/bound-boot"; sync; }
+# The previous boot's reboot reason as the firmware records it (/lib/functions/reboot_reason.sh). At S00 this runs
+# before S11warmboot, so /proc/prozone/reboot still holds it; with reason PWR and a kernel panic record, warmboot will
+# call it CRASH or WATCHDOG. 1 = CRASH (core-handler sets it before a coredump reboot), 13 = WATCHDOG.
+prev_crash() {
+	r=$(uci -q -P /var/state get system.warmboot.reboot 2>/dev/null)
+	if [ -z "$r" ]; then
+		r=$(cat "$PROCD_/prozone/reboot" 2>/dev/null)
+		# the proc file reports no size: copy it first (as warmboot does)
+		if [ "$r" = 0 ]; then
+			cat "$PROCD_/prozone/panic" >"$RUN/panic" 2>/dev/null
+			[ -s "$RUN/panic" ] && r=1
+			rm -f "$RUN/panic"
+		fi
+	fi
+	case "$r" in 1|13) return 0 ;; esac
+	return 1
+}
+inode() { ls -i "$1" 2>/dev/null | awk '{ print $1 }'; }
+# pids whose maps hold inode $1 of a file named $2 (or "/": a lazily unmounted bind is named after its detached
+# root); with $3 and $4, also inode $3 of a file named $4. Each pid once.
+mapping() {
+	for m in "$PROCD_"/[0-9]*/maps; do
+		awk -v i="$1" -v n="$2" -v j="${3:-}" -v o="${4:-}" '
+			($5 == i && ($6 == n || $6 == "/")) || (j != "" && $5 == j && ($6 == o || $6 == "/")) { f = 1; exit }
+			END { exit(f ? 0 : 1) }' "$m" 2>/dev/null && { p=${m%/maps}; echo "${p##*/}"; }
+	done
+}
+# Inode of the packaged file bound over /usr/lib/$1 at this boot. It is recorded at the bind because an opkg upgrade
+# puts the package's files on new inodes while the bind (and every consumer) keeps the old one; for a bind made by a
+# version that didn't record it, the bound target's inode is the bind source's.
+bound_inode() {
+	i=$(awk -v f="$1" '$1 == f { print $2; exit }' "$RUN/inodes" 2>/dev/null)
+	[ -z "$i" ] && mounted "/usr/lib/$1" && i=$(inode "/usr/lib/$1")
+	[ -n "$i" ] && echo "$i" || inode "$LIB/$1"
+}
+
+start() {
+	mkdir -p "$VAR" "$RUN" 2>/dev/null
+	# A start by hand while bound (restart, reload) changes nothing; above all it must not count this boot as failed.
+	for t in $CRYPTO $SSL; do
+		mounted "$t" && { echo "libopenssl1.1-upgrade: $t is already bound (this boot); nothing to do" >&2; return 0; }
+	done
+	[ "$(opt enabled 0)" = 1 ] || { not_bound_boot; hold "disabled (libopenssl-upgrade.main.enabled)"; return 0; }
+	[ -e "$VAR/reverted" ] && { not_bound_boot; hold "reverted by hand; run '/etc/init.d/libopenssl1.1-upgrade apply' to bind again at the next boot"; return 0; }
+	failed=$(num "$(cat "$VAR/failed" 2>/dev/null)" 0)
+	max=$(num "$(opt max_failed 1)" 1)
+	why=
+	if [ -e "$VAR/pending" ]; then
+		why="was not confirmed"
+	elif [ -e "$VAR/bound-boot" ] && prev_crash; then
+		why="ended in a crash or watchdog reboot within its soak"
+	fi
+	if [ -n "$why" ]; then
+		failed=$((failed + 1))
+		# a count that can't be written is kept as a pending mark, which the next boot counts whatever its reason
+		put_failed "$failed" || { mark "$VAR/pending"; not_bound_boot; hold "cannot record a failed boot in $VAR"; return 0; }
+		rm -f "$VAR/pending" "$VAR/bound-boot"; sync
+		say "the previous boot on OpenSSL 1.1.1zj-jz3 $why (failed boots: $failed of $max)"
+	fi
+	rm -f "$VAR/bound-boot"
+	[ "$failed" -lt "$max" ] || { hold "$failed failed boot(s); run '/etc/init.d/libopenssl1.1-upgrade reset' to try again"; return 0; }
+	[ "$(cat "$PROCD_/sys/kernel/osrelease" 2>/dev/null)" = 4.1.52 ] || { hold "kernel release is not 4.1.52"; return 0; }
+	[ "$(sha $SSL)" = "$STOCK_SSL" ] || { hold "$SSL is not the stock 1.1.1g-2 file"; return 0; }
+	case "$(sha $CRYPTO)" in
+		"$STOCK_CRYPTO_MR21"|"$STOCK_CRYPTO_MR22") ;;
+		*) hold "$CRYPTO is not the stock 1.1.1g-2 file"; return 0 ;;
+	esac
+	[ "$(sha "$LIB/libcrypto.so.1.1")" = "$NEW_CRYPTO" ] && [ "$(sha "$LIB/libssl.so.1.1")" = "$NEW_SSL" ] ||
+		{ hold "$LIB does not hold the packaged OpenSSL 1.1.1zj-jz3"; return 0; }
+	for c in $CONSUMERS; do
+		pidof "$c" >/dev/null 2>&1 && { hold "$c is already running (the libraries bind at boot only)"; return 0; }
+	done
+
+	# From here a boot that isn't confirmed counts as failed, and so does a crash reboot after its confirmation.
+	mark "$VAR/pending" && mark "$VAR/bound-boot" ||
+		{ rm -f "$VAR/pending"; not_bound_boot; hold "cannot write the fail-safe marks in $VAR (overlay full or read-only?)"; return 0; }
+	printf '' >"$RUN/bound"
+	for s in libcrypto.so.1.1 libssl.so.1.1; do echo "$s $(inode "$LIB/$s")"; done >"$RUN/inodes"
+	for e in "libcrypto.so.1.1:$CRYPTO:$NEW_CRYPTO" "libssl.so.1.1:$SSL:$NEW_SSL"; do
+		s=${e%%:*}; r=${e#*:}; t=${r%%:*}; want=${r#*:}
+		if mount -o bind "$LIB/$s" "$t" 2>>"$RUN/log" && echo "$t" >>"$RUN/bound" && [ "$(sha "$t")" = "$want" ]; then
+			continue
+		fi
+		undo
+		rm -f "$VAR/pending"; not_bound_boot
+		hold "bind of $t failed or its hash is wrong (all binds undone)"
+		return 0
+	done
+	v=$(/usr/bin/openssl version 2>/dev/null)
+	case "$v" in
+		*"Library: OpenSSL 1.1.1zj-jz3 "*) ;;
+		*) undo; rm -f "$VAR/pending"; not_bound_boot; hold "openssl version on the new pair printed '$v'"; return 0 ;;
+	esac
+	echo $(( $(num "$(uptime_s)" 0) + $(num "$(opt confirm_after 300)" 300) )) >"$RUN/deadline"
+	uptime_s >"$RUN/bound_at"
+	say "bound OpenSSL 1.1.1zj-jz3 over $CRYPTO and $SSL for this boot"
+	result bound "pending confirmation"
+	start-stop-daemon -S -b -m -p "$RUN/check.pid" -x /bin/sh -- /etc/rc.common /etc/init.d/libopenssl1.1-upgrade check_boot
+}
+
+# Unbind in reverse order, lazily: running processes keep the pair they mapped.
+undo() {
+	for t in $SSL $CRYPTO; do
+		mounted "$t" && { umount "$t" 2>/dev/null || umount -l "$t" 2>/dev/null; }
+	done
+	rm -f "$RUN/bound"
+	! mounted $SSL && ! mounted $CRYPTO
+}
+
+restart_nginx() {
+	[ -x "$NGINX" ] && "$NGINX" enabled && "$NGINX" restart
+	return 0
+}
+
+# processes mapping the pair bound at this boot (also after an upgrade or a lazy unmount)
+still_mapping() {
+	c=$(bound_inode libcrypto.so.1.1); s=$(bound_inode libssl.so.1.1)
+	[ -n "$c$s" ] || { echo 0; return 0; }
+	echo $(( $(mapping "${c:-none}" $CRYPTO "${s:-none}" $SSL | wc -l) ))
+}
+
+# Unbind now and restart nginx; with "keep" (revert), also hold the stock pair across reboots until apply.
+unbind_now() {
+	p=$(cat "$RUN/check.pid" 2>/dev/null)
+	[ -n "$p" ] && [ "$p" != "$$" ] && grep -q check_boot "$PROCD_/$p/cmdline" 2>/dev/null && kill "$p" 2>/dev/null
+	rm -f "$RUN/check.pid"
+	if mounted $CRYPTO || mounted $SSL; then
+		undo || { say "could not unmount the libraries"; return 1; }
+		rm -f "$VAR/pending" "$VAR/bound-boot"; sync
+		restart_nginx
+		say "unbound; nginx restarted on the stock OpenSSL"
+	fi
+	return 0
+}
+
+revert() {
+	mkdir -p "$VAR" 2>/dev/null
+	mark "$VAR/reverted" || echo "libopenssl1.1-upgrade: cannot write $VAR/reverted; the next boot binds OpenSSL 1.1.1zj-jz3 again" >&2
+	unbind_now || { echo "libopenssl1.1-upgrade: could not unmount; the stock pair returns at the next reboot" >&2; return 1; }
+	result stock "reverted by hand"
+	n=$(still_mapping)
+	if [ "$n" -gt 0 ]; then
+		echo "libopenssl1.1-upgrade: the stock libraries are in place (also after a reboot, until apply); $n running process(es) (hostapd, Transformer, ...) keep OpenSSL 1.1.1zj-jz3 until they restart or the router reboots"
+	else
+		echo "libopenssl1.1-upgrade: the stock libraries are in place (also after a reboot, until apply)"
+	fi
+}
+
+apply() {
+	rm -f "$VAR/reverted"; sync
+	echo "libopenssl1.1-upgrade: the revert is cleared; OpenSSL 1.1.1zj-jz3 binds at the next boot unless disabled or held (/etc/init.d/libopenssl1.1-upgrade state)"
+}
+
+healthy() {
+	why=
+	[ "$(sha $CRYPTO)" = "$NEW_CRYPTO" ] && [ "$(sha $SSL)" = "$NEW_SSL" ] || { why="the binds are gone"; return 1; }
+	if [ -x "$NGINX" ] && "$NGINX" enabled; then
+		p=$(pidof nginx 2>/dev/null)
+		[ -n "$p" ] || { why="nginx is not running"; return 1; }
+		i=$(bound_inode libssl.so.1.1) n=
+		for q in $p; do
+			awk -v i="$i" -v n="$SSL" '$5 == i && ($6 == n || $6 == "/") { f = 1; exit } END { exit(f ? 0 : 1) }' \
+				"$PROCD_/$q/maps" 2>/dev/null && { n=1; break; }
+		done
+		[ -n "$n" ] || { why="nginx doesn't map the new libssl"; return 1; }
+		echo | timeout 15 openssl s_client -connect 127.0.0.1:443 2>/dev/null | grep -q '^ *Cipher *: *[A-Z]' ||
+			{ why="no TLS handshake on 127.0.0.1:443"; return 1; }
+	fi
+	return 0
+}
+
+check_boot() {
+	deadline=$(num "$(cat "$RUN/deadline" 2>/dev/null)" 300)
+	limit=$((deadline + $(num "$(opt confirm_window 600)" 600)))
+	while :; do
+		mounted $SSL || { rm -f "$RUN/check.pid"; exit 0; }
+		# confirmed by hand: soak from here
+		[ -e "$VAR/pending" ] || { soak; rm -f "$RUN/check.pid"; exit 0; }
+		up=$(num "$(uptime_s)" 0)
+		if [ "$up" -ge "$deadline" ] && healthy; then
+			# the count stays until the soak (a crash loop after each confirmation must add up)
+			rm -f "$VAR/pending"; sync
+			say "confirmed: nginx serves TLS on OpenSSL 1.1.1zj-jz3 at ${up}s"
+			result confirmed "healthy at ${up}s"
+			soak
+			rm -f "$RUN/check.pid"
+			exit 0
+		fi
+		if [ "$up" -ge "$limit" ]; then
+			healthy || :
+			failed=$(( $(num "$(cat "$VAR/failed" 2>/dev/null)" 0) + 1 ))
+			if put_failed "$failed"; then
+				rm -f "$VAR/pending" "$VAR/bound-boot"; sync
+			else
+				say "cannot record the failed boot; the pending mark stays, so the next boot counts it"
+			fi
+			undo
+			restart_nginx
+			say "not healthy by ${limit}s (${why}); unbound and nginx restarted on the stock OpenSSL (failed: $failed)"
+			result reverted "not healthy by ${limit}s: ${why}"
+			rm -f "$RUN/check.pid"
+			exit 0
+		fi
+		sleep 10
+	done
+}
+
+# After the confirmation: once the bind is `soak` seconds old and still healthy, end the soak (the bound-boot mark
+# goes, so a later crash reboot doesn't count, and the failed count is cleared).
+soak() {
+	rounds=0
+	while [ -e "$VAR/bound-boot" ]; do
+		mounted $SSL || return 0
+		if [ $(( $(num "$(uptime_s)" 0) - $(num "$(cat "$RUN/bound_at" 2>/dev/null)" 0) )) -ge "$(num "$(opt soak 3600)" 3600)" ]; then
+			# the window closes at `soak` either way; only a healthy bind clears the count
+			if healthy; then
+				put_failed 0 && rm -f "$VAR/bound-boot" && sync && say "soaked: healthy for $(opt soak 3600) s since the bind"
+			else
+				rm -f "$VAR/bound-boot"; sync
+				say "soak ended unhealthy (${why}); the failed count stays"
+			fi
+			return 0
+		fi
+		# (tests: stop after this many rounds)
+		rounds=$((rounds + 1))
+		[ -n "${OSSLU_WATCH_ROUNDS:-}" ] && [ "$rounds" -gt "$OSSLU_WATCH_ROUNDS" ] && return 0
+		sleep "${OSSLU_WATCH_SLEEP:-60}"
+	done
+}
+
+state() {
+	echo "enabled=$(opt enabled 0) max_failed=$(opt max_failed 1) confirm_after=$(opt confirm_after 300)"
+	echo "failed=$(cat "$VAR/failed" 2>/dev/null || echo 0) pending=$([ -e "$VAR/pending" ] && echo yes || echo no) reverted=$([ -e "$VAR/reverted" ] && echo yes || echo no) soak=$([ -e "$VAR/bound-boot" ] && echo running || echo no)"
+	cat "$RUN/status" 2>/dev/null || echo "result=none"
+	for t in $CRYPTO $SSL; do
+		case "$(sha "$t")" in
+			"$NEW_CRYPTO"|"$NEW_SSL") w="OpenSSL 1.1.1zj-jz3" ;;
+			"$STOCK_SSL"|"$STOCK_CRYPTO_MR21"|"$STOCK_CRYPTO_MR22") w="stock 1.1.1g-2" ;;
+			*) w="other ($(sha "$t"))" ;;
+		esac
+		echo "$t: $w$(mounted "$t" && echo ', bound')"
+	done
+	echo "processes mapping the pair bound at boot: $(still_mapping)"
+	for f in libcrypto.so.1.1 libssl.so.1.1; do
+		[ -f "$RUN/inodes" ] || mounted "/usr/lib/$f" || continue
+		[ "$(bound_inode $f)" = "$(inode "$LIB/$f")" ] ||
+			{ echo "the installed package's pair differs from it (an upgrade); it binds at the next reboot"; break; }
+	done
+	return 0
+}
+
+confirm() { mkdir -p "$VAR"; rm -f "$VAR/pending"; sync; say "confirmed by hand (the failed count clears after the soak)"; }
+reset() { mkdir -p "$VAR"; mounted $SSL || rm -f "$VAR/pending" "$VAR/bound-boot"; put_failed 0 || echo "libopenssl1.1-upgrade: cannot write $VAR/failed" >&2; say "failed-boot count reset; the pair binds at the next boot"; }
+
+stop() { return 0; }

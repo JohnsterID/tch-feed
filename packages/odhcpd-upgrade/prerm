@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: unbind and restart the stock odhcpd, and drop the boot hook. Upgrade: unbind only (odhcpd keeps
+# running from the old file); the new package's postinst binds the new program and restarts odhcpd once.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+if [ "$1" = upgrade ]; then
+	/etc/init.d/odhcpd-upgrade unbind
+	exit 0
+fi
+/etc/init.d/odhcpd-upgrade unbind restart ||
+	echo "odhcpd-upgrade: could not unmount /usr/sbin/odhcpd; the running odhcpd keeps its binary until odhcpd restarts or the router reboots" >&2
+/etc/init.d/odhcpd-upgrade disable
+exit 0

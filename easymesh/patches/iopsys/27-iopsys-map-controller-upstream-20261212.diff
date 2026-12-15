@@ -1,0 +1,455 @@
+IOPSYS map-controller: upstream fixes carried on the pinned commit (each applies to the series' tree; hunks regenerated).
+  212ebe3 2026-12-09 Jakob Olsson: acs: start each radio's recalc from the requested bandwidth
+  2b14bcb 2026-12-09 Jakob Olsson: steer: fix SSID comparison in the neighbour list
+  196eb7e 2026-12-09 Jakob Olsson: steer: do not steer a STA to another SSID on unassoc-STA metrics
+  81a8f6a 2026-11-18 Jakob Olsson: steer: exclude bSTA steer targets that are its own descendants
+  eb89397 2026-11-09 Amin Ben Romdhane: cntlr_map: send the Client Capability Query to the STA's agent
+  aa8ae08 2026-10-27 Anjan Chanda: sta_update_capabilities() - correctly parse assoc/reassoc frame body
+diff -ruN a/map-controller/src/acs.c b/map-controller/src/acs.c
+--- a/map-controller/src/acs.c
++++ b/map-controller/src/acs.c
+@@ -1533,6 +1533,7 @@
+ 		}
+ 
+ 		memset(&acs_params, 0, sizeof(acs_params));
++		bw = bandwidth;
+ 		acs_params.skip_dfs = skip_dfs;
+ 		acs_params.skip_dfs_not_available = prevent_cac;
+ 
+diff -ruN a/map-controller/src/cntlr.c b/map-controller/src/cntlr.c
+--- a/map-controller/src/cntlr.c
++++ b/map-controller/src/cntlr.c
+@@ -105,6 +105,33 @@
+ 	return NULL;
+ }
+ 
++/* fronthaul BSS of the node on the band with the SSID; any SSID when ssidlen is 0 */
++struct netif_iface *cntlr_node_find_fbss_by_ssid(struct node *n, enum wifi_band band,
++						 const uint8_t *ssid, uint8_t ssidlen)
++{
++	struct netif_radio *r = NULL;
++
++	list_for_each_entry(r, &n->radiolist, list) {
++		struct netif_iface *p = NULL;
++
++		if (r->radio_el->band != band)
++			continue;
++
++		list_for_each_entry(p, &r->iflist, list) {
++			if (!p->bss || !p->bss->is_fbss)
++				continue;
++
++			if (ssidlen > 0 && (p->bss->ssidlen != ssidlen ||
++					    memcmp(p->bss->ssid, ssid, ssidlen)))
++				continue;
++
++			return p;
++		}
++	}
++
++	return NULL;
++}
++
+ struct netif_iface *cntlr_find_bbss(struct controller *c, uint8_t *macaddr)
+ {
+ 	// return cntlr_find_iface_type(c, macaddr, MAC_ENTRY_BBSS);	//FIXME
+diff -ruN a/map-controller/src/cntlr.h b/map-controller/src/cntlr.h
+--- a/map-controller/src/cntlr.h
++++ b/map-controller/src/cntlr.h
+@@ -327,6 +327,8 @@
+ struct netif_iface *cntlr_find_iface_type(struct controller *c, uint8_t *macaddr, uint32_t type);
+ struct netif_iface *cntlr_find_fbss(struct controller *c, uint8_t *macaddr);
+ struct netif_iface *cntlr_find_bbss(struct controller *c, uint8_t *macaddr);
++struct netif_iface *cntlr_node_find_fbss_by_ssid(struct node *n, enum wifi_band band,
++						 const uint8_t *ssid, uint8_t ssidlen);
+ struct netif_iface *cntlr_find_bss(struct controller *c, uint8_t *macaddr);
+ 
+ int cntlr_radio_add_bsta(struct controller *c, struct netif_radio *r, uint8_t *macaddr);
+diff -ruN a/map-controller/src/cntlr_commands_impl.c b/map-controller/src/cntlr_commands_impl.c
+--- a/map-controller/src/cntlr_commands_impl.c
++++ b/map-controller/src/cntlr_commands_impl.c
+@@ -1578,7 +1578,6 @@
+ 	} else if (tb[STEER_ATTR_TARGET_AGENT]) {
+ 		/* Auto-determine target_bssid from target_agent + band */
+ 		struct node *target_node;
+-		struct netif_radio *r;
+ 		struct netif_iface *iface;
+ 		enum wifi_band target_band;
+ 		bool found = false;
+@@ -1625,27 +1624,12 @@
+ 				return -EINVAL;
+ 			}
+ 
+-			list_for_each_entry(r, &target_node->radiolist, list) {
+-				if (r->radio_el->band != target_band)
+-					continue;
+-
+-				list_for_each_entry(iface, &r->iflist, list) {
+-					if (!iface->bss || !iface->bss->is_fbss)
+-						continue;
+-
+-					/* Match SSID if STA is connected */
+-					if (s->ssidlen > 0 &&
+-					    (iface->bss->ssidlen != s->ssidlen ||
+-					     memcmp(iface->bss->ssid, s->ssid, s->ssidlen)))
+-						continue;
+-
+-					/* Found a matching fronthaul BSS */
+-					memcpy(target_bssid, iface->bss->bssid, 6);
+-					found = true;
+-					break;
+-				}
+-				if (found)
+-					break;
++			/* Match SSID if STA is connected */
++			iface = cntlr_node_find_fbss_by_ssid(target_node, target_band,
++							     s->ssid, s->ssidlen);
++			if (iface) {
++				memcpy(target_bssid, iface->bss->bssid, 6);
++				found = true;
+ 			}
+ 		}
+ 
+diff -ruN a/map-controller/src/cntlr_map.c b/map-controller/src/cntlr_map.c
+--- a/map-controller/src/cntlr_map.c
++++ b/map-controller/src/cntlr_map.c
+@@ -254,7 +254,7 @@
+ 				memcpy(s->de_sta->bssid, ev->bssid, 6);
+ 				node_add_sta(n, s);
+ 
+-				txcmdu = cntlr_gen_client_caps_query(c, c->almacaddr, s->macaddr, s->bssid);
++				txcmdu = cntlr_gen_client_caps_query(c, n->almacaddr, s->macaddr, s->bssid);
+ 				if (txcmdu) {
+ 					send_cmdu(c, txcmdu);
+ 					cmdu_free(txcmdu);
+@@ -291,7 +291,7 @@
+ 				memcpy(s->de_sta->bssid, ev->bssid, 6);
+ 				node_add_sta(n, s);
+ 
+-				txcmdu = cntlr_gen_client_caps_query(c, c->almacaddr, s->macaddr, s->bssid);
++				txcmdu = cntlr_gen_client_caps_query(c, n->almacaddr, s->macaddr, s->bssid);
+ 				if (txcmdu) {
+ 					send_cmdu(c, txcmdu);
+ 					cmdu_free(txcmdu);
+@@ -717,7 +717,7 @@
+ 						   MAC2STR(n->almacaddr));
+ 
+ 					txcmdu = cntlr_gen_client_caps_query(c,
+-								c->almacaddr,
++								n->almacaddr,
+ 								s->macaddr,
+ 								s->bssid);
+ 					if (txcmdu) {
+@@ -2993,7 +2993,6 @@
+ 				(struct unassoc_sta_link_metrics_sta *)&tv_data[offset];
+ 			struct unassoc_sta_metrics *u;
+ 			struct netif_iface *fh = NULL;
+-			struct netif_radio *r = NULL;
+ 			struct sta *s;
+ 
+ 			s = cntlr_find_sta(c->sta_table, b->macaddr);
+@@ -3011,6 +3010,21 @@
+ 				continue;
+ 			}
+ 
++			/* the STA can only be steered to a BSS of the SSID it is on */
++			if (s->ssidlen > 0) {
++				fh = cntlr_node_find_fbss_by_ssid(n,
++						wifi_opclass_get_band(resp->opclass),
++						s->ssid, s->ssidlen);
++			}
++
++			if (!fh) {
++				cntlr_dbg(LOG_STA,
++					  "%s: Skip Unassoc-STA metric for " MACFMT ": no BSS with its SSID on " MACFMT "\n",
++					  __func__, MAC2STR(b->macaddr), MAC2STR(n->almacaddr));
++				offset += sizeof(*b);
++				continue;
++			}
++
+ 			u = cntlr_find_usta_metric(c, s, cmdu->origin);
+ 			if (!u) {
+ 				u = calloc(1, sizeof(*u));
+@@ -3027,17 +3041,7 @@
+ 				memcpy(u->agent_macaddr, cmdu->origin, 6);
+ 			}
+ 
+-			node_for_each_bss(fh, r, n) {
+-				if (wifi_opclass_get_band(resp->opclass) != r->radio_el->band)
+-					continue;
+-
+-				if (fh->bss->is_fbss) {
+-					/* TODO: also check vlanid */
+-					memcpy(u->bssid, fh->bss->bssid, 6);
+-					break;
+-				}
+-			}
+-
++			memcpy(u->bssid, fh->bss->bssid, 6);
+ 			u->channel = b->channel;
+ 			u->time_delta = BUF_GET_BE32(b->time_delta);
+ 			u->ul_rcpi = b->ul_rcpi;
+diff -ruN a/map-controller/src/sta.c b/map-controller/src/sta.c
+--- a/map-controller/src/sta.c
++++ b/map-controller/src/sta.c
+@@ -254,6 +254,7 @@
+ 	}
+ 
+ 	free(s->de_sta->reassoc_frame);
++	s->de_sta->reassoc_frame = NULL;
+ 	s->de_sta->reassoc_framelen = 0;
+ }
+ 
+@@ -338,18 +339,46 @@
+ 	return band_count >= 2;
+ }
+ 
++/* Check for well-formed IEs starting with SSID IE */
++static bool assoc_req_ies_valid(uint8_t *ies, size_t ies_len)
++{
++	uint8_t *end = ies + ies_len;
++	uint8_t *ie = ies;
++
++	if (ies_len < 2 || ies[0] != 0 || ies[1] > 32)
++		return false;
++
++	while (end - ie >= 2) {
++		if (ie + 2 + ie[1] > end)
++			return false;
++
++		ie += 2 + ie[1];
++	}
++
++	return ie == end;
++}
++
++static bool assoc_req_ssid_match(struct sta *s, uint8_t *ies)
++{
++	return s->ssidlen > 0 && ies[1] == s->ssidlen &&
++	       !memcmp(&ies[2], s->ssid, s->ssidlen);
++}
++
+ void sta_update_capabilities(struct sta *s)
+ {
+-	struct wifi_caps caps;
+-	uint8_t cbitmap[32];
+-	struct assoc_frame {
++	struct assoc_reassoc_frame {
+ 		uint16_t cap_info;
+ 		uint16_t listen_int;
+-		uint8_t tagged[0];
++		uint8_t var[];
+ 	} __attribute__((packed)) *af;
+-	bool has_beacon_modes;
+-	uint8_t *af_ies;
+-	size_t fix_len;
++
++	size_t fixed_len = sizeof(*af);
++	bool is_reassoc_frame = false;
++	bool is_assoc_frame = false;
++	struct wifi_caps caps = {0};
++	bool supp_bcnreport = false;
++	uint8_t cbitmap[32] = {0};
++	uint8_t *ies;
+ 	int ies_len;
+ 	int ret;
+ 
+@@ -361,53 +390,70 @@
+ 	s->sta_caps.multiband = false;
+ 	s->sta_caps.agile_multiband = false;
+ 
+-	if (!s->de_sta->reassoc_framelen || !s->de_sta->reassoc_frame)
++	if (!s->de_sta->reassoc_frame || s->de_sta->reassoc_framelen < fixed_len + 2)
+ 		return;
+ 
+-	af = (struct assoc_frame *)s->de_sta->reassoc_frame;
+-	fix_len = sizeof(af->cap_info) + sizeof(af->listen_int);
+-	ies_len = s->de_sta->reassoc_framelen - fix_len;
++	/*
++	 * The frame body does not say whether it is Assoc/Reassoc Request.
++	 * Parse for both types and pick the one which is valid.
++	 */
++	af = (struct assoc_reassoc_frame *)s->de_sta->reassoc_frame;
++	is_assoc_frame = assoc_req_ies_valid(&af->var[0],
++					     s->de_sta->reassoc_framelen - fixed_len);
++
++	if (s->de_sta->reassoc_framelen >= fixed_len + 6 + 2)
++		is_reassoc_frame = assoc_req_ies_valid(&af->var[6],
++						       s->de_sta->reassoc_framelen - fixed_len - 6);
++
++	if (is_assoc_frame && is_reassoc_frame) {
++		if (assoc_req_ssid_match(s, &af->var[0]) && !assoc_req_ssid_match(s, &af->var[6]))
++			is_reassoc_frame = false;
++		else
++			is_assoc_frame = false;
++	}
+ 
+-	if (ies_len <= 0)
++	if (!is_assoc_frame && !is_reassoc_frame)
+ 		return;
+ 
+-	af_ies = af->tagged;
++	if (is_reassoc_frame)
++		fixed_len += 6;	/* skip Current AP Address */
++
++	ies_len = s->de_sta->reassoc_framelen - fixed_len;
++	ies = &af->var[is_reassoc_frame ? 6 : 0];
+ 
+ 	/* Parse WiFi capabilities */
+-	memset(&caps, 0, sizeof(caps));
+-	memset(cbitmap, 0, 32);
+-	ret = wifi_caps_from_ies(af_ies, ies_len, &caps, cbitmap);
+-
+-	if (ret >= 0) {
+-		/* Extract RM capabilities */
+-		if (caps.valid & WIFI_CAP_RM_VALID) {
+-			if (wifi_cap_isset(cbitmap, WIFI_CAP_RM_BCN_ACTIVE))
+-				s->sta_caps.rm_caps |= RM_CAP_BCN_ACTIVE;
+-			if (wifi_cap_isset(cbitmap, WIFI_CAP_RM_BCN_PASSIVE))
+-				s->sta_caps.rm_caps |= RM_CAP_BCN_PASSIVE;
+-			if (wifi_cap_isset(cbitmap, WIFI_CAP_RM_BCN_TABLE))
+-				s->sta_caps.rm_caps |= RM_CAP_BCN_TABLE;
+-			if (wifi_cap_isset(cbitmap, WIFI_CAP_RM_NBR_REPORT))
+-				s->sta_caps.rm_caps |= RM_CAP_NBR_REPORT;
+-		}
++	ret = wifi_caps_from_ies(ies, ies_len, &caps, cbitmap);
++	if (ret < 0)
++		return;
+ 
+-		/* 1. Extract BTM support */
+-		s->sta_caps.btm_support = wifi_cap_isset(cbitmap, WIFI_CAP_11V_BSS_TRANS);
++	/* Extract RM capabilities */
++	if (caps.valid & WIFI_CAP_RM_VALID) {
++		if (wifi_cap_isset(cbitmap, WIFI_CAP_RM_BCN_ACTIVE))
++			s->sta_caps.rm_caps |= RM_CAP_BCN_ACTIVE;
++		if (wifi_cap_isset(cbitmap, WIFI_CAP_RM_BCN_PASSIVE))
++			s->sta_caps.rm_caps |= RM_CAP_BCN_PASSIVE;
++		if (wifi_cap_isset(cbitmap, WIFI_CAP_RM_BCN_TABLE))
++			s->sta_caps.rm_caps |= RM_CAP_BCN_TABLE;
++		if (wifi_cap_isset(cbitmap, WIFI_CAP_RM_NBR_REPORT))
++			s->sta_caps.rm_caps |= RM_CAP_NBR_REPORT;
+ 	}
+ 
++	/* 1. Extract BTM support */
++	s->sta_caps.btm_support = wifi_cap_isset(cbitmap, WIFI_CAP_11V_BSS_TRANS);
++
+ 	/* 2. Check for MBO IE */
+-	s->sta_caps.mbo_ie_cdc_attr = reassoc_mbo_cell_attr_present(af_ies, ies_len);
++	s->sta_caps.mbo_ie_cdc_attr = reassoc_mbo_cell_attr_present(ies, ies_len);
+ 
+ 	/* 3. Check if STA advertises support of operation in multiple bands */
+-	s->sta_caps.multiband = reassoc_multiband_capable(af_ies, ies_len);
++	s->sta_caps.multiband = reassoc_multiband_capable(ies, ies_len);
+ 
+ 	/* 4. Check if at least one beacon mode is supported (beacon metrics supported) */
+-	has_beacon_modes = (s->sta_caps.rm_caps &
+-			(RM_CAP_BCN_ACTIVE | RM_CAP_BCN_PASSIVE | RM_CAP_BCN_TABLE));
++	supp_bcnreport = (s->sta_caps.rm_caps &
++			  (RM_CAP_BCN_ACTIVE | RM_CAP_BCN_PASSIVE | RM_CAP_BCN_TABLE));
+ 
+ 	/* Agile multiband STA requires ALL 4 above conditions */
+ 	s->sta_caps.agile_multiband = s->sta_caps.btm_support &&
+-				      has_beacon_modes &&
++				      supp_bcnreport &&
+ 				      s->sta_caps.mbo_ie_cdc_attr &&
+ 				      s->sta_caps.multiband;
+ 
+diff -ruN a/map-controller/src/steer.c b/map-controller/src/steer.c
+--- a/map-controller/src/steer.c
++++ b/map-controller/src/steer.c
+@@ -351,6 +351,15 @@
+ 			    !memcmp(n->almacaddr, s->bsta_agent_almacaddr, 6)) {
+ 				continue;
+ 			}
++
++			if (topology_is_descendant_of(&c->topology, n->almacaddr,
++						      s->bsta_agent_almacaddr)) {
++				cntlr_dbg(LOG_BSTEER,
++					  "%s: skip " MACFMT " (descendant of bSTA node " MACFMT ")\n",
++					  __func__, MAC2STR(n->almacaddr),
++					  MAC2STR(s->bsta_agent_almacaddr));
++				continue;
++			}
+ 		}
+ 
+ 		list_for_each_entry(r, &n->radiolist, list) {
+@@ -374,7 +383,9 @@
+ 				if (!p->bss)
+ 					continue;
+ 
+-				if (s->ssidlen > 0 && memcmp(p->bss->ssid, s->ssid, s->ssidlen))
++				if (s->ssidlen > 0 &&
++				    (p->bss->ssidlen != s->ssidlen ||
++				     memcmp(p->bss->ssid, s->ssid, s->ssidlen)))
+ 					continue;
+ 
+ 				//if (!p->bss->sta_assoc_allowed)
+@@ -488,6 +499,17 @@
+ 				cntlr_info(LOG_STEER, "%s", fmt);
+ 
+ 				if (s->is_bsta) {
++					/* steer only to a target not below the bSTA in the tree */
++					if (!is_topology_valid(&c->topology) ||
++					    topology_is_descendant_of(&c->topology,
++								      ss->target.agent,
++								      s->bsta_agent_almacaddr)) {
++						cntlr_dbg(LOG_BSTEER, "%s: skip steer, target "
++							  MACFMT " not verified clear of bSTA node\n",
++							  __func__, MAC2STR(ss->target.agent));
++						return;
++					}
++
+ 					cntlr_steer_bsta(c,
+ 							 s->macaddr,
+ 							 ss->target.bssid,
+diff -ruN a/map-controller/src/topology.c b/map-controller/src/topology.c
+--- a/map-controller/src/topology.c
++++ b/map-controller/src/topology.c
+@@ -68,6 +68,31 @@
+ 	return NULL;
+ }
+ 
++bool topology_is_descendant_of(struct bh_topology_data *topology,
++			       const uint8_t *downstream_almac,
++			       const uint8_t *upstream_almac)
++{
++	const struct bh_topology_dev *dev;
++	uint32_t hops = 0;
++
++	if (!is_topology_valid(topology))
++		return false;
++
++	dev = topology_find_device(topology, downstream_almac);
++	if (!dev)
++		return false;
++
++	/* cap the walk at num_devs hops so a corrupt tree whose parent
++	 * pointers form a cycle cannot loop here forever */
++	while (dev->bh.parent && hops++ <= topology->num_devs) {
++		dev = dev->bh.parent;
++		if (hwaddr_equal(dev->al_macaddr, upstream_almac))
++			return true;
++	}
++
++	return false;
++}
++
+ struct bh_topology_dev *topology_add_device(struct bh_topology_data *topology, const uint8_t *al_macaddr)
+ {
+ 	struct bh_topology_dev *bh_topo_dev =
+diff -ruN a/map-controller/src/topology.h b/map-controller/src/topology.h
+--- a/map-controller/src/topology.h
++++ b/map-controller/src/topology.h
+@@ -86,6 +86,12 @@
+ /** Returns backhaul topology device if exists in the model, NULL otherwise. */
+ struct bh_topology_dev *topology_find_device(struct bh_topology_data *topology, const uint8_t *al_macaddr);
+ 
++/** True if downstream_almac sits below upstream_almac in the backhaul tree.
++ *  False for an invalid tree or unknown node. */
++bool topology_is_descendant_of(struct bh_topology_data *topology,
++			       const uint8_t *downstream_almac,
++			       const uint8_t *upstream_almac);
++
+ /** True if the 1905 media type is a Wi-Fi (802.11) variant. */
+ bool topology_media_is_wifi(uint16_t media_type);
+ 

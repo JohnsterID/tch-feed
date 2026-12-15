@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Removal: opkg leaves emptied directories.
+[ "$1" = upgrade ] && exit 0
+rmdir "$IPKG_INSTROOT/usr/share/wl-sta" "$IPKG_INSTROOT/usr/share/licenses/kmod-wl-sta" \
+	"$IPKG_INSTROOT/usr/share/licenses" 2>/dev/null
+exit 0

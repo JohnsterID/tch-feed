@@ -1,0 +1,29 @@
+IOPSYS map-controller (apply after iopsys-1905-security-cap-optional.diff, in the order of easymesh/patches/series).
+Ours. Written 7 Nov 2026 (found on a DJA0231, 6 Nov 2026, and rerun there after the rebuild).
+- map-controller cntlr_map.c, the request -> expected-response map used for the 1 s resend queue: a Channel Scan
+  Request (0x801B) waited for a Channel Scan Report (0x801C). The agent ACKs the request (0x8000, same MID) and sends
+  the report only when the scan ends, under its own MID, so the queue entry never matched and the request went out
+  resend_num more times (twice on a DJA0231). There each ubus "scan" gave three 0x801B 1 s apart and two 0x801C
+  with status 0x02 ("too soon") for every channel before the real report; each of those also ran
+  cntlr_acs_scan_report(). Expect the 1905 ACK instead, as the Client Steering Request fix of
+  iopsys-r1-agent-interop.diff does.
+--- a/map-controller/src/cntlr_map.c
++++ b/map-controller/src/cntlr_map.c
+@@ -841,7 +841,16 @@
+ 		case CMDU_BACKHAUL_STEER_REQUEST:
+ 			return CMDU_BACKHAUL_STEER_RESPONSE;
+ 		case CMDU_CHANNEL_SCAN_REQUEST:
+-			return CMDU_CHANNEL_SCAN_REPORT;
++			/* tch-feed patch (scan request ack): the agent answers a Channel
++			 * Scan Request with a 1905 ACK of the same MID; the Channel
++			 * Scan Report follows when the scan ends (about 30 s on a DFS
++			 * home channel) with the agent's own MID. Waiting for the
++			 * report resent the request resend_num times, 1 s apart, and
++			 * the agent answered each resend with a "too soon" report,
++			 * which also reached the ACS hook before the real one
++			 * (DJA0231, 6 Nov 2026). Same fix as the Client Steering
++			 * Request above. */
++			return CMDU_1905_ACK;
+ 		case CMDU_CAC_REQUEST:
+ 			return CMDU_TYPE_NONE;
+ 		case CMDU_CAC_TERMINATION:

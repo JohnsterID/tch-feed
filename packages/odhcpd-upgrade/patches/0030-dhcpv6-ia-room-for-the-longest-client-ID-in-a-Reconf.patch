@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 06:56:27 +1100
+Subject: [PATCH 30/33] dhcpv6-ia: room for the longest client ID in a
+ Reconfigure message
+
+Client IDs of up to 130 bytes are accepted. Upstream ae16476 (dhcpv6-ia: split reconf_msg struct into partial
+structs) sizes the field for them; this keeps the struct of this version.
+---
+ src/dhcpv6-ia.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/dhcpv6-ia.c b/src/dhcpv6-ia.c
+index 6c061f6..0c5713f 100644
+--- a/src/dhcpv6-ia.c
++++ b/src/dhcpv6-ia.c
+@@ -154,7 +154,7 @@ static int send_reconf(struct dhcp_assignment *assign)
+ 		struct dhcpv6_auth_reconfigure auth;
+ 		uint16_t clid_type;
+ 		uint16_t clid_len;
+-		uint8_t clid_data[128];
++		uint8_t clid_data[130];
+ 	} __attribute__((packed)) reconf_msg = {
+ 		.hdr = {DHCPV6_MSG_RECONFIGURE, {0, 0, 0}},
+ 		.srvid_type = htons(DHCPV6_OPT_SERVERID),
+@@ -175,7 +175,7 @@ static int send_reconf(struct dhcp_assignment *assign)
+ 
+ 	odhcpd_get_mac(iface, reconf_msg.mac);
+ 	memcpy(reconf_msg.clid_data, assign->clid_data, assign->clid_len);
+-	struct iovec iov = {&reconf_msg, sizeof(reconf_msg) - 128 + assign->clid_len};
++	struct iovec iov = {&reconf_msg, sizeof(reconf_msg) - sizeof(reconf_msg.clid_data) + assign->clid_len};
+ 
+ 	md5_ctx_t md5;
+ 	uint8_t secretbytes[64];
+-- 
+2.43.0
+

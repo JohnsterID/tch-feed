@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Refuse before anything is unpacked unless the stock dnsmasq and its init script are the 20.3.c files the wrapper
+# was written for, and (on a new install) unless the configuration is one 2.93 can serve. On an upgrade the old
+# package's wrapper may be bound over /usr/sbin/dnsmasq; the stock copy under /rom is checked instead.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+STOCK_BIN=83d1451c783793e420d077f847360119325e8284c2f671c45f69afb4dda3bf01
+STOCK_INIT=0d7d38dc64795dfe32cfe0ce80e3ba7879338903fe175a6176655f830ed02be5
+ROM=${DNSMASQ_UPGRADE_ROM:-/rom}
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+no() { echo "dnsmasq-upgrade: $*; not installing" >&2; exit 1; }
+[ "$(sha /etc/init.d/dnsmasq)" = "$STOCK_INIT" ] || no "/etc/init.d/dnsmasq is not the stock 20.3.c init script"
+[ "$(sha "$ROM/usr/sbin/dnsmasq")" = "$STOCK_BIN" ] || no "$ROM/usr/sbin/dnsmasq is not the stock 20.3.c dnsmasq 2.83"
+if grep -q ' /usr/sbin/dnsmasq ' "${DNSMASQ_UPGRADE_PROC:-/proc}/mounts" 2>/dev/null; then
+	[ "$1" = upgrade ] || no "/usr/sbin/dnsmasq is already a mount point (another experiment?)"
+else
+	[ "$(sha /usr/sbin/dnsmasq)" = "$STOCK_BIN" ] || no "/usr/sbin/dnsmasq is not the stock 20.3.c dnsmasq 2.83"
+fi
+[ "$1" = upgrade ] && exit 0
+# Technicolor options dnsmasq 2.93 refuses or reads differently (the wrapper would keep 2.83 for those instances,
+# so the package would do nothing useful there): UCI dhcp.dnsrule (the GUI's DNS rules, TR-069
+# Device.X_000E50_DNSRule), sticky_servers, and network interfaces with option dnsset.
+uci -q show dhcp | grep -q '=dnsrule$' && no "dhcp has dnsrule sections (DNS rules; dnsmasq 2.93 has no --dns-filter)"
+uci -q show dhcp | tr -d "'" | grep -qE '\.sticky_servers=(1|on|true|yes|enabled)$' &&
+	no "dhcp sets sticky_servers (dnsmasq 2.93 has no --sticky-servers)"
+uci -q show network | grep -q '\.dnsset=' && no "an interface has option dnsset (dnsmasq 2.93 ignores dnsset tags)"
+exit 0

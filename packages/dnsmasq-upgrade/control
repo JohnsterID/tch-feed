@@ -1,0 +1,23 @@
+Package: dnsmasq-upgrade
+Version: 2.93-9
+Architecture: arm_cortex-a9
+Depends: dnsmasq-full (= 2.83-1), kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://thekelleys.org.uk/dnsmasq/dnsmasq-2.93.tar.xz via https://github.com/JohnsterID/tch-static (scripts/dnsmasq, 011ce74) + packages/dnsmasq-upgrade/patches
+SourceDateEpoch: 1797206400
+License: GPL-2.0-only AND GPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later AND ISC AND BSD-3-Clause AND BSD-2-Clause AND MIT AND GPL-3.0-or-later
+LicenseFiles: COPYING COPYING-v3
+Section: net
+Priority: optional
+Description: dnsmasq 2.93 in place of the stock 20.3.c dnsmasq 2.83, reversibly.
+ A static dnsmasq 2.93 (UBus, conntrack, the stock compile options) with the prpl fix for losing
+ ubusd and eleven fixes from dnsmasq's master branch (ten security fixes and the follow-up
+ that keeps one of them from breaking the cache; not yet in a release). It runs
+ through a wrapper bind-mounted over /usr/sbin/dnsmasq, so the stock init script, GUI and
+ Transformer keep working and the firmware's files are never written: removal (or a
+ reboot with the package disabled) brings back the stock binary. The wrapper keeps the stock
+ dnsmasq for an instance that uses Technicolor's dns-filter, sticky-servers or dnsset, and gives
+ the ubus object to one instance (2.93 refuses a second "dnsmasq" object). A start that isn't
+ confirmed healthy within about 6.5 minutes is reverted, and so is one whose instance procd stops
+ respawning later; a crash reboot within an hour of the bind counts too. After a failed attempt the stock
+ dnsmasq is kept.

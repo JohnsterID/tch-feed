@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:35:49 +1100
+Subject: [PATCH 15/33] dhcpv6-ia: avoid undefined shifts in assign_pd()
+
+(adapted from upstream commit 41003294: the 2020 code calls the field assigned)
+---
+ src/dhcpv6-ia.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/dhcpv6-ia.c b/src/dhcpv6-ia.c
+index 535d45a..70bb137 100644
+--- a/src/dhcpv6-ia.c
++++ b/src/dhcpv6-ia.c
+@@ -589,7 +589,7 @@ static bool assign_pd(struct interface *iface, struct dhcp_assignment *assign)
+ 		return false;
+ 
+ 	/* Try honoring the hint first */
+-	uint32_t current = 1, asize = (1 << (64 - assign->length)) - 1;
++	uint32_t current = 1, asize = (uint32_t)((1ULL << (64 - assign->length)) - 1);
+ 	if (assign->assigned) {
+ 		list_for_each_entry(c, &iface->ia_assignments, head) {
+ 			if (c->flags & OAF_DHCPV6_NA)
+@@ -605,7 +605,7 @@ static bool assign_pd(struct interface *iface, struct dhcp_assignment *assign)
+ 			}
+ 
+ 			if (c->assigned != 0)
+-				current = (c->assigned + (1 << (64 - c->length)));
++				current = (uint32_t)(c->assigned + (1ULL << (64 - c->length)));
+ 		}
+ 	}
+ 
+@@ -627,7 +627,7 @@ static bool assign_pd(struct interface *iface, struct dhcp_assignment *assign)
+ 		}
+ 
+ 		if (c->assigned != 0)
+-			current = (c->assigned + (1 << (64 - c->length)));
++			current = (uint32_t)(c->assigned + (1ULL << (64 - c->length)));
+ 	}
+ 
+ 	return false;
+-- 
+2.43.0
+

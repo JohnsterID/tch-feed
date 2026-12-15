@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mikael Magnusson <mikma@users.sourceforge.net>
+Date: Wed, 11 Aug 2021 17:04:54 +0200
+Subject: [PATCH 22/33] dhcpv4: fix uninitialized hostname in some ubus events
+
+The hostname buffer is uninitialized if the client doesn't provide
+DHCPV4_OPT_HOSTNAME. Use hostname from the assignment which is present if
+a static lease contains the hostname or if the client provides one, and
+the hostname is valid. It's also used in the ubus ipv4leases method.
+
+Signed-off-by: Mikael Magnusson <mikma@users.sourceforge.net>
+(cherry picked from commit 01b4e6046f10e21809c3f380f2d33bf3fe59698d)
+---
+ src/dhcpv4.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/dhcpv4.c b/src/dhcpv4.c
+index f48f1c4..1504863 100644
+--- a/src/dhcpv4.c
++++ b/src/dhcpv4.c
+@@ -740,7 +740,7 @@ static void handle_dhcpv4(void *addr, void *data, size_t len,
+ #ifdef WITH_UBUS
+ 	if (reqmsg == DHCPV4_MSG_RELEASE)
+ 		ubus_bcast_dhcp_event("dhcp.release", req->chaddr, req->hlen,
+-					&req->ciaddr, hostname, iface->ifname);
++					&req->ciaddr, a ? a->hostname : NULL, iface->ifname);
+ #endif
+ 	if (reqmsg == DHCPV4_MSG_DECLINE || reqmsg == DHCPV4_MSG_RELEASE)
+ 		return;
+@@ -897,7 +897,7 @@ static void handle_dhcpv4(void *addr, void *data, size_t len,
+ #ifdef WITH_UBUS
+ 	if (msg == DHCPV4_MSG_ACK)
+ 		ubus_bcast_dhcp_event("dhcp.ack", req->chaddr, req->hlen, &reply.yiaddr,
+-					hostname, iface->ifname);
++					a ? a->hostname : NULL, iface->ifname);
+ #endif
+ }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# opkg leaves directories behind; remove ours only if empty (the keys directory and /usr/share/licenses may be
+# shared), and the package lists tch-opkg downloaded (tmpfs, ours alone).
+[ -n "$IPKG_INSTROOT" ] && exit 0
+logger -t tch-feed-keyring "postrm $*"
+[ "$1" = upgrade ] && exit 0
+rmdir /etc/tch-feed /etc/opkg/keys /usr/share/licenses/tch-feed-keyring /usr/share/licenses 2>/dev/null
+rm -rf /var/opkg-lists-tch-feed
+exit 0

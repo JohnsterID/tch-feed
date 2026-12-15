@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Two gates, before anything is unpacked. First the kernel: Depends: pins it too, and opkg enforces that for a
+# package it takes from a feed; but when several local .ipk files are installed in one command, opkg 2020 installs
+# a package that another named one depends on without checking its own Depends. The DJA0231 has the same wl.ko file,
+# so the second gate alone would not stop another kernel's firmware from taking the module.
+# Keep the kernel from running modprobe while opkg unpacks: the stock modprobe (kmodloader) maps every .ko in /lib/modules
+# and crashes on one that is only partly written, and the firmware reboots on a core dump. The kernel runs it whenever a
+# program asks for an unknown network interface or iptables table. postinst switches it on again; the timer does if the
+# installation stops before that, also when the SSH session is closed in the middle (hence no HUP).
+guard() {
+	M=/proc/sys/kernel/modprobe T=/var/run/kmod-unpack
+	[ -z "${IPKG_INSTROOT:-}" ] && [ -w $M ] || return 0
+	echo $$ > $T
+	echo /bin/true > $M
+	(trap '' HUP; sleep 60; [ "$(cat $T 2>/dev/null)" = $$ ] && { echo /sbin/modprobe > $M; rm -f $T; }) </dev/null >/dev/null 2>&1 &
+}
+k=$(sed -n '/^Package: kernel$/,/^$/s/^Version: //p' "$IPKG_INSTROOT/usr/lib/opkg/status")
+case "$k" in
+  git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) ;;
+  *)
+	echo "kmod-wl-sta: refused: the installed kernel package (${k:-none}) is not the 20.3.c MR21.1 kernel this module was built for" >&2
+	exit 1 ;;
+esac
+# Then the stock 2.4 GHz wl.ko: refuse unless it is the exact build this module is matched to (the same hash as
+# /usr/share/wl-sta/wl-sta.expected-sha256). Offline roots are checked too.
+WANT=8068bdd8e605a5878d9857cb2813693bf8619a2177588876f20c660a1e85636a
+WL_KO=$IPKG_INSTROOT/lib/modules/4.1.52/wl.ko
+if [ ! -f "$WL_KO" ]; then
+	echo "kmod-wl-sta: wl.ko not found at $WL_KO; refusing" >&2
+	exit 1
+fi
+GOT=$(sha256sum "$WL_KO" | cut -d' ' -f1)
+if [ "$GOT" != "$WANT" ]; then
+	echo "kmod-wl-sta: wl.ko sha256 $GOT != expected $WANT; refusing (matched to one wl.ko build only)" >&2
+	exit 1
+fi
+guard
+exit 0

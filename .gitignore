@@ -1,0 +1,38 @@
+# Build outputs and key material are never committed.
+/out/
+/build/
+packages/*/root/usr/bin/usign
+# the release public key is committed; a test feed's key goes into a copy of the keyring, never in here
+packages/tch-feed-keyring/root/etc/opkg/keys/*
+!packages/tch-feed-keyring/root/etc/opkg/keys/efafe891a5e99fe9
+*.sec
+*.ipk
+__pycache__/
+*.ko
+packages/wireguard-tools/root/usr/bin/wg
+packages/lag-linkwatch/root/usr/sbin/lag-linkwatch
+packages/dnsmasq-upgrade/root/usr/lib/dnsmasq-upgrade/dnsmasq
+packages/odhcpd-upgrade/root/usr/lib/odhcpd-upgrade/odhcpd
+packages/dropbear-upgrade/root/usr/lib/dropbear-upgrade/dropbear
+packages/libopenssl1.1-upgrade/root/usr/lib/libopenssl1.1-upgrade/*.so.1.1
+# Licence notices: written by scripts/licence-notices.py from the pinned sources
+packages/*/root/usr/share/licenses/
+# strongswan-static: binaries and upstream default configuration written by scripts/build-strongswan.py --install
+packages/strongswan-static/root/usr/lib/ipsec/
+packages/strongswan-static/root/usr/sbin/ipsec
+packages/strongswan-static/root/etc/ipsec.conf
+packages/strongswan-static/root/etc/ipsec.secrets
+packages/strongswan-static/root/etc/strongswan.conf
+packages/strongswan-static/root/etc/strongswan.d/*.conf
+packages/strongswan-static/root/etc/strongswan.d/charon/*.conf
+!packages/strongswan-static/root/etc/strongswan.d/charon/dhcp.conf
+packages/kmod-crypto-pcrypt/root/usr/sbin/pcrypt-inst
+# EasyMesh: binaries written by scripts/build-easymesh.py build --install
+packages/easymesh-agent/root/usr/lib/easymesh-agent/ieee1905d
+packages/easymesh-agent/root/usr/lib/easymesh-agent/mapagent
+packages/easymesh-agent/root/usr/lib/easymesh-agent/mapcontroller
+packages/wifimngr-tch/root/usr/sbin/wifimngr-tch
+# wpa-supplicant-wl: written by scripts/build-wpa-supplicant.py --install
+packages/wpa-supplicant-wl/root/usr/sbin/wpa_supplicant
+packages/wpa-supplicant-wl/root/usr/sbin/wpa_cli
+packages/wpa-supplicant-wl/root/usr/sbin/wpa_passphrase

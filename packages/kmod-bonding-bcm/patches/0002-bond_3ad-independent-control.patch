@@ -1,0 +1,237 @@
+--- a/drivers/net/bonding/bond_3ad.c
++++ b/drivers/net/bonding/bond_3ad.c
+@@ -27,11 +27,46 @@
+ #include <linux/ethtool.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if_bonding.h>
++#include <linux/module.h>
+ #include <linux/pkt_sched.h>
+ #include <net/net_namespace.h>
+ #include <net/bonding.h>
+ #include <net/bond_3ad.h>
+ 
++/* kmod-bonding-bcm patch (20 Nov 2026): 802.1AX independent
++ * control for the mux machine, after mainline commit 240fd405528b ("bonding:
++ * Add independent control state machine", the coupled_control option).
++ *
++ * With coupled control (1, the default: this driver's behaviour so far) a
++ * port collects and distributes together and ignores the partner's
++ * Collecting bit: it keeps transmitting on a link whose partner stopped
++ * collecting until the partner's information times out. With independent
++ * control (0) the port first collects, distributes only while the partner
++ * reports Collecting, and stops distributing (and keeps collecting) as soon
++ * as the partner stops.
++ *
++ * A module parameter, set at load time for every bond, instead of mainline's
++ * per-bond option (which can change only while the bond is down), so that
++ * struct bond_params and the headers keep their layout. The two states are
++ * numbered after the last value of mux_states_t (include/net/bond_3ad.h).
++ *
++ * Two differences from mainline. A port in COLLECTING delivers what it
++ * receives (slave->inactive is cleared; mainline clears a flag that the
++ * receive path does not read). And COLLECTING is entered in sync only in the
++ * active aggregator, as ATTACHED is: mainline sets the actor's Sync bit there
++ * whatever the aggregator, so a port that the selection logic has just moved
++ * into another aggregator (Sync cleared) would come back in sync and return
++ * to DISTRIBUTING instead of ATTACHED.
++ */
++static bool coupled_control = true;
++module_param(coupled_control, bool, 0444);
++MODULE_PARM_DESC(coupled_control, "802.3ad mux machine of every bond, set at load time: "
++				  "1 for coupled control (default), 0 for independent control "
++				  "(distribute only while the partner collects)");
++
++#define AD_MUX_COLLECTING	((mux_states_t)(AD_MUX_COLLECTING_DISTRIBUTING + 1))
++#define AD_MUX_DISTRIBUTING	((mux_states_t)(AD_MUX_COLLECTING_DISTRIBUTING + 2))
++
+ /* General definitions */
+ #define AD_SHORT_TIMEOUT           1
+ #define AD_LONG_TIMEOUT            0
+@@ -119,6 +154,8 @@
+ static void ad_clear_agg(struct aggregator *aggregator);
+ static void ad_initialize_agg(struct aggregator *aggregator);
+ static void ad_initialize_port(struct port *port, int lacp_fast);
++static void ad_enable_collecting(struct port *port);
++static void ad_disable_distributing(struct port *port, bool *update_slave_arr);
+ static void ad_enable_collecting_distributing(struct port *port,
+ 					      bool *update_slave_arr);
+ static void ad_disable_collecting_distributing(struct port *port,
+@@ -184,6 +221,34 @@
+ }
+ 
+ /**
++ * __disable_distributing_port - disable the port's slave for distributing
++ * @port: the port we're looking at
++ *
++ * Backup state only: bond_slave_can_tx() then fails, so the transmit array
++ * leaves the slave out. slave->inactive is not touched, so bond_handle_frame()
++ * still delivers what the slave receives.
++ */
++static inline void __disable_distributing_port(struct port *port)
++{
++	bond_set_slave_state(port->slave, BOND_STATE_BACKUP,
++			     BOND_SLAVE_NOTIFY_LATER);
++}
++
++/**
++ * __enable_collecting_port - enable the port's slave for collecting, if it's up
++ * @port: the port we're looking at
++ *
++ * Receive only: the slave keeps its backup state.
++ */
++static inline void __enable_collecting_port(struct port *port)
++{
++	struct slave *slave = port->slave;
++
++	if ((slave->link == BOND_LINK_UP) && bond_slave_is_up(slave))
++		slave->inactive = 0;
++}
++
++/**
+  * __disable_port - disable the port's slave
+  * @port: the port we're looking at
+  */
+@@ -869,7 +934,7 @@
+ 	if (port->sm_vars & AD_PORT_BEGIN) {
+ 		port->sm_mux_state = AD_MUX_DETACHED;
+ 	} else {
+-		switch (port->sm_mux_state) {
++		switch ((int)port->sm_mux_state) {
+ 		case AD_MUX_DETACHED:
+ 			if ((port->sm_vars & AD_PORT_SELECTED)
+ 			    || (port->sm_vars & AD_PORT_STANDBY))
+@@ -917,8 +982,9 @@
+ 			    (port->partner_oper.port_state & AD_STATE_SYNCHRONIZATION) &&
+ 			    !__check_agg_selection_timer(port)) {
+ 				if (port->aggregator->is_active)
+-					port->sm_mux_state =
+-					    AD_MUX_COLLECTING_DISTRIBUTING;
++					port->sm_mux_state = coupled_control ?
++					    AD_MUX_COLLECTING_DISTRIBUTING :
++					    AD_MUX_COLLECTING;
+ 			} else if (!(port->sm_vars & AD_PORT_SELECTED) ||
+ 				   (port->sm_vars & AD_PORT_STANDBY)) {
+ 				/* if UNSELECTED or STANDBY */
+@@ -954,6 +1020,45 @@
+ 				}
+ 			}
+ 			break;
++		case AD_MUX_COLLECTING:
++			if (!(port->sm_vars & AD_PORT_SELECTED) ||
++			    (port->sm_vars & AD_PORT_STANDBY) ||
++			    !(port->partner_oper.port_state & AD_STATE_SYNCHRONIZATION) ||
++			    !(port->actor_oper_port_state & AD_STATE_SYNCHRONIZATION)) {
++				port->sm_mux_state = AD_MUX_ATTACHED;
++			} else if (port->partner_oper.port_state & AD_STATE_COLLECTING) {
++				port->sm_mux_state = AD_MUX_DISTRIBUTING;
++			} else if (port->aggregator &&
++				   port->aggregator->is_active) {
++				/* if port state hasn't changed make sure
++				 * that a collecting port in an active
++				 * aggregator receives and does not transmit
++				 */
++				if (bond_is_slave_inactive(port->slave))
++					ad_enable_collecting(port);
++				if (__port_is_enabled(port))
++					ad_disable_distributing(port,
++								update_slave_arr);
++			}
++			break;
++		case AD_MUX_DISTRIBUTING:
++			if (!(port->sm_vars & AD_PORT_SELECTED) ||
++			    (port->sm_vars & AD_PORT_STANDBY) ||
++			    !(port->partner_oper.port_state & AD_STATE_COLLECTING) ||
++			    !(port->partner_oper.port_state & AD_STATE_SYNCHRONIZATION) ||
++			    !(port->actor_oper_port_state & AD_STATE_SYNCHRONIZATION)) {
++				port->sm_mux_state = AD_MUX_COLLECTING;
++			} else if (port->aggregator &&
++				   port->aggregator->is_active &&
++				   !__port_is_enabled(port)) {
++				/* if port state hasn't changed make sure
++				 * that a distributing port in an active
++				 * aggregator is enabled
++				 */
++				__enable_port(port);
++				*update_slave_arr = true;
++			}
++			break;
+ 		default:
+ 			break;
+ 		}
+@@ -966,7 +1071,7 @@
+ 			 port->slave->dev->name,
+ 			 last_state,
+ 			 port->sm_mux_state);
+-		switch (port->sm_mux_state) {
++		switch ((int)port->sm_mux_state) {
+ 		case AD_MUX_DETACHED:
+ 			port->actor_oper_port_state &= ~AD_STATE_SYNCHRONIZATION;
+ 			ad_disable_collecting_distributing(port,
+@@ -999,6 +1104,25 @@
+ 							  update_slave_arr);
+ 			port->ntt = true;
+ 			break;
++		case AD_MUX_COLLECTING:
++			if (port->aggregator->is_active)
++				port->actor_oper_port_state |=
++				    AD_STATE_SYNCHRONIZATION;
++			else
++				port->actor_oper_port_state &=
++				    ~AD_STATE_SYNCHRONIZATION;
++			port->actor_oper_port_state |= AD_STATE_COLLECTING;
++			port->actor_oper_port_state &= ~AD_STATE_DISTRIBUTING;
++			ad_enable_collecting(port);
++			ad_disable_distributing(port, update_slave_arr);
++			port->ntt = true;
++			break;
++		case AD_MUX_DISTRIBUTING:
++			port->actor_oper_port_state |= AD_STATE_DISTRIBUTING;
++			port->actor_oper_port_state |= AD_STATE_SYNCHRONIZATION;
++			ad_enable_collecting_distributing(port,
++							  update_slave_arr);
++			break;
+ 		default:
+ 			break;
+ 		}
+@@ -1820,6 +1944,41 @@
+ 	}
+ }
+ 
++/**
++ * ad_enable_collecting - enable a port's receive
++ * @port: the port we're looking at
++ *
++ * Enable @port's receive if it's in an active aggregator
++ */
++static void ad_enable_collecting(struct port *port)
++{
++	if (port->aggregator->is_active) {
++		pr_debug("Enabling collecting on port %d(LAG %d)\n",
++			 port->actor_port_number,
++			 port->aggregator->aggregator_identifier);
++		__enable_collecting_port(port);
++	}
++}
++
++/**
++ * ad_disable_distributing - disable a port's transmit
++ * @port: the port we're looking at
++ * @update_slave_arr: Does slave array need update?
++ */
++static void ad_disable_distributing(struct port *port, bool *update_slave_arr)
++{
++	if (port->aggregator &&
++	    !MAC_ADDRESS_EQUAL(&(port->aggregator->partner_system),
++			       &(null_mac_addr))) {
++		pr_debug("Disabling distributing on port %d(LAG %d)\n",
++			 port->actor_port_number,
++			 port->aggregator->aggregator_identifier);
++		__disable_distributing_port(port);
++		/* Slave array needs an update */
++		*update_slave_arr = true;
++	}
++}
++
+ /**
+  * ad_enable_collecting_distributing - enable a port's transmit/receive
+  * @port: the port we're looking at

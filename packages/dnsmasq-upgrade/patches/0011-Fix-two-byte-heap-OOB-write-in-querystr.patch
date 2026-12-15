@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+# dnsmasq master commit dba2f524de97 (Özgün Kültekin): Fix two byte heap OOB write in querystr.
+# Cherry-picked onto dnsmasq 2.93 plus the tch-static recipe's ubus-loss fix; dnsmasq's own licence.
+From 4d7e2663e36e828ec7202f4349d240aabad453dc Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=C3=96zg=C3=BCn=20K=C3=BCltekin?= <ozgun@wakefield.co>
+Date: Sat, 12 Dec 2026 20:24:53 +0000
+Subject: [PATCH 11/11] Fix two byte heap OOB write in querystr.
+
+---
+ src/cache.c | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/src/cache.c b/src/cache.c
+index 6846cc7..22851b2 100644
+--- a/src/cache.c
++++ b/src/cache.c
+@@ -2249,11 +2249,9 @@ static char *querystr(char *desc, unsigned short type)
+ 	break;
+       }
+ 
++  len += 2; /* braces or angle brackets */
+   if (desc)
+-    {
+-       len += 2; /* braces */
+-       len += strlen(desc);
+-    }
++    len += strlen(desc);
+   len++; /* terminator */
+ 
+   if (!expand_buf(&buff, len))
+-- 
+2.43.0
+

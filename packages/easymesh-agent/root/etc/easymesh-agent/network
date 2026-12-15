@@ -1,0 +1,7 @@
+# easymesh-agent stub: the OpenWrt-style 'lan' bridge mapagent looks up when it applies M2 (uci_apply_wps_credentials:
+# "missing UCI interface for bridge:br-lan" without it). Rendered to /var/run/easymesh-agent/config; /etc/config/network is untouched.
+config interface 'lan'
+	option type 'bridge'
+	option device '@ALIF@'
+	option ifname 'eth0 eth1 eth2 eth3'
+	option proto 'static'

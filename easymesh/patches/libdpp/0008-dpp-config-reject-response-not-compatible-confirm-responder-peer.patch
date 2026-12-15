@@ -1,0 +1,331 @@
+libdpp: Configuration Response with a failure status; NOT_COMPATIBLE Confirm; responder peer kept on failure (ours)
+
+Against iopsys libdpp c59e005ff15d07b2e524a46ee5a144edda59bbdc with patches/libdpp/0003-0007 applied (apply it
+after them). lib/*.c and lib/*.h are LGPL-2.1 (libdpp LICENSE); this change is ours and is under the same licence.
+Written 27 Oct 2026. Not offered upstream.
+
+What:
+- dpp_build_config_response() returned -1 when it had no configuration for the requested role ("DPP: No
+  configuration available for Enrollee(sta) - reject configuration request", then "Failed to build configuration
+  object 1905"), and for netRole "configurator". The state machine then sent nothing, so the Enrollee's GAS query
+  timed out (10 s on a DJA0231, 27 Oct), although its DPP_INITIATOR_STATE_AUTHENTICATED handler
+  already expects a built response with conf_status DPP_STATUS_CONFIGURE_FAILURE. A failed bSTA object jumped to
+  "error: /* TODO */ return -1" and leaked the objects built so far; failed allocations leaked clear/msg.
+- handle_DPP_INITIATOR_STATE_AUTHENTICATING(): when dpp_process_auth_response() set auth_status
+  DPP_STATUS_NOT_COMPATIBLE (the Responder's R-capabilities role is not Enrollee), it sent peer->auth_confirm
+  without building it: NULL (libdpp's test controller: "Error: frame = NULL"), or a Confirm left over from an
+  earlier exchange with that peer.
+- dpp_process_auth_request() (Responder) freed the peer on every rejected Authentication Request (a failed
+  AES-SIV unwrap, a missing attribute, a version 1 or Enrollee-role Initiator), but the peer stays on
+  ctx->peerlist and handle_DPP_RESPONDER_STATE_AWAITING() reads peer->auth_status and its state machine after the
+  call: a heap use-after-free (ASan) from a single bad frame on the air, and a dangling list entry for
+  the next lookup. On the router a crash of mapagent is a coredump, which reboots it. Its NOT_COMPATIBLE branch
+  also sent peer->auth_confirm, which a Responder never builds.
+- dpp_process_presence_announcement() freed a new initiator peer on failure without taking it off ctx->peerlist
+  (and dereferenced NULL if dpp_create_initiator_instance() failed).
+
+Change:
+- Configuration Response: with no configuration (or netRole configurator, or a bSTA object that cannot be built)
+  it is built with DPP Status CONFIGURE_FAILURE (5) and only the E-nonce in the wrapped data, as hostap's
+  dpp_build_conf_resp() does (64 octets for P-256); the state machine sends it and goes to TERMINATED as it
+  already intended. A hostap Enrollee logs "Configurator rejected configuration" and DPP-CONF-FAILED at once.
+  Objects, cleartext and frame are freed (and the objects zeroed) on every path.
+- Initiator NOT_COMPATIBLE: builds the Confirm with that status (dpp_build_auth_confirm()'s existing failure
+  branch, {R-nonce}k2; 89 octets) and sends it, back to BOOTSTRAPPED; hostap reports "Peer reported incompatible
+  R-capab role". Nothing is sent if the build fails.
+- Responder: a rejected Authentication Request keeps the peer; this exchange's M.x and k1 are cleared, the
+  Initiator's protocol key freed, auth_status is AUTH_FAILURE or NOT_COMPATIBLE. The NOT_COMPATIBLE branch sends
+  nothing (libdpp has no status-only Authentication Response builder) and keeps waiting.
+- Presence Announcement failure: list_del() before dpp_free_peer(), only for a peer that exists.
+
+--- a/lib/dpp_api.c
++++ b/lib/dpp_api.c
+@@ -3663,15 +3663,31 @@ int dpp_process_auth_request(struct dpp_context *ctx, uint8_t *src_macaddr,
+ not_compatible:
+ 	pr_debug("%s: DPP_EVENT_NOT_COMPATIBLE: i-capab=0x%02x\n",
+ 		__func__, peer->i_capab);
+-	peer->peer_protocol_key = pi;
+-	pi = NULL;
+ 	peer->auth_status = DPP_STATUS_NOT_COMPATIBLE;
++	goto out_fail;
+ fail:
++	if (peer)
++		peer->auth_status = DPP_STATUS_AUTH_FAILURE;
++out_fail:
+ 	memset(unwrapped, 0, unwrapped_len);
+ 	free(unwrapped);
+ 	unwrapped = NULL;
+ 	ecc_key_free(pi);
+-	dpp_free_peer(ctx, peer);
++	/* The responder peer stays on ctx->peerlist and its state machine is
++	 * the caller (handle_DPP_RESPONDER_STATE_AWAITING reads auth_status
++	 * after this returns): freeing it here left a dangling list entry and
++	 * a use-after-free on every rejected Authentication Request. Drop this
++	 * exchange's secrets and keep the peer for the next request.
++	 */
++	if (peer) {
++		if (peer->Mx) {
++			memset(peer->Mx, 0, peer->Mx_len);
++			free(peer->Mx);
++			peer->Mx = NULL;
++		}
++		peer->Mx_len = 0;
++		memset(peer->k1, 0, sizeof(peer->k1));
++	}
+ 
+ 	return -1;
+ }
+@@ -3913,7 +3929,11 @@ int dpp_process_presence_announcement(struct dpp_context *ctx,
+ 	return 0;
+ 
+ fail:
+-	dpp_free_peer(ctx, peer);
++	/* dpp_create_initiator_instance() put it on ctx->peerlist */
++	if (peer) {
++		list_del(&peer->list);
++		dpp_free_peer(ctx, peer);
++	}
+ 	return -1;
+ }
+ 
+@@ -4459,12 +4479,12 @@ int dpp_build_config_response(struct dpp_context *ctx,
+ 			      uint8_t **frame, size_t *framelen,
+ 			      uint8_t dialog_token)
+ {
+-	size_t clear_len, attr_len, conf_len, conf2_len[3] = {0}, msglen;
++	size_t clear_len = 0, attr_len, conf_len = 0, conf2_len[DPP_CONF_REQ_BSTA_MAX] = {0}, msglen;
+ 	uint8_t *clear = NULL, *msg = NULL;
+-	uint8_t *clear_start, *msg_start;
++	uint8_t *clear_start = NULL, *msg_start = NULL;
+ 	struct dpp_peer *peer;
+ 	const uint8_t *addr[1];
+-	uint8_t *conf, *conf2[3] = {0};
++	uint8_t *conf = NULL, *conf2[DPP_CONF_REQ_BSTA_MAX] = {0};
+ 	uint8_t *wrapped;
+ 	size_t len[1];
+ 	int ret, i;
+@@ -4481,29 +4501,55 @@ int dpp_build_config_response(struct dpp_context *ctx,
+ 
+ 	req = &peer->e_req;
+ 
+-	if (req->netrole == DPP_NETROLE_CONFIGURATOR)
+-		return -1;	/* Not supported */
+-
+-	conf = dpp_build_conf_obj(ctx, peer, req->netrole, DPP_CONFIG_TYPE_1905, BAND_UNKNOWN, &conf_len);
+-	if (!conf) {
+-		pr_debug("%s: Failed to build configuration object 1905\n", __func__);
++	/* No configuration for the requested role: answer with a DPP Status of
++	 * CONFIGURE_FAILURE and only the E-nonce wrapped (as hostap's
++	 * dpp_build_conf_resp() does), instead of sending nothing and leaving the
++	 * Enrollee to time out its GAS query.
++	 */
++	peer->conf_status = DPP_STATUS_OK;
++	conf = NULL;
++	conf_len = 0;
++	if (req->netrole == DPP_NETROLE_CONFIGURATOR) {
++		pr_debug("%s: netRole configurator not supported - reject\n", __func__);
+ 		peer->conf_status = DPP_STATUS_CONFIGURE_FAILURE;
+-		return -1;
++	} else {
++		conf = dpp_build_conf_obj(ctx, peer, req->netrole, DPP_CONFIG_TYPE_1905, BAND_UNKNOWN, &conf_len);
++		if (!conf) {
++			pr_debug("%s: Failed to build configuration object 1905\n", __func__);
++			peer->conf_status = DPP_STATUS_CONFIGURE_FAILURE;
++		}
+ 	}
+ 
+-	for (i = 0; i < req->num_bsta; i++) {
++	for (i = 0; conf && i < req->num_bsta && i < DPP_CONF_REQ_BSTA_MAX; i++) {
+ 		enum wifi_band band = dpp_chan_list_to_band(req->blist[i].chan_list);
+ 
+ 		conf2[i] = dpp_build_conf_obj(ctx, peer, req->blist[i].l2_netrole, DPP_CONFIG_TYPE_BSTA, band, &conf2_len[i]);
+ 		if (!conf2[i]) {
+ 			pr_debug("%s: Failed to build configuration object bsta\n", __func__);
+ 			peer->conf_status = DPP_STATUS_CONFIGURE_FAILURE;
+-			goto error;
++			break;
+ 		}
+ 	}
+ 
+-	bufprintf("DPP: configurationObject JSON", conf, conf_len);
+-	peer->conf_status = DPP_STATUS_OK;
++	if (peer->conf_status != DPP_STATUS_OK) {
++		/* nothing but the E-nonce goes to the Enrollee */
++		if (conf) {
++			memset(conf, 0, conf_len);
++			free(conf);
++			conf = NULL;
++		}
++		for (i = 0; i < DPP_CONF_REQ_BSTA_MAX; i++) {
++			if (conf2[i]) {
++				memset(conf2[i], 0, conf2_len[i]);
++				free(conf2[i]);
++				conf2[i] = NULL;
++			}
++		}
++		pr_debug("DPP: Configuration Response with status %d (configuration rejected)\n",
++			 peer->conf_status);
++	} else {
++		bufprintf("DPP: configurationObject JSON", conf, conf_len);
++	}
+ 
+ 	/* { E-nonce, configurationObject[, sendConnStatus]}ke */
+ 	clear_len = 4 + peer->curve_nonce_len;
+@@ -4512,28 +4558,26 @@ int dpp_build_config_response(struct dpp_context *ctx,
+ 
+ 	/* the bSTA objects are written for a version 2 peer only (below) */
+ 	if (peer->peer_version >= 2 && conf2[0]) {
+-		for (i = 0; i < req->num_bsta; i++)
++		for (i = 0; i < req->num_bsta && i < DPP_CONF_REQ_BSTA_MAX; i++)
+ 			clear_len += 4 + conf2_len[i];
+ 	}
+ 
+-	if (peer->peer_version >= 2 && peer->send_conn_status && req->netrole == DPP_NETROLE_STA)
++	if (peer->peer_version >= 2 && peer->send_conn_status && req->netrole == DPP_NETROLE_STA &&
++	    peer->conf_status == DPP_STATUS_OK)
+ 		clear_len += 4;
+ 
+ 	clear = calloc(1, clear_len);
+ 	if (!clear)
+-		return -1;
++		goto error;
++	clear_start = clear;
+ 
+ 	attr_len = 4 + 1 + 4 + clear_len + AES_BLOCK_SIZE;
+ 	msglen = 19 + attr_len;
+ 
+ 	msg = calloc(1, msglen);
+-	if (!msg) {
+-		free(clear);
+-		return -1;
+-	}
+-
++	if (!msg)
++		goto error;
+ 	msg_start = msg;
+-	clear_start = clear;
+ 
+ 	bufptr_put_u8(msg, WLAN_ACTION_PUBLIC);
+ 	bufptr_put_u8(msg, WLAN_PA_GAS_INITIAL_RESP);
+@@ -4564,7 +4608,7 @@ int dpp_build_config_response(struct dpp_context *ctx,
+ 	}
+ 
+ 	if (peer->peer_version >= 2 && conf2[0]) {
+-		for (i = 0; i < req->num_bsta; i++) {
++		for (i = 0; i < req->num_bsta && i < DPP_CONF_REQ_BSTA_MAX; i++) {
+ 			bufptr_put_le16(clear, DPP_ATTR_CONFIG_OBJ);
+ 			bufptr_put_le16(clear, conf2_len[i]);
+ 			bufptr_put(clear, conf2[i], conf2_len[i]);
+@@ -4600,30 +4644,36 @@ int dpp_build_config_response(struct dpp_context *ctx,
+ 			      1, addr, len, wrapped);
+ 	if (ret) {
+ 		pr_debug("%s: AES-SIV encrypt failed\n", __func__);
+-		free(clear_start);
+-		free(msg_start);
+-		return -1;
++		goto error;
+ 	}
+ 
+ 	bufprintf("DPP: AES-SIV ciphertext", wrapped, clear_len + AES_BLOCK_SIZE);
+ 	//bufprintf("DPP: Configuration Response attributes", msg_start, attr_len);
+ 
+-	memset(conf, 0, conf_len);
+-	free(conf);
+-	for (i = 0; i < req->num_bsta; i++) {
+-		memset(conf2[i], 0, conf2_len[i]);
+-		free(conf2[i]);
+-	}
+-	memset(clear_start, 0, clear_len);
+-	free(clear_start);
+-
+ 	*framelen = msglen;
+ 	*frame = msg_start;
+-
+-	return 0;
++	msg_start = NULL;
++	ret = 0;
++	goto out;
+ error:
+-	/* TODO: error handling!*/
+-	return -1;
++	ret = -1;
++out:
++	if (conf) {
++		memset(conf, 0, conf_len);
++		free(conf);
++	}
++	for (i = 0; i < DPP_CONF_REQ_BSTA_MAX; i++) {
++		if (conf2[i]) {
++			memset(conf2[i], 0, conf2_len[i]);
++			free(conf2[i]);
++		}
++	}
++	if (clear_start) {
++		memset(clear_start, 0, clear_len);
++		free(clear_start);
++	}
++	free(msg_start);
++	return ret;
+ }
+ 
+ static uint8_t * dpp_get_csr_attrs(uint8_t *attrs, size_t attrs_len, size_t *len)
+--- a/lib/dpp_sm.c
++++ b/lib/dpp_sm.c
+@@ -189,9 +189,30 @@ HANDLER(DPP_INITIATOR_STATE_AUTHENTICATING)
+ 		} else {
+ 			switch (peer->auth_status) {
+ 			case DPP_STATUS_NOT_COMPATIBLE:
+-				m->sent = 1;
++				/* the Responder's role does not fit: send it an
++				 * Authentication Confirm with status NOT_COMPATIBLE
++				 * ({R-nonce}k2, as hostap). It used to send
++				 * peer->auth_confirm without building it: NULL, or
++				 * a Confirm left over from an earlier exchange.
++				 */
++				if (peer->auth_confirm) {
++					free(peer->auth_confirm);
++					peer->auth_confirm = NULL;
++					peer->auth_confirm_len = 0;
++				}
++				m->sent = 0;
+ 				m->state = DPP_INITIATOR_STATE_BOOTSTRAPPED;
+ 				pr_debug("=====> State %d\n", m->state);
++				ret = dpp_build_auth_confirm(peer->ctx,
++							     peer->peer_macaddr,
++							     &peer->auth_confirm,
++							     &peer->auth_confirm_len);
++				if (ret) {
++					pr_debug("%s: failed to build the NOT_COMPATIBLE Confirm\n",
++						 __func__);
++					break;
++				}
++				m->sent = 1;
+ 				m->event = DPP_EVENT_TX_FRAME;
+ 				if (c->cb) {
+ 					ret = c->cb(ctx,
+@@ -403,17 +424,15 @@ HANDLER(DPP_RESPONDER_STATE_AWAITING)
+ 	} else {
+ 		switch (peer->auth_status) {
+ 		case DPP_STATUS_NOT_COMPATIBLE:
+-			m->sent = 1;
++			/* hostap answers with a status-only Authentication
++			 * Response; libdpp has no builder for it. This sent
++			 * peer->auth_confirm, which a Responder never builds.
++			 * Send nothing and keep waiting.
++			 */
++			m->sent = 0;
+ 			m->state = DPP_RESPONDER_STATE_AWAITING;
+-			pr_debug("=====> State %d\n", m->state);
+-			m->event = DPP_EVENT_TX_FRAME;
+-			if (c->cb) {
+-				ret = c->cb(ctx,
+-					    peer->peer_macaddr,
+-					    m->event,
+-					    peer->auth_confirm,
+-					    peer->auth_confirm_len);
+-			}
++			pr_debug("=====> State %d (Initiator role not compatible, no response)\n",
++				 m->state);
+ 			break;
+ 		default:
+ 			m->sent = 0;

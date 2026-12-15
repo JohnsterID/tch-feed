@@ -1,0 +1,19 @@
+Package: kmod-enet-bond-glue
+Version: 2026.12.14-1
+Architecture: arm_cortex-a9
+Depends: kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a), kmod-bonding-bcm
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: packages/kmod-enet-bond-glue/src (enet_bond_glue.c, Kbuild)
+SourceDateEpoch: 1797206400
+License: GPL-2.0-only AND GPL-3.0-or-later
+Section: kernel
+Priority: optional
+Description: SF2 hardware trunk and Runner bond glue for bonding on the stock bcm_enet.
+ The stock bcm_enet.ko was built without CONFIG_BCM_KERNEL_BONDING, so a bond of LAN ports stays two ports to the
+ SF2 switch, Runner and the flow cache. enet_bond_glue repeats the BSP 5.02L.07p1 enet_update_bond_config() from
+ outside the driver: SF2 trunk group and enable bit, port isolation (PBVLAN) for the bonded ports, optionally the
+ rdpa bond object, bcmFun 34 for the flow cache, and a trunk map that follows bonding's per-slave state (802.3ad
+ DISTRIBUTING, carrier, active-backup), with a flow cache flush through the bond after each change of that map
+ so learnt flows follow it. Its offsets are valid for bcm_enet.ko a32522fc (MR21.1) and 25956f1f
+ (MR22.1, the same code); the install refuses any other bcm_enet.ko and the module's own gates refuse to load on
+ another layout. Nothing is loaded at install; the lag package loads it.

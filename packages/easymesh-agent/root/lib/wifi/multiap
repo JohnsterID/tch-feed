@@ -1,0 +1,90 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# Homeware /lib/wifi/multiap for the IOPSYS map-agent (easymesh-agent; DJA0230/DJA0231 20.3.c, BusyBox ash).
+# map-agent calls this platform script by fixed path for every config action (IOPSYS ships an OpenWrt version
+# that rewrites /etc/config/wireless and runs `wifi`/hostapd_cli). Here the agent's own UCI view stays in
+# $MULTIAP_CONFDIR (default /etc/config) and the radios are changed only through Transformer, as the stock
+# agent does (multiap-tch-apply.lua). The agent-view edits go through a Lua uci cursor with its own save
+# directory ($MULTIAP_SAVEDIR), so no delta reaches the system's /tmp/.uci. The backhaul-STA hooks (a wlclient
+# bSTA) and the uplink file are multiap-bsta's. The DPP CCE goes through wifimngr-tch on the package's private
+# ubus. Unsupported actions are logged by name only (arguments can hold a key: set_ap_psk) and return 0, so the
+# agent carries on in its own view. Prints only what the agent parses (db_get values, bsta_steer's 0/1).
+CONF=${MULTIAP_CONFDIR:-/etc/config}
+D=$(dirname "$(readlink -f "$0")")
+# the private ubusd of /etc/init.d/easymesh-agent (wifimngr-tch serves wifi.ap.<ifname> there)
+SOCK=${MULTIAP_UBUS_SOCK:-/var/run/easymesh-agent/ubus.sock}
+log() { logger -t multiap-tch "$*"; }
+# a stock fronthaul wifi-iface (wl0, wl1, wl0_1 ..), as ts.sh's valid_ap
+valid_ap() {
+	case "$1" in wl[0-9] | wl[0-9]_[0-9] | wl[0-9]_[0-9][0-9]) ;; *) return 1 ;; esac
+	[ "$(uci -q get "wireless.$1")" = wifi-iface ]
+}
+
+cmd=$1; [ $# -gt 0 ] && shift
+case "$cmd" in
+db_get)
+	case "$1" in
+	# Device Inventory (map-agent agent_get_system_info) and the WPS UUID: the stock identity in env (tch_0010-generate-env)
+	device.deviceinfo.SerialNumber) [ "$(uci -q get easymesh_agent.main.send_serial)" = 0 ] || uci -q get env.var.serial ;;
+	device.deviceinfo.SoftwareVersion) uci -q get env.var.friendly_sw_version_activebank ;;
+	device.deviceinfo.BaseMACAddress) uci -q get env.rip.eth_mac | tr 'A-F' 'a-f' ;;
+	esac
+	;;
+teardown_iface)
+	out=$(lua "$D/multiap-tch-apply.lua" --teardown "$CONF" "$1" 2>&1); rc=$?
+	log "$out"
+	[ $rc -eq 0 ] || log "teardown_iface rc=$rc"
+	;;
+write_credentials)
+	out=$(lua "$D/multiap-tch-apply.lua" --credentials "$CONF" 2>&1); rc=$?
+	log "$out"
+	[ $rc -eq 0 ] || log "write_credentials rc=$rc"
+	;;
+wireless_reload)
+	# map-agent's uci_reload_services("wireless") lands here after every config change: apply to Homeware.
+	out=$(lua "$D/multiap-tch-apply.lua" "$CONF" 2>&1); rc=$?
+	echo "$out" | while read -r l; do log "apply $l"; done
+	[ $rc -eq 0 ] || log "apply rc=$rc"
+	;;
+sync_credentials | config_reorder | update_acs | wifi_dataelements_collector_reload | clean_stale_ifaces)
+	log "$cmd (no Homeware action)"
+	;;
+ts)
+	# Traffic Separation over the wired backhaul: off unless easymesh_agent.main.ts_wired is 1
+	TS=${MULTIAP_TS:-/usr/lib/easymesh-agent/ts.sh}
+	if [ "$(uci -q get easymesh_agent.main.ts_wired)" = 1 ] && [ -x "$TS" ]; then
+		"$TS" "$@" >/dev/null 2>&1 || log "ts $1 rc=$?"
+	else
+		log "ts $* (traffic separation not supported on Homeware yet)"
+	fi
+	;;
+reset)
+	log "reset requested (ignored)"
+	;;
+cce)
+	# map-agent's dpp_advertise_cce, "cce <ifname> <0|1>" for every fronthaul BSS: the WFA DPP Configurator
+	# Connectivity Element (dd 04 50 6f 9a 1e) in beacons and probe responses (mgmt 3), through wifimngr-tch, which
+	# re-adds it after a stock hostapd restart (IOPSYS's own script uses hostapd_cli; the stock hostapd has no
+	# control socket for it).
+	if ! valid_ap "${1:-}"; then
+		log "cce: '${1:-}' is not a stock wifi-iface"
+	else
+		case "${2:-}" in 1) m=add_vendor_ie ;; 0) m=del_vendor_ie ;; *) m= ;; esac
+		if [ -z "$m" ]; then
+			log "cce $1: '${2:-}' is not 0 or 1"
+		else
+			ubus -s "$SOCK" -t 5 call "wifi.ap.$1" "$m" '{"mgmt":3,"oui":"506f9a","data":"1e"}' >/dev/null 2>&1 \
+				|| log "cce $1 $2: wifi.ap.$1 $m rc=$?"
+		fi
+	fi
+	;;
+bsta_* | write_bsta_config | set_network_bssid | bstas_down | set_uplink | unset_uplink | set_uplink_backhaul_info)
+	if [ -x "$D/multiap-bsta" ]; then exec "$D/multiap-bsta" "$cmd" "$@"; fi
+	log "$cmd (no multiap-bsta)"
+	;;
+*)
+	log "unsupported: $cmd ($# argument(s) not logged)"
+	;;
+esac
+exit 0

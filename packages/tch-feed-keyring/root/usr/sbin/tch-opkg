@@ -1,0 +1,87 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# opkg restricted to the signed tch-feed (check_signature on); the default opkg configuration is untouched.
+#
+# `update` also fails (exit 1) when a feed's list or signature is missing afterwards: opkg deletes a list whose
+# signature check fails, or cannot run (no usign), but still exits 0. The check is skipped when the caller
+# chooses another configuration, offline root or lists directory.
+#
+# opkg also loads $OPKG_CONF_DIR/*.conf (default /etc/opkg/*.conf, where the stock distfeeds.conf and
+# customfeeds.conf live). Their feeds fail the signature check or the download, and a failed download makes `update`
+# exit non-zero even when this feed verified. Point it at a directory that holds no .conf (the package ships none
+# there; opkg treats a missing one as empty), so only /etc/tch-feed/opkg.conf is read.
+CONF=/etc/tch-feed/opkg.conf
+export OPKG_CONF_DIR=/etc/tch-feed/opkg.d
+
+cmd=
+check=1
+arch=1
+skip=
+for a in "$@"; do
+	if [ -n "$skip" ]; then
+		skip=
+		continue
+	fi
+	case "$a" in
+	-f|--conf|-o|--offline-root) check='' arch='' skip=1 ;;
+	-f?*|--conf=*|-o?*|--offline-root=*) check='' arch='' ;;
+	-l|--lists-dir) check='' skip=1 ;;
+	-l?*|--lists-dir=*) check='' ;;
+	--cache|-d|--dest|--add-arch|--add-dest|-t|--tmp-dir) skip=1 ;;
+	-*) ;;
+	*) cmd=$a; break ;;
+	esac
+done
+
+# To reinstall, opkg removes the old package first: without its usign and key, the new one can't be verified any more.
+# opkg takes options in any place, and shortened. A file isn't verified, so that works.
+force=
+keyring=
+for a in "$@"; do
+	case "$a" in
+	--force-rei*) force=1 ;;
+	tch-feed-keyring) keyring=1 ;;
+	esac
+done
+if [ -n "$force" ] && [ -n "$keyring" ]; then
+	echo "tch-opkg: to reinstall the keyring, download it and use tch-opkg --force-reinstall install ./FILE" >&2
+	exit 1
+fi
+
+# opkg ignores installed packages of an architecture that its configuration doesn't have, and drops them from its
+# status file at the next installation or removal. So add the missing ones (arm_cortex-a9_neon, for example), with the
+# lowest priority and unless the caller did. Not for another configuration or an offline root.
+if [ -n "$arch" ]; then
+	# shellcheck disable=SC2046 # one option per architecture
+	set -- $(cat "$CONF" "$OPKG_CONF_DIR"/*.conf /usr/lib/opkg/status 2>/dev/null | ARGS="$*" awk '
+		BEGIN { n = split(ENVIRON["ARGS"], w, /[ =]/)
+			for (i = 1; i < n; i++) if (w[i] == "--add-arch") { split(w[i + 1], a, ":"); have[a[1]] } }
+		$1 == "arch" { have[$2] }
+		/^Architecture:/ { add[$2] }
+		END { for (a in add) if (!(a in have)) printf "--add-arch %s:1 ", a }') "$@"
+fi
+
+if [ "$cmd" != update ] || [ -z "$check" ]; then
+	exec /bin/opkg -f "$CONF" "$@"
+fi
+
+/bin/opkg -f "$CONF" "$@"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+	set -- /etc/ssl/certs/*.crt
+	if [ ! -e "$1" ] && ! grep -q '^option no_check_certificate 1' "$CONF"; then
+		echo "tch-opkg: no CA certificates (/etc/ssl/certs/*.crt), so https downloads fail: see $CONF" >&2
+	fi
+	exit "$rc"
+fi
+
+dir=$(awk 'BEGIN { d = "/var/opkg-lists" } $1 == "lists_dir" { d = $3 } END { print d }' "$CONF")
+rc=0
+for name in $(awk '$1 == "src" || $1 == "src/gz" { print $2 }' "$CONF"); do
+	if [ ! -s "$dir/$name" ] || [ ! -s "$dir/$name.sig" ]; then
+		echo "tch-opkg: no verified package list for $name (signature check failed or could not run)" >&2
+		rc=1
+	fi
+done
+exit $rc

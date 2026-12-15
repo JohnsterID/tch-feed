@@ -1,0 +1,266 @@
+IOPSYS map-agent: upstream fixes carried on the pinned commit (each applies to the series' tree; hunks regenerated).
+  a05e4ca 2026-12-10 Amin Ben Romdhane: autoconfig: retry M2 received before the radio's APs are loaded
+  f53fe17 2026-12-09 Amin Ben Romdhane: backhaul: resend the steering response until acked
+  d4665a0 2026-12-02 Sukru Senli: beacon metrics query: pass NULL reports when there are none
+  513c5c7 2026-12-02 Sukru Senli: unasta: read the radio opclass after the NULL check
+  22315cf 2026-11-05 Jakob Olsson: ts: read pvid from the agent struct
+  1f032a1 2026-11-05 Sukru Senli: agent_ubus_events: read the primary VID from the bSTA assoc event again
+diff -ruN a/map-agent/src/agent.c b/map-agent/src/agent.c
+--- a/map-agent/src/agent.c
++++ b/map-agent/src/agent.c
+@@ -4381,7 +4381,7 @@
+ 	agent_config_reload(a);
+ 
+ 	agent_init_interfaces_post_actions(a);
+-	if (cfg && cfg->pcfg && is_vid_valid(cfg->pcfg->pvid)) {
++	if (is_vid_valid(a->pvid)) {
+ 		a->reconfig_reason |= AGENT_RECONFIG_REASON_VLAN_SETUP;
+ 		timer_set(&a->reload_scheduler, 5 * 1000);
+ 	}
+diff -ruN a/map-agent/src/agent_map.c b/map-agent/src/agent_map.c
+--- a/map-agent/src/agent_map.c
++++ b/map-agent/src/agent_map.c
+@@ -82,6 +82,7 @@
+ struct timespec;
+ 
+ #define BSTA_STEER_TIMEOUT 20
++#define BSTA_STEER_RESP_RESEND_NUM 3
+ 
+ #ifndef _GNU_SOURCE
+ #define _GNU_SOURCE
+@@ -2049,31 +2050,16 @@
+ /* Set up Traffic Separation rules */
+ int agent_apply_traffic_separation(struct agent *a)
+ {
+-	struct agent_config *cfg;
+-	struct policy_cfg *c;
+-
+ 	trace("%s: --->\n", __func__);
+ 
+ 	if (!a)
+ 		return -1;
+ 
+-	cfg = &a->cfg;
+-	if (!cfg) {
+-		err("%s: missing configuration!\n", __func__);
+-		return -1;
+-	}
+-
+-	c = cfg->pcfg;
+-	if (!c) {
+-		err("%s: missing policy configuration!\n", __func__);
+-		return -1;
+-	}
+-
+-	if (c->pvid == 0)
++	if (a->pvid == 0)
+ 		return 0;
+ 
+-	if (!is_vid_valid(c->pvid)) {
+-		warn("Invalid primary vlan id %u\n", c->pvid);
++	if (!is_vid_valid(a->pvid)) {
++		warn("Invalid primary vlan id %u\n", a->pvid);
+ 		return -1;
+ 	}
+ 
+@@ -2086,31 +2072,16 @@
+ /* Check if Traffic Separation is enabled in Policy */
+ bool agent_is_ts_enabled(struct agent *a)
+ {
+-	struct agent_config *cfg;
+-	struct policy_cfg *c;
+-
+ 	trace("%s: --->\n", __func__);
+ 
+ 	if (!a)
+ 		return false;
+ 
+-	cfg = &a->cfg;
+-	if (!cfg) {
+-		err("%s: missing configuration!\n", __func__);
+-		return false;
+-	}
+-
+-	c = cfg->pcfg;
+-	if (!c) {
+-		err("%s: missing policy configuration!\n", __func__);
++	if (a->pvid == 0)
+ 		return false;
+-	}
+ 
+-	if (c->pvid == 0)
+-		return false;
+-
+-	if (!is_vid_valid(c->pvid)) {
+-		warn("Invalid primary vlan id %u\n", c->pvid);
++	if (!is_vid_valid(a->pvid)) {
++		warn("Invalid primary vlan id %u\n", a->pvid);
+ 		return false;
+ 	}
+ 
+@@ -2672,6 +2643,22 @@
+ }
+ #endif
+ 
++static bool agent_radio_aps_pending(struct agent *a,
++				    struct wifi_radio_element *re)
++{
++	struct netif_apcfg *apcfg = NULL;
++
++	if (!list_empty(&re->aplist))
++		return false;
++
++	list_for_each_entry(apcfg, &a->cfg.aplist, list) {
++		if (!strncmp(apcfg->device, re->name, sizeof(apcfg->device)))
++			return true;
++	}
++
++	return false;
++}
++
+ int handle_ap_autoconfig_wsc(void *agent, struct cmdu_buff *rx_cmdu,
+ 			     struct node *n)
+ {
+@@ -2722,6 +2709,13 @@
+ 
+ 	agnt_dbg(LOG_APCFG, "%s: found radio = %s\n", __func__, radio->name);
+ 
++	/* APs not loaded yet: M2 would not reuse them, retry on next search */
++	if (agent_radio_aps_pending(a, radio)) {
++		agnt_dbg(LOG_APCFG, "%s: %s interfaces not ready, drop M2\n",
++			 __func__, radio->name);
++		return -1;
++	}
++
+ 	if (!memcmp(new_sha256, radio->autconfig.sha256, SHA256_LENGTH))
+ 		autoconfig_gen_radio_hash_from_uci(radio);
+ 
+@@ -5297,7 +5291,7 @@
+ 	char ssid[33] = {0};
+ 	uint8_t *data;
+ 	uint8_t num_report = 0;
+-	uint8_t *reports;
++	uint8_t *reports = NULL;
+ 	uint8_t num_element = 0;
+ 	uint8_t *elements = NULL;
+ 	int i, offset = 0;
+@@ -7186,6 +7180,8 @@
+ 			return CMDU_1905_ACK;
+ 		case CMDU_BACKHAUL_STEER_REQUEST:
+ 			return CMDU_BACKHAUL_STEER_RESPONSE;
++		case CMDU_BACKHAUL_STEER_RESPONSE:
++			return CMDU_1905_ACK;
+ 		case CMDU_CHANNEL_SCAN_REQUEST:
+ 			return CMDU_CHANNEL_SCAN_REPORT;
+ 		case CMDU_CAC_REQUEST:
+@@ -7213,6 +7209,16 @@
+ 	return CMDU_TYPE_NONE;
+ }
+ 
++static int agent_cmdu_resend_num(struct agent *a, uint16_t type)
++{
++	switch (type) {
++	case CMDU_BACKHAUL_STEER_RESPONSE:
++		return max(a->cfg.resend_num, BSTA_STEER_RESP_RESEND_NUM);
++	default:
++		return a->cfg.resend_num;
++	}
++}
++
+ static uint16_t agent_cmdu_expect_response(struct agent *a, uint16_t req_type)
+ {
+ 	uint16_t resp_type = a_cmdu_expect_response(req_type);
+@@ -7308,7 +7314,7 @@
+ 	uint16_t resp_type;
+ 	int ret;
+ 	void *cookie = NULL;
+-	const int resend_num = a->cfg.resend_num;
++	const int resend_num = agent_cmdu_resend_num(a, cmdu_get_type(cmdu));
+ 	uint16_t msgid, old_mid;
+ 
+ 	trace("%s: ---> cmdu = %04x to "MACFMT" \n", __func__,
+diff -ruN a/map-agent/src/agent_tlv.c b/map-agent/src/agent_tlv.c
+--- a/map-agent/src/agent_tlv.c
++++ b/map-agent/src/agent_tlv.c
+@@ -2782,6 +2782,7 @@
+ 		ts_configure_isolation(a, false);
+ 
+ 	uci_clear_traffic_sep(&a->cfg);
++	a->pvid = 0;
+ 	ieee1905_ubus_set_vid(a->ubus_ctx, a->i1905obj_id, 0);
+ 
+ 	if (reload) {
+diff -ruN a/map-agent/src/agent_ubus_events.c b/map-agent/src/agent_ubus_events.c
+--- a/map-agent/src/agent_ubus_events.c
++++ b/map-agent/src/agent_ubus_events.c
+@@ -1125,7 +1125,7 @@
+ 	blobmsg_parse(data_attr, ARRAY_SIZE(data_attr), data,
+ 			blobmsg_data(frm_data), blobmsg_data_len(frm_data));
+ 
+-	if (!data[0] || !data[1] || !data[2])
++	if (!data[0] || !data[1])
+ 		return;
+ 
+ 	if (agent_get_bsta_by_ifname(a, ifname)) {
+@@ -1161,6 +1161,9 @@
+ 	}
+ 
+ #ifdef UNAUTHORIZED_STA_IN_ASSOCLIST
++	if (!data[2])
++		return;
++
+ 	if (!hwaddr_aton(blobmsg_get_string(data[0]), macaddr))
+ 		return;
+ 
+diff -ruN a/map-agent/src/autoconfig.c b/map-agent/src/autoconfig.c
+--- a/map-agent/src/autoconfig.c
++++ b/map-agent/src/autoconfig.c
+@@ -757,8 +757,8 @@
+ 		uint8_t *p = ts_buf + 1;
+ 		uint8_t num_ssid = 0;
+ 
+-		BUF_PUT_BE16(ts_8021q.pvid, a->cfg.pcfg->pvid);
+-		ts_8021q.pcp = (a->cfg.pcfg->pcp_default << 5) & PCP_MASK;
++		BUF_PUT_BE16(ts_8021q.pvid, a->pvid);
++		ts_8021q.pcp = a->cfg.pcfg ? (a->cfg.pcfg->pcp_default << 5) & PCP_MASK : 0;
+ 		if (!EVP_DigestUpdate(ctx, &ts_8021q, sizeof(ts_8021q)))
+ 			goto error;
+ 
+diff -ruN a/map-agent/src/nl.c b/map-agent/src/nl.c
+--- a/map-agent/src/nl.c
++++ b/map-agent/src/nl.c
+@@ -613,11 +613,11 @@
+ 	struct netif_apcfg *apcfg = NULL;
+ 	struct ts_context *ts = &a->ts;
+ 
+-	ts->primary_vid = a->cfg.pcfg->pvid;
++	ts->primary_vid = a->pvid;
+ 	memset(ts->all_vids, 0, sizeof(ts->all_vids));
+ 	ts->num_vids = 0;
+ 
+-	if (is_vid_valid(a->cfg.pcfg->pvid)) {
++	if (is_vid_valid(ts->primary_vid)) {
+ 		char buf[16] = {0};
+ 		snprintf(buf, sizeof(buf), "%u", ts->primary_vid);
+ 		setenv("PRIMARY_VID", buf, ts->primary_vid);
+diff -ruN a/map-agent/src/unasta.c b/map-agent/src/unasta.c
+--- a/map-agent/src/unasta.c
++++ b/map-agent/src/unasta.c
+@@ -247,7 +247,7 @@
+ 	struct wifi_unassoc_sta_element metrics[MAX_UNASSOC_STA_METRICS] = {};
+ 	uint8_t num_metrics = 0;
+ 	uint8_t remaining = 0;
+-	uint8_t opclass = re->current_opclass;
++	uint8_t opclass;
+ 
+ 	agnt_dbg(LOG_STA, "agent: %s: --->\n", __func__);
+ 
+@@ -256,6 +256,8 @@
+ 		return -1;
+ 	}
+ 
++	opclass = re->current_opclass;
++
+ 	if (list_empty(&re->unassocstalist) || re->num_unassoc_sta == 0) {
+ 		agnt_dbg(LOG_STA, "%s: no unassociated STAs under measurement\n", __func__);
+ 		return -1;

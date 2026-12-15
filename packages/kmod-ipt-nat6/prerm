@@ -1,0 +1,56 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: take out the fw3 include section, then unload the modules that nothing uses (in reverse dependency
+# order). The ip6tables nat table holds its module while it has chains (fw3 creates the zones' nat chains at every
+# start and reload), and a MASQUERADE rule holds its target, so those modules usually stay loaded until the next
+# boot; removal goes ahead. An upgrade keeps the loaded modules and the section.
+# The section: if /etc/config/firewall still ends with the text postinst appended (or with the same section as uci
+# writes it), that text is cut off, so the file is byte for byte as before the install. Otherwise (the section was
+# edited, or other sections follow it) uci deletes it, unless the firewall config has uncommitted changes, which
+# uci commit would write too: then it says how.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+SEC=kmod_ipt_nat6
+f=/etc/config/firewall
+block() {
+  printf "\nconfig include '%s'\n\toption type 'script'\n\toption path '%s'\n\toption reload '0'\n" \
+    "$SEC" /usr/lib/kmod-ipt-nat6/firewall.include
+}
+cut_tail() {   # cut_tail TEXT: remove TEXT from the end of $f if the file ends with it
+  n=${#1}
+  size=$(wc -c < "$f")
+  [ "$size" -ge "$n" ] || return 1
+  [ "$(tail -c "$n" "$f"; echo .)" = "$1." ] || return 1
+  # written beside the file and renamed over it (atomic, as uci commit does): a reader never sees a partial file,
+  # and a failed write leaves the original in place
+  t="$f.kmod-ipt-nat6"
+  head -c $((size - n)) "$f" > "$t" && [ "$(wc -c < "$t")" -eq $((size - n)) ] && chmod 0644 "$t" && mv -f "$t" "$f" && return 0
+  rm -f "$t"
+  echo "kmod-ipt-nat6: could not rewrite $f; the include section stays (uci delete firewall.$SEC; uci commit firewall)" >&2
+  return 2
+}
+# only the section this package added (a user's own section of the same name, pointing elsewhere, is left alone)
+if [ -f "$f" ] && [ "$(uci -q get "firewall.$SEC.path")" = /usr/lib/kmod-ipt-nat6/firewall.include ]; then
+  b=$(block; echo .); b=${b%.}
+  # uci's own form: no blank line before the section, one after it
+  cut_tail "$b"; r=$?
+  [ $r = 1 ] && { cut_tail "${b#?}
+"; r=$?; }
+  if [ $r = 1 ]; then
+    if [ -n "$(uci -q changes firewall)" ]; then
+      echo "kmod-ipt-nat6: /etc/config/firewall has uncommitted changes, so the include section stays (its script is gone). After committing or reverting them: uci delete firewall.$SEC; uci commit firewall" >&2
+    else
+      uci -q delete "firewall.$SEC"
+      uci -q commit firewall
+    fi
+  fi
+fi
+# IPv6 NAT rules left in the config would silently do nothing after the next boot
+for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=nat$/\1/p"); do
+  [ "$(uci -q get "firewall.$s.family")" = ipv6 ] && echo "kmod-ipt-nat6: firewall.$s is an IPv6 NAT rule; without this package it does nothing after the next boot (uci delete firewall.$s)" >&2
+done
+for m in ip6t_NPT ip6t_MASQUERADE ip6table_nat nf_nat_masquerade_ipv6 nf_nat_ipv6; do
+  grep -q "^$m " /proc/modules || continue
+  rmmod $m 2>/dev/null || echo "kmod-ipt-nat6: $m is in use; it stays loaded until the next boot" >&2
+done
+exit 0

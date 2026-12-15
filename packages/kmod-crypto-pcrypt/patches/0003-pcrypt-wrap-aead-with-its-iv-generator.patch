@@ -1,0 +1,42 @@
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Subject: [PATCH 3/3] crypto: pcrypt - wrap the AEAD with its IV generator (no NULL givencrypt)
+
+On the 4.1.52 kernel, pcrypt(rfc4106(gcm(aes))) created before anything had allocated rfc4106(gcm(aes)) wrapped
+the bare "nivaead" algorithm (in 4.1, rfc4106 and rfc4543 from gcm.c; authenc has its own givencrypt): 4.1's
+default IV generator instance (aead_geniv_alloc with CRYPTO_ALG_GENIV) copies the name, driver name and
+priority, so the name lookup in pcrypt_alloc_aead() could return either. pcrypt's givencrypt then called the
+child's givencrypt, which crypto_init_nivaead_ops() leaves NULL when ivsize != 0: the first ESP packet oopsed at
+address 0 in pcrypt_aead_givenc from padata_parallel_worker ("Fatal exception in interrupt"), which rebooted a
+DJA0231 (21 Nov 2026; the record: PC 0x0, LR pcrypt_aead_givenc+0x18). Look the child up with
+crypto_lookup_aead(), which returns the generator and creates it if needed (returning -EAGAIN for a retry, as
+crypto_alloc_aead() handles it).
+
+--- b/crypto/pcrypt.c	2026-11-21 13:23:36.446789313 +1100
++++ c/crypto/pcrypt.c	2026-11-21 13:23:36.446837456 +1100
+@@ -357,8 +357,25 @@
+ {
+ 	struct crypto_instance *inst;
+ 	struct crypto_alg *alg;
++	const char *name;
++	int i;
+ 
+-	alg = crypto_get_attr_alg(tb, type, (mask & CRYPTO_ALG_TYPE_MASK));
++	/*
++	 * Wrap the AEAD with its IV generator. A plain name lookup can return the bare algorithm of an AEAD that
++	 * has an IV but no IV generator of its own (an "nivaead": in 4.1 rfc4106(gcm(aes)) and rfc4543(gcm(aes));
++	 * authenc() has its own givencrypt): its default generator (seqiv) has the same name, driver name and
++	 * priority and exists only once something allocated the AEAD. Over the bare one, pcrypt_aead_givenc() called the child's givencrypt,
++	 * which crypto_init_nivaead_ops() leaves NULL for these, and the first IPsec packet jumped to address 0.
++	 * crypto_lookup_aead() returns the generator, creating it if needed (-EAGAIN: look again).
++	 */
++	name = crypto_attr_alg_name(tb[1]);
++	if (IS_ERR(name))
++		return ERR_CAST(name);
++	for (i = 0; i < 5; i++) {
++		alg = crypto_lookup_aead(name, type, mask & CRYPTO_ALG_TYPE_MASK);
++		if (PTR_ERR(alg) != -EAGAIN)
++			break;
++	}
+ 	if (IS_ERR(alg))
+ 		return ERR_CAST(alg);
+ 

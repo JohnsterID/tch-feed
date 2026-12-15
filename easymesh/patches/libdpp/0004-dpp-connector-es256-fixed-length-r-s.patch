@@ -1,0 +1,56 @@
+libdpp dpp_api.c: fixed-length R and S in the signedConnector signature (ours)
+
+Against iopsys libdpp c59e005ff15d07b2e524a46ee5a144edda59bbdc. lib/dpp_api.c is LGPL-2.1 (libdpp LICENSE); this
+change is ours and is under the same licence. Written 11 Oct 2026. Not offered upstream.
+
+What: dpp_build_conn_signature() takes r and s from ecdsa_signature_extract_r_s(), which returns them as
+BN_num_bytes() long, without leading zero octets, and concatenates them. JWS ES256 (RFC 7518 section 3.4) needs R
+and S as 32-octet big-endian strings each, 64 octets in all. When r or s starts with a zero octet (about 1 in 128
+signatures) the signature is 63 octets. Every verifier then rejects the Connector: libdpp and hostap 2.11 both
+refuse an odd length, and a 62-octet one would be split at the wrong place. Observed: 12 of 2,000 Connectors from
+unpatched libdpp were 63 octets, and libdpp rejected exactly those 12 itself (DPP_STATUS_INVALID_CONNECTOR).
+
+Change: left-pad r and s to the curve size (32, like the other P-256-only code here) and refuse a longer value.
+This is independent of the signing-input fix (0003) and helps the legacy form too; it applies with or without 0003.
+The verifier is unchanged: it already splits an even-length signature in half, as hostap does.
+
+--- a/lib/dpp_api.c
++++ b/lib/dpp_api.c
+@@ -353,21 +353,31 @@
+ 		goto fail;
+ 	}
+ 
+-	rs = calloc(1, rlen + slen);
++	/* JWS ES256 (RFC 7518 3.4): R and S as fixed-length big-endian
++	 * octet strings of the curve size. The extracted values carry no
++	 * leading zero octets, so pad them; without this about 1 in 128
++	 * signatures was 63 octets long and no verifier accepted it.
++	 */
++	if (rlen > 32 /* curve->prime_len */ || slen > 32 /* curve->prime_len */) {
++		pr_debug("DPP: Unexpected r,s length\n");
++		goto fail;
++	}
++
++	rs = calloc(1, 2 * 32 /* curve->prime_len */);
+ 	if (!rs) {
+ 		pr_debug("DPP: alloc(rs) failed\n");
+ 		goto fail;
+ 	}
+ 
+-	memcpy(rs, r, rlen);
+-	memcpy(rs + rlen, s, slen);
++	memcpy(rs + 32 - rlen, r, rlen);
++	memcpy(rs + 2 * 32 - slen, s, slen);
+ 
+-	bufprintf("DPP: signedConnector ECDSA signature (raw r,s)\n", rs, rlen + slen);
+-	signed3 = calloc(1, ((rlen + slen + 1) / 3) * 4 + 64);
++	bufprintf("DPP: signedConnector ECDSA signature (raw r,s)\n", rs, 2 * 32);
++	signed3 = calloc(1, ((2 * 32 + 1) / 3) * 4 + 64);
+ 	if (!signed3)
+ 		goto fail;
+ 
+-	*signed3_len = base64url_encode((unsigned char *)signed3, (unsigned char *)rs, rlen + slen);
++	*signed3_len = base64url_encode((unsigned char *)signed3, (unsigned char *)rs, 2 * 32);
+ 
+ fail:
+ 	free(r);

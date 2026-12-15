@@ -1,0 +1,53 @@
+IOPSYS ieee1905 map extension (apply after iopsys-mapagent-full-bss-keeps-stations.diff, in the order of
+easymesh/patches/series). Ours. Written 18 Nov 2026 for a review finding (the request TLV's length).
+- The Client Association Control Request TLV (0x9D) had no length check on the way in. Its CMDU policies
+  (r1.c-r6.c) give no length, tlv_minsize() (src/cmdu.c) is 0 for EasyMesh TLVs, and map_cmdu_validate[] had no
+  entry for CMDU_CLIENT_ASSOC_CONTROL_REQUEST, so validate_MAP_TLV_CLIENT_ASSOCIATION_CONTROL_REQUEST()
+  (tlv_checker.c: 10 bytes + 6 per STA, exactly) was never called. map-agent's assoc_ctrl_process_request() reads
+  the fixed part and then num_sta * 6 bytes of STA addresses (num_sta up to 32) whatever the TLV's length: a short
+  TLV made it read past the TLV, and past the received frame when the TLV is the last one.
+- A validator for the CMDU runs the TLV check on every 0x9D TLV; a CMDU with a malformed one fails
+  map_cmdu_validate_parse() and the handler drops it (no 1905 ACK), as for the other CMDUs in the table.
+  The new bytes are in mapagent and mapcontroller; ieee1905d builds to the same bytes as before.
+--- a/ieee1905/src/extensions/map/cmduchecker.c
++++ b/ieee1905/src/extensions/map/cmduchecker.c
+@@ -833,6 +833,31 @@
+ }
+ #endif /* > 2 */
+ 
++/* tch-feed patch (assoc control tlv length): the Client Association Control Request TLV (0x9D) had no length check on
++ * the way in. Its policies (r1.c-r6.c) give no length, tlv_minsize() is 0 for EasyMesh TLVs and this table had no
++ * entry for the CMDU, so validate_MAP_TLV_CLIENT_ASSOCIATION_CONTROL_REQUEST() (tlv_checker.c: 10 bytes + 6 per
++ * STA, exactly) was never called. map-agent's assoc_ctrl_process_request() reads the fixed part and then
++ * num_sta * 6 bytes of STA addresses (up to 32 STAs: 192 bytes) whatever the TLV's length, so a short TLV made it
++ * read past the TLV, and past the received frame for a TLV at its end. A CMDU with a malformed 0x9D TLV now fails
++ * map_cmdu_validate_parse() and is dropped, as for the other CMDUs in this table. */
++bool DEFINE_FUNC(CMDU_CLIENT_ASSOC_CONTROL_REQUEST)(struct cmdu_buff *cmdu,
++						    struct tlv *tv[][TLV_MAXNUM],
++						    size_t num_tv,
++						    uint8_t profile)
++{
++	int i;
++
++	if (num_tv < 1)
++		return false;
++
++	if (tlv_validate_multi(i, MAP_TLV_CLIENT_ASSOCIATION_CONTROL_REQUEST, tv[0][i])) {
++		dbg("%s: Client Association Control Request TLV validation failed\n", __func__);
++		return false;
++	}
++
++	return true;
++}
++
+ struct map_cmdu_validator map_cmdu_validate[] = {
+ 	FUNC(CMDU_TYPE_TOPOLOGY_NOTIFICATION),
+ 	FUNC(CMDU_TYPE_TOPOLOGY_RESPONSE),
+@@ -844,6 +869,7 @@
+ 	FUNC(CMDU_1905_ACK),
+ 	FUNC(CMDU_AP_CAPABILITY_REPORT),
+ 	FUNC(CMDU_AP_METRICS_RESPONSE),
++	FUNC(CMDU_CLIENT_ASSOC_CONTROL_REQUEST),	/* tch-feed patch (assoc control tlv length) */
+ #if (EASYMESH_VERSION >= 2)
+ 	FUNC(CMDU_CHANNEL_SCAN_REPORT),
+ #endif

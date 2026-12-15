@@ -1,0 +1,18 @@
+Package: easymesh-agent
+Version: 2026.12.13-2
+Architecture: arm_cortex-a9
+Depends: wifimngr-tch (>= 2026.12.10-1)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: packages/easymesh-agent; the daemons from IOPSYS ieee1905, map-agent and map-controller with easymesh/patches (scripts/build-easymesh.py)
+SourceDateEpoch: 1797120000
+License: GPL-3.0-or-later AND BSD-3-Clause AND BSD-2-Clause AND ISC AND LGPL-2.1-only AND LGPL-2.1-or-later AND MIT AND OpenSSL AND SSLeay
+Section: net
+Priority: optional
+Description: IOPSYS EasyMesh agent stack on 20.3.c over the stock wireless (EXPERIMENTAL).
+ Runs static ARM builds of IOPSYS ieee1905d, mapagent and (optionally) mapcontroller, EasyMesh version 6 with
+ DPP (libdpp), on a private ubusd with wifimngr-tch serving the wifi.* API from the stock hostapd. M2 results
+ are applied through Transformer by the Homeware /lib/wifi/multiap. The stock EasyMesh (multiap) must be off.
+ Installed disabled (easymesh_agent.main.enabled). Run on a DJA0231 (MR21.1, MR22.1) and a DJA0230 (MR21.1). The daemons link LGPL-2.1
+ libraries statically (libeasy, libwifiutils, libdpp, libnl, uci, libubus); scripts/build-easymesh.py in the
+ feed's source rebuilds and relinks them from the pinned sources, and the notices and licence texts are in
+ /usr/share/licenses/easymesh-agent.

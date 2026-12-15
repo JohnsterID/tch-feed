@@ -1,0 +1,5 @@
+# kmod-wl-sta: companion STA MLME for the AP-only wl.ko.
+# Composite module: kernel glue + the portable MLME core.
+obj-m := wl_sta.o
+wl_sta-y := wl_glue.o mlme_core.o sim_ap.o sim_crypto.o sim_sae.o wl_sim2_core.o \
+	wl_ioctl_core.o wl_arm_core.o wl_arm_pmf.o wl_blog_core.o wl_arm_bind.o

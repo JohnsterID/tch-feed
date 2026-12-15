@@ -1,0 +1,11 @@
+
+config steering 'global'
+	# 0: leave every netdev as it is (/etc/init.d/packet-steering restart after a change)
+	option enabled '1'
+	# 'auto': every online CPU except the RX thread's (CPU1 on a BCM63138); or a hex CPU mask
+	option mask 'auto'
+	# empty: every Ethernet port and xDSL netdev; otherwise only these (names or patterns), e.g. the LAN ports only:
+	# list device 'eth0'
+	# list device 'eth1'
+	# list device 'eth2'
+	# list device 'eth3'

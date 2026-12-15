@@ -1,0 +1,102 @@
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Subject: [PATCH 2/3] crypto: pcrypt - delay the write to padata->info; atomic tfm_count; unload order
+
+Backports to the 4.1.52 pcrypt (old AEAD API), as linux-4.4.y has them:
+- crypto: pcrypt - Delay write to padata->info: keep the inner request's return value in a local and write
+  padata->info only when the request completed synchronously, so an asynchronous completion that has already
+  stored the result and serialised the object is not overwritten with -EINPROGRESS;
+- the per-instance tfm_count is an atomic_t (atomic_inc_return) when choosing a callback CPU;
+- crypto: pcrypt - Fix user-after-free on module unload (07bfd9bdf568): unregister the template before freeing
+  the padata instances.
+
+--- a/crypto/pcrypt.c	2026-11-21 11:41:10.013730714 +1100
++++ b/crypto/pcrypt.c	2026-11-21 13:23:36.446789313 +1100
+@@ -61,7 +61,7 @@
+ 
+ struct pcrypt_instance_ctx {
+ 	struct crypto_spawn spawn;
+-	unsigned int tfm_count;
++	atomic_t tfm_count;
+ };
+ 
+ struct pcrypt_aead_ctx {
+@@ -146,12 +146,15 @@
+ {
+ 	struct pcrypt_request *preq = pcrypt_padata_request(padata);
+ 	struct aead_request *req = pcrypt_request_ctx(preq);
++	int ret;
+ 
+-	padata->info = crypto_aead_encrypt(req);
++	ret = crypto_aead_encrypt(req);
+ 
+-	if (padata->info == -EINPROGRESS)
++	if (ret == -EINPROGRESS)
+ 		return;
+ 
++	padata->info = ret;
++
+ 	padata_do_serial(padata);
+ }
+ 
+@@ -188,12 +191,15 @@
+ {
+ 	struct pcrypt_request *preq = pcrypt_padata_request(padata);
+ 	struct aead_request *req = pcrypt_request_ctx(preq);
++	int ret;
+ 
+-	padata->info = crypto_aead_decrypt(req);
++	ret = crypto_aead_decrypt(req);
+ 
+-	if (padata->info == -EINPROGRESS)
++	if (ret == -EINPROGRESS)
+ 		return;
+ 
++	padata->info = ret;
++
+ 	padata_do_serial(padata);
+ }
+ 
+@@ -230,12 +236,15 @@
+ {
+ 	struct pcrypt_request *preq = pcrypt_padata_request(padata);
+ 	struct aead_givcrypt_request *req = pcrypt_request_ctx(preq);
++	int ret;
+ 
+-	padata->info = crypto_aead_givencrypt(req);
++	ret = crypto_aead_givencrypt(req);
+ 
+-	if (padata->info == -EINPROGRESS)
++	if (ret == -EINPROGRESS)
+ 		return;
+ 
++	padata->info = ret;
++
+ 	padata_do_serial(padata);
+ }
+ 
+@@ -278,9 +287,8 @@
+ 	struct pcrypt_aead_ctx *ctx = crypto_tfm_ctx(tfm);
+ 	struct crypto_aead *cipher;
+ 
+-	ictx->tfm_count++;
+-
+-	cpu_index = ictx->tfm_count % cpumask_weight(cpu_online_mask);
++	cpu_index = (unsigned int)atomic_inc_return(&ictx->tfm_count) %
++		    cpumask_weight(cpu_online_mask);
+ 
+ 	ctx->cb_cpu = cpumask_first(cpu_online_mask);
+ 	for (cpu = 0; cpu < cpu_index; cpu++)
+@@ -552,11 +560,12 @@
+ 
+ static void __exit pcrypt_exit(void)
+ {
++	crypto_unregister_template(&pcrypt_tmpl);
++
+ 	pcrypt_fini_padata(&pencrypt);
+ 	pcrypt_fini_padata(&pdecrypt);
+ 
+ 	kset_unregister(pcrypt_kset);
+-	crypto_unregister_template(&pcrypt_tmpl);
+ }
+ 
+ module_init(pcrypt_init);

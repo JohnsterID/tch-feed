@@ -1,0 +1,38 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Load the modules now, in dependency order (boot loads them from /etc/modules.d/ipt-nat6), and add the fw3 include
+# firewall.kmod_ipt_nat6 (/usr/lib/kmod-ipt-nat6/firewall.include, run on firewall start and restart only). On an
+# upgrade a loaded module stays loaded until the next boot (the modules carry no srcversion to compare); say so.
+# The include is appended to /etc/config/firewall as the text below, without uci commit: uci commit rewrites the
+# whole file in its own format and would write any uncommitted firewall change too. prerm cuts the same text off
+# again, so install and removal leave the file byte for byte as it was. An existing section is never changed.
+# preinst kept the kernel from running modprobe while the .ko files were written
+[ -z "${IPKG_INSTROOT:-}" ] && [ -f /var/run/kmod-unpack ] && { echo /sbin/modprobe > /proc/sys/kernel/modprobe; rm -f /var/run/kmod-unpack; }
+SEC=kmod_ipt_nat6
+block() {
+  printf "\nconfig include '%s'\n\toption type 'script'\n\toption path '%s'\n\toption reload '0'\n" \
+    "$SEC" /usr/lib/kmod-ipt-nat6/firewall.include
+}
+f="$IPKG_INSTROOT/etc/config/firewall"
+if [ -f "$f" ] && ! grep -q "^config include '$SEC'\$" "$f"; then
+  if [ -n "$IPKG_INSTROOT" ] || ! uci -q get "firewall.$SEC" > /dev/null; then
+    block >> "$f"
+  fi
+fi
+[ -n "$IPKG_INSTROOT" ] && exit 0
+for m in nf_nat_ipv6 nf_nat_masquerade_ipv6 ip6table_nat ip6t_MASQUERADE ip6t_NPT; do
+  if ! grep -q "^$m " /proc/modules; then
+    insmod /lib/modules/4.1.52/$m.ko || { echo "kmod-ipt-nat6: insmod $m failed; see dmesg" >&2; failed=1; }
+  else
+    # an upgrade, or a reinstall after a removal that left modules in use: those stay the old code until a boot
+    stale=1
+  fi
+done
+if [ -n "${failed:-}" ]; then
+  echo "kmod-ipt-nat6: IPv6 NAT is NOT fully loaded (see dmesg); a reboot loads it from /etc/modules.d."
+elif [ -n "${stale:-}" ]; then
+  echo "kmod-ipt-nat6: modules that were already loaded stay the previous version until the next boot."
+else
+  echo "kmod-ipt-nat6: IPv6 NAT is loaded. fw3 builds the IPv6 nat chains at the next '/etc/init.d/firewall reload'. NAT rules are 'config nat' sections in /etc/config/firewall with option family 'ipv6' (see the feed's README, NAT66)."
+fi
+exit 0

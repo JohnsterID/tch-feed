@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# opkg leaves directories behind; remove the include's and the licence directory, and /usr/share/licenses if no
+# other package uses it.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+rmdir /usr/lib/kmod-ipt-nat6 2>/dev/null
+rmdir /usr/share/licenses/kmod-ipt-nat6 /usr/share/licenses 2>/dev/null
+exit 0

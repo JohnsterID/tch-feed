@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Refuse before anything is unpacked unless the stock odhcpd and its init script are the 20.3.c files. On an upgrade
+# the old package's odhcpd may be bound over /usr/sbin/odhcpd; the stock copy under /rom is checked in any case.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+STOCK_BIN=2a6e80190f332f0c074584a8f7d1f9de35d6a254c4efae14fe5cae27b0dd32a5
+STOCK_INIT=71bb102004b83237111717ce7f8fdfce6fec0c863e31825d6bbd8a0db145df99
+ROM=${ODHCPD_UPGRADE_ROM:-/rom}
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+no() { echo "odhcpd-upgrade: $*; not installing" >&2; exit 1; }
+[ "$(sha /etc/init.d/odhcpd)" = "$STOCK_INIT" ] || no "/etc/init.d/odhcpd is not the stock 20.3.c init script"
+[ "$(sha "$ROM/usr/sbin/odhcpd")" = "$STOCK_BIN" ] || no "$ROM/usr/sbin/odhcpd is not the stock 20.3.c odhcpd"
+if grep -q ' /usr/sbin/odhcpd ' "${ODHCPD_UPGRADE_PROC:-/proc}/mounts" 2>/dev/null; then
+	[ "$1" = upgrade ] || no "/usr/sbin/odhcpd is already a mount point (another experiment?)"
+else
+	[ "$(sha /usr/sbin/odhcpd)" = "$STOCK_BIN" ] || no "/usr/sbin/odhcpd is not the stock 20.3.c odhcpd"
+fi
+exit 0

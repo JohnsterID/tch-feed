@@ -1,0 +1,21 @@
+Package: dropbear-upgrade
+Version: 2026.12.13-1
+Architecture: arm_cortex-a9
+Depends: dropbear (= 2019.78-4), kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2 + packages/dropbear-upgrade/patches
+SourceDateEpoch: 1797120000
+License: MIT AND BSD-2-Clause AND BSD-3-Clause AND Unlicense AND GPL-2.0-only AND GPL-3.0-or-later
+LicenseFiles: LICENSE
+Section: net
+Priority: optional
+Description: dropbear 2026.95 (SSH server and client) in place of the stock 2019.78, reversibly.
+ Seven years of upstream fixes, among them the published ones a 2019 server lacks, and current
+ cryptography (post-quantum key exchange, Ed25519, ChaCha20-Poly1305 and AES-CTR; SHA-1 is gone).
+ Keeps the stock init script, /etc/config/dropbear, the host keys and /etc/dropbear/authorized_keys.
+ ssh, scp, dbclient and dropbearkey change with it. Static, and bind-mounted over
+ /usr/sbin/dropbear, so the firmware's files are never written: removal (or a reboot with the
+ package disabled) brings back the stock binary. A start that isn't confirmed healthy within about
+ 6.5 minutes (a key exchange with every listener) is reverted, and so is one that procd stops
+ respawning later; a crash reboot within an hour of the bind counts too. After a failed attempt the
+ stock dropbear is kept.

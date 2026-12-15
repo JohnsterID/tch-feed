@@ -1,0 +1,19 @@
+Package: kmod-bonding-bcm
+Version: 2026.12.14-1
+Architecture: arm_cortex-a9
+Depends: kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://download.iopsys.eu/iopsys/opensdk/bcmopen-SPHINX-dfc76b792313df765ce7462954899e673cd86d27.tar.gz (kernel/linux-4.1/drivers/net/bonding), patches/0001 to 0003
+SourceDateEpoch: 1797206400
+License: GPL-2.0-only AND GPL-3.0-or-later
+LicenseFiles: COPYING
+Section: kernel
+Priority: optional
+Description: Linux bonding 3.7.1 with Broadcom's kernel-bonding hooks for the stock 20.3.c kernel (4.1.52).
+ The stock kernel has no bonding driver. This is drivers/net/bonding from Broadcom's public BSP 5.02L.07p1, built
+ out of tree with CONFIG_BCM_KERNEL_BONDING (flow-cache blog_link, bcmFun hooks) against the stock kernel ABI, plus
+ three patches: with lacp_rate fast, an 802.3ad port that lost its partner keeps sending LACPDUs every second
+ instead of every 30 s, so it rejoins within seconds after an LACP outage; 802.1AX independent control (module
+ parameter coupled_control=0, a backport of mainline's option), so a member stops transmitting as soon as the
+ partner stops collecting on it; and a transmit array update that mainline has. Nothing is loaded at install; the
+ lag package loads it.

@@ -1,0 +1,28 @@
+# /etc/config/lag (package lag). One bond; members are SF2 LAN ports (eth0..eth3) of the bridge.
+config global 'global'
+	option enabled '0'
+	# runner_bond 1 adds the rdpa bond object and blog channel grouping; 0 = SF2 trunk only
+	option runner_bond '0'
+	# track 1: a member is in the SF2 trunk only while bonding transmits on it (802.3ad DISTRIBUTING, carrier,
+	# active-backup's active slave); 0: every member always
+	option track '1'
+	# SF2 trunk hash while the glue owns the trunk: -1 keep, 0 DA+SA, 1 DA, 2 SA
+	option hash '-1'
+
+config bond 'bond0'
+	option bridge 'br-lan'
+	# 802.3ad | balance-xor | active-backup | balance-rr (tlb/alb/broadcast are refused by the glue)
+	# Only 802.3ad and balance-xor keep routed flows out of bond0 (and bond0.<vid>) in the flow cache/Runner; in
+	# active-backup and balance-rr bonding.ko drops the Blog on transmit, so they run in the Linux stack
+	option mode '802.3ad'
+	option lacp_rate 'fast'
+	# 802.3ad only. 0: independent control, a member stops transmitting as soon as the partner reports that it no
+	# longer collects on that link (and goes on receiving); 1: coupled control, the Linux default, which keeps
+	# transmitting into such a link until the partner's information times out (3 s or more). Use 1 for a partner
+	# that never sets the Collecting bit; keep lacp_rate fast with 0
+	option coupled_control '0'
+	option xmit_hash_policy 'layer3+4'
+	option miimon '100'
+	# active-backup only: option primary 'eth1'
+	list member 'eth1'
+	list member 'eth2'

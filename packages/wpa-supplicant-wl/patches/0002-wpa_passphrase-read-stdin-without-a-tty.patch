@@ -1,0 +1,21 @@
+SPDX-License-Identifier: BSD-3-Clause
+
+wpa_passphrase: read the passphrase from a pipe (a service script has no terminal)
+
+diff -ru a/wpa_supplicant/wpa_passphrase.c b/wpa_supplicant/wpa_passphrase.c
+--- a/wpa_supplicant/wpa_passphrase.c
++++ b/wpa_supplicant/wpa_passphrase.c
+@@ -36,10 +36,9 @@
+ 		bool ctrl_echo;
+ 
+ 		fprintf(stderr, "# reading passphrase from stdin\n");
+-		if (tcgetattr(STDIN_FILENO, &term) < 0) {
+-			perror("tcgetattr");
+-			return 1;
+-		}
++		/* stdin may be a pipe (a service script): no echo to turn off */
++		if (tcgetattr(STDIN_FILENO, &term) < 0)
++			term.c_lflag = 0;
+ 		ctrl_echo = term.c_lflag & ECHO;
+ 		term.c_lflag &= ~ECHO;
+ 		if (ctrl_echo && tcsetattr(STDIN_FILENO, TCSANOW, &term) < 0) {

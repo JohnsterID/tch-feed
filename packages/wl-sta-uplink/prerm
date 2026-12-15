@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: stop and disable the service (its teardown unloads the module) and remove network.wlsta and its wan
+# zone entry. If the module can't be unloaded the removal is refused, with the service's files still there to try
+# again. An upgrade stops the service only; the new postinst starts it again if it is enabled.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+if [ "$1" = upgrade ]; then
+	/etc/init.d/wl-sta-uplink stop >/dev/null 2>&1
+	exit 0
+fi
+/usr/lib/wl-sta-uplink/uplink.sh remove >/dev/null 2>&1
+/usr/lib/wl-sta-uplink/run.sh teardown >/dev/null 2>&1
+if grep -q '^wl_sta ' /proc/modules 2>/dev/null; then
+	echo "wl-sta-uplink: wl_sta is still loaded (logread | grep wl-sta-uplink says why); not removed. Try again, or reboot first" >&2
+	exit 1
+fi
+exit 0

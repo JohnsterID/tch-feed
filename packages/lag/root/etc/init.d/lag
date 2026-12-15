@@ -1,0 +1,194 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# /etc/init.d/lag (package lag) - LAN link aggregation on the stock DJA0230/DJA0231: bond0 over SF2
+# LAN ports, in the LAN bridge, with bonding.ko (kmod-bonding-bcm) and enet_bond_glue.ko (kmod-enet-bond-glue),
+# which drives the SF2 trunk, port isolation and optionally the Runner bond object. The steps were verified on a
+# DJA0231 (MR21.1; 10/11/26 Oct, 1 Nov 2026): delif the members, take them admin-down, enslave, then 'brctl addif'
+# bond0 (the ioctl path, so the BCM bridge notifier fires and the glue rewrites port isolation), then flush the
+# flow cache.
+#
+# Boot guard: a glue oops panics the router (panic_on_oops=1, panic=3) and would loop on every boot. 'start' writes
+# /etc/lag.attempt (a token of this start) before loading anything; the timer it starts removes the file 120 s later
+# only if it still holds that token, and a clean 'stop' removes it. A file still there at boot means the previous
+# start crashed: 'boot' turns it into /etc/lag.failed, which every later 'start' honours (a clean reboot, a manual
+# start, a restart or a package upgrade included) until 'lag clear_guard' removes it.
+# A start that fails after the modules are loaded (an enslave or the bridge add) undoes itself with 'stop', which
+# restores every member the start touched (the list is kept in /var/run/lag.members).
+# No netifd proto exists for bonding on stock: br-lan keeps its UCI members, and /etc/hotplug.d/iface/05-lag puts
+# bond0 back after netifd rebuilds the bridge ('network restart').
+# Member hand-over: netifd claimed each member when it built br-lan at boot. The first GUI LAN save after boot
+# restarts lan; netifd then releases that claim, which takes the port admin-down (a bond slave: carrier lost ~3 s,
+# LACP rejoin), and its re-add fails, so later saves leave it alone (DJA0231, 1 Nov 2026, ip monitor trace).
+# 'start' therefore defers each member in netifd (stock ubus network.device set_state defer, netifd 2020-03-26)
+# before enslaving it, and 'stop' undefers it, so netifd adds it back to the bridge and owns it again.
+# Optional add-on lag-linkwatch (its own package): when /etc/init.d/lag-linkwatch exists, 'start' starts it once bond0
+# is up, and 'stop' stops it and waits for its exit before releasing any member.
+START=99
+STOP=10
+EXTRA_COMMANDS="boot_ok clear_guard status"
+EXTRA_HELP="	status	bond0, the SF2 trunk registers and the glue's counters
+	clear_guard	allow starts again after a start that did not complete (removes /etc/lag.failed)"
+GUARD=/etc/lag.attempt
+LATCH=/etc/lag.failed
+LINKWATCH=/etc/init.d/lag-linkwatch
+STATE=/var/run/lag.members
+MODS=/lib/modules/4.1.52
+# the bcm_enet.ko builds whose layout the glue knows: a32522fc (stock MR21.1) and 25956f1f (MR22.1, the same code);
+# the glue's own gates are the second line
+BCM_ENET_SHA256="a32522fc7b45763cbc6c9a83b81c6467dbadcfa2f1709f858d572e50206dff7d 25956f1f6c0ed6198689ab03c27acd2e9ef0f795d27bce78ff71a9c00cbb44c1"
+SYSNET=/sys/class/net
+CCPARAM=/sys/module/bonding/parameters/coupled_control
+
+log() { logger -t lag "$*"; echo "lag: $*" >&2; }
+nd_defer() { ubus call network.device set_state "{\"name\":\"$1\",\"defer\":$2}" >/dev/null 2>&1; }
+loaded() { grep -q "^$1 " /proc/modules; }
+
+boot() {
+	if [ -e "$GUARD" ]; then
+		mv -f "$GUARD" "$LATCH"; sync
+		log "previous start did not complete ($GUARD present at boot)"
+	fi
+	start
+}
+
+unload() {
+	loaded enet_bond_glue && { rmmod enet_bond_glue || log "rmmod enet_bond_glue failed"; }
+	loaded bonding && [ -z "$(cat $SYSNET/bonding_masters 2>/dev/null)" ] && { rmmod bonding || log "rmmod bonding failed"; }
+}
+
+start() {
+	. /lib/functions.sh
+	config_load lag
+	config_get_bool en global enabled 0
+	[ "$en" = 1 ] || return 0
+	if [ -e "$LATCH" ]; then
+		log "LAG stays off after a start that did not complete ($LATCH); '/etc/init.d/lag clear_guard' allows it again"
+		return 1
+	fi
+	[ -e $SYSNET/bond0 ] && { log "bond0 already exists; not starting"; return 0; }
+	config_get rb global runner_bond 0
+	config_get tr global track 1
+	config_get hs global hash -1
+	config_get mode bond0 mode 802.3ad
+	config_get rate bond0 lacp_rate fast
+	config_get cc bond0 coupled_control 0
+	config_get hp bond0 xmit_hash_policy layer3+4
+	config_get mi bond0 miimon 100
+	config_get br bond0 bridge br-lan
+	config_get prim bond0 primary ''
+	config_get members bond0 member
+	case "$rb$tr" in 00|01|10|11) ;; *) log "runner_bond and track must be 0 or 1"; return 1 ;; esac
+	case "$hs" in -1|0|1|2) ;; *) log "hash must be -1, 0, 1 or 2"; return 1 ;; esac
+	case "$mode" in 802.3ad|balance-xor|active-backup|balance-rr) ;;
+	*) log "mode $mode is not supported (802.3ad, balance-xor, active-backup, balance-rr)"; return 1 ;; esac
+	case "$rate" in fast|slow) ;; *) log "lacp_rate must be fast or slow"; return 1 ;; esac
+	case "$cc" in 0|1) ;; *) log "coupled_control must be 0 or 1"; return 1 ;; esac
+	case "$mi" in ''|*[!0-9]*) log "miimon must be a number"; return 1 ;; esac
+	[ -d "$SYSNET/$br/bridge" ] || { log "bridge $br missing"; return 1; }
+	n=0
+	for m in $members; do
+		case "$m" in eth[0-3]) ;; *) log "member $m is not an SF2 LAN port (eth0..eth3)"; return 1 ;; esac
+		[ -d "$SYSNET/$m" ] || { log "member $m missing"; return 1; }
+		[ -e "$SYSNET/$br/brif/$m" ] || { log "member $m is not a port of $br"; return 1; }
+		n=$((n + 1))
+	done
+	[ "$n" -ge 2 ] || { log "bond0 needs at least two members"; return 1; }
+	s=$(sha256sum $MODS/bcm_enet.ko 2>/dev/null | cut -d' ' -f1)
+	case " $BCM_ENET_SHA256 " in *" ${s:-none} "*) ;; *) log "bcm_enet.ko ${s:-missing} is not a supported build (a32522fc, 25956f1f); not starting"; return 1 ;; esac
+	loaded enet_bond_glue && { log "enet_bond_glue already loaded; not starting"; return 1; }
+
+	tok="$(date +%s).$$"
+	echo "$tok" >"$GUARD"; sync
+	# 802.3ad mux machine, a load-time parameter of bonding.ko: 0 = independent control (a member stops transmitting
+	# as soon as the partner stops collecting on it), 1 = coupled control. A bonding.ko that is already loaded (a
+	# bond made by hand keeps it loaded) keeps the value it was loaded with.
+	loaded bonding || insmod $MODS/bonding.ko max_bonds=0 coupled_control="$cc" || { rm -f "$GUARD"; log "insmod bonding failed"; return 1; }
+	if [ "$mode" = 802.3ad ]; then
+		case "$(cat $CCPARAM 2>/dev/null)" in
+		Y) [ "$cc" = 1 ] || log "bonding.ko is loaded with coupled_control=1; bond0 uses coupled control" ;;
+		N) [ "$cc" = 0 ] || log "bonding.ko is loaded with coupled_control=0; bond0 uses independent control" ;;
+		*) [ "$cc" = 1 ] || log "this bonding.ko has no coupled_control parameter; bond0 uses coupled control" ;;
+		esac
+		[ "$cc$rate" != 0slow ] || log "lacp_rate slow with coupled_control 0: a lost LACPDU can delay a member by up to 30 s"
+	fi
+	if ! insmod $MODS/enet_bond_glue.ko runner_bond="$rb" track="$tr" hash="$hs"; then
+		unload; rm -f "$GUARD"; log "insmod enet_bond_glue failed (gates refused? see dmesg)"; return 1
+	fi
+	echo "$members" >"$STATE"
+	fail=0
+	echo +bond0 >$SYSNET/bonding_masters || { log "bond0 not created"; stop; return 1; }
+	echo "$mode" >$SYSNET/bond0/bonding/mode
+	[ "$mode" = 802.3ad ] && echo "$rate" >$SYSNET/bond0/bonding/lacp_rate
+	case "$mode" in 802.3ad|balance-xor) echo "$hp" >$SYSNET/bond0/bonding/xmit_hash_policy ;; esac
+	echo "$mi" >$SYSNET/bond0/bonding/miimon
+	for m in $members; do
+		nd_defer "$m" true || log "netifd did not defer $m (a GUI LAN save will take it down once)"
+		brctl delif "$br" "$m" 2>/dev/null
+		ifconfig "$m" down
+		echo "+$m" >$SYSNET/bond0/bonding/slaves || { log "enslave $m failed"; fail=1; break; }
+	done
+	[ "$fail" = 0 ] && [ -n "$prim" ] && [ "$mode" = active-backup ] && echo "$prim" >$SYSNET/bond0/bonding/primary
+	[ "$fail" = 0 ] && ifconfig bond0 up
+	[ "$fail" = 0 ] && { brctl addif "$br" bond0 || { log "brctl addif $br bond0 failed"; fail=1; }; }
+	if [ "$fail" != 0 ]; then
+		log "start failed; undoing it"
+		stop
+		return 1
+	fi
+	fcctl flush >/dev/null 2>&1
+	log "bond0 up: $mode over $members in $br (runner_bond=$rb track=$tr hash=$hs coupled_control=$(case "$(cat $CCPARAM 2>/dev/null)" in N) echo 0 ;; *) echo 1 ;; esac))"
+	[ -x "$LINKWATCH" ] && { "$LINKWATCH" start || log "lag-linkwatch did not start"; }
+	( sleep 120; /etc/init.d/lag boot_ok "$tok" ) </dev/null >/dev/null 2>&1 &
+}
+
+# with a token (the timer of a start): only that start's guard; without (by hand): any guard
+boot_ok() {
+	[ -e "$GUARD" ] || return 0
+	[ -z "$1" ] || [ "$(cat "$GUARD" 2>/dev/null)" = "$1" ] || return 0
+	rm -f "$GUARD"; sync; logger -t lag "start completed; boot guard cleared"
+	return 0
+}
+clear_guard() { rm -f "$GUARD" "$LATCH"; sync; }
+
+stop() {
+	. /lib/functions.sh
+	config_load lag
+	config_get br bond0 bridge br-lan
+	# the members to restore: those the start touched, and any slave (a bond made before /var/run/lag.members)
+	ms=$(cat "$STATE" 2>/dev/null)
+	# the add-on reports up, at its exit, any member whose loss it reported: let it finish before the members go
+	[ -x "$LINKWATCH" ] && { "$LINKWATCH" stop_wait || log "lag-linkwatch did not stop in time"; }
+	if [ -e $SYSNET/bond0 ]; then
+		brctl delif "$br" bond0 2>/dev/null
+		for m in $(cat $SYSNET/bond0/bonding/slaves 2>/dev/null); do
+			echo "-$m" >$SYSNET/bond0/bonding/slaves
+			case " $ms " in *" $m "*) ;; *) ms="$ms $m" ;; esac
+		done
+		ifconfig bond0 down
+		echo -bond0 >$SYSNET/bonding_masters
+	fi
+	if [ -n "$ms" ]; then
+		for m in $ms; do
+			nd_defer "$m" false
+			ifconfig "$m" up
+			[ -e "$SYSNET/$br/brif/$m" ] || brctl addif "$br" "$m" || log "brctl addif $br $m failed"
+		done
+		fcctl flush >/dev/null 2>&1
+		log "bond0 removed; members back in $br"
+	fi
+	rm -f "$STATE"
+	unload
+	rm -f "$GUARD"
+}
+
+status() {
+	if [ -r /proc/net/bonding/bond0 ]; then cat /proc/net/bonding/bond0; else echo "no bond0"; fi
+	echo "SF2 trunk ctl $(ethswctl -c regaccess -v 0x3200 -l 1 -n 1 2>/dev/null | awk '/Data:/{print $NF}')" \
+		"grp0 $(ethswctl -c regaccess -v 0x3210 -l 2 -n 1 2>/dev/null | awk '/Data:/{print $NF}')"
+	loaded enet_bond_glue && echo "glue: dist_changes $(cat /sys/module/enet_bond_glue/parameters/dist_changes)" \
+		"runner_bond $(cat /sys/module/enet_bond_glue/parameters/runner_bond) track $(cat /sys/module/enet_bond_glue/parameters/track)"
+	[ -x "$LINKWATCH" ] && echo "lag-linkwatch: $("$LINKWATCH" alive && echo running || echo "not running (dmesg | grep linkwatch)")"
+	[ -e "$GUARD" ] && echo "boot guard: $GUARD present"
+	[ -e "$LATCH" ] && echo "LAG off: $LATCH present (a start did not complete; '/etc/init.d/lag clear_guard')"
+	return 0
+}

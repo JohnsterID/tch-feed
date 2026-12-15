@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: the secret and the runtime state go too. opkg keeps a changed /etc/config/wl-sta-uplink (conffile).
+[ "$1" = upgrade ] && exit 0
+R=$IPKG_INSTROOT
+rm -rf "$R/etc/wl-sta-uplink"
+# the new default config opkg left beside a changed one at an upgrade
+rm -f "$R/etc/config/wl-sta-uplink-opkg"
+rmdir "$R/usr/lib/wl-sta-uplink" "$R/usr/share/doc/wl-sta-uplink" "$R/usr/share/licenses/wl-sta-uplink" \
+	"$R/usr/share/licenses" 2>/dev/null
+[ -n "$R" ] || { rm -rf /var/run/wl-sta-uplink; logger -t wl-sta-uplink "uninstalled"; }
+exit 0

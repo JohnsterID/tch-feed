@@ -1,0 +1,90 @@
+Fix-up for woziwrt map-agent 9999998 (ours, 17 Nov 2026): Client Association Control mode 0x00 (Block) acts only
+on the listed STAs that are not associated to the target BSS. EasyMesh 6.1 section 11.6: for a STA that is on the
+BSS the agent sends Error Code 0x01 and "is not expected to perform any other action"; only modes 0x02 and 0x03
+disassociate. 9999998 blocked every listed STA (and upstream did so whenever at least one was not on the BSS), which
+on this platform also removes the STA: the stock hostapd's deny list disconnects. 9999998's wifi_ubus.c hunk stays.
+Apply after 09-map-agent-9999998.
+
+--- a/src/assoc_ctrl.c
++++ b/src/assoc_ctrl.c
+@@ -764,6 +764,10 @@
+ 	struct sta_error_response sta_resp[MAX_STA];
+ 	int offset = 0;
+ 	uint8_t sta_list[ASSOC_CTRL_MAX_STA][6];
++	/* tch-feed patch (assoc control block skips associated): what gets blocked */
++	uint8_t blk_list[ASSOC_CTRL_MAX_STA][6];
++	uint8_t (*blk)[6] = sta_list;
++	uint32_t num_blk = 0;
+ 	uint16_t validity_period = 0;
+ 	int ret = 0;
+ 	int i;
+@@ -779,6 +783,7 @@
+ 		memcpy(sta_list[i], &p[offset], 6);
+ 		offset += 6;
+ 	}
++	num_blk = data->num_sta;
+ 
+ 	ap = agent_get_ap(a, data->bssid);
+ 	if (!ap) {
+@@ -815,7 +820,18 @@
+ 		/* Block - check for an Error Scenario:
+ 		 * Send an error TLV in case STA is already associated
+ 		 * with the BSSID for which the 'Block' mode is being set.
++		 *
++		 * tch-feed patch (assoc control block skips associated): 11.6
++		 * says of those STAs "the Multi-AP Agent is not expected to
++		 * perform any other action related to those associated STAs
++		 * except sending the Error Code TLVs in the 1905 Ack
++		 * message"; a controller that wants one off the BSS sends a
++		 * Client Steering Request, or mode 0x02/0x03. Only the listed
++		 * STAs that are not on this BSS are blocked. A block on a STA
++		 * that is on the BSS would also remove it on platforms whose
++		 * deny list disconnects (the stock hostapd here does).
+ 		 */
++		num_blk = 0;
+ 		for (i = 0; i < data->num_sta; i++) {
+ 			struct netif_ap *s_ap = agent_get_ap_with_sta(a, sta_list[i]);
+ 
+@@ -828,25 +844,18 @@
+ 				memcpy(sta_resp[num_err].sta_mac, sta_list[i], 6);
+ 				sta_resp[num_err].response = 0x01;
+ 				num_err++;
++				continue;
+ 			}
++			memcpy(blk_list[num_blk++], sta_list[i], 6);
+ 		}
++		blk = blk_list;
+ 
+-		if (num_err == data->num_sta) {
+-			/* Every STA in the request is on this BSS - which is
+-			 * exactly the "push them off it" case, not a reason to
+-			 * abort. 11.6 asks for an Error Code TLV per STA and
+-			 * that is already built above; it rides out with the
+-			 * ACK either way.
+-			 *
+-			 * Returning here left the block unapplied, so a
+-			 * controller telling an agent to move a client away
+-			 * with mode 0 got an ACK and nothing else. Measured
+-			 * 2026-09-03: the client was back on the same BSS 17 s
+-			 * into a 300 s block, while mode 2 on the same BSSID
+-			 * reached hostapd DENY_ACL. That is also why the
+-			 * built-in steering never uses mode 0 (steer.c:232).
++		if (!num_blk) {
++			/* All STAs are already associated with the BSSID:
++			 * nothing to block, the ACK carries the Error Codes
+ 			 */
+-			agnt_warn(LOG_STEER, "All STAs already associated with given BSSID - blocking anyway\n");
++			agnt_warn(LOG_STEER, "All STAs already associated with given BSSID!\n");
++			goto send_ack;
+ 		}
+ 		/* no break - checkpatch ignore */
+ 	case ASSOC_CTRL_TIMED_BLOCK: /* Timed Block */
+@@ -861,7 +870,7 @@
+ 	case ASSOC_CTRL_INDEF_BLOCK: /* Indefinite Block */
+ 		/* Add STA to blocking list for block/timed block/indef block */
+ 		WARN_ON(assoc_ctrl_block_sta(a, ap, validity_period, data->control,
+-					data->num_sta, sta_list));
++					num_blk, blk));
+ 		break;
+ 	case ASSOC_CTRL_UNBLOCK: /* Client Unblocking */
+ 		/* Rem STA from blocking list and stop the restrict timer */

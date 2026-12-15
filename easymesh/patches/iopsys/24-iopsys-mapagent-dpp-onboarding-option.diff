@@ -1,0 +1,61 @@
+IOPSYS map-agent (apply after iopsys-mapagent-assoc-allowance-admin-change.diff, in the order of
+easymesh/patches/series). Ours. Written 24 Nov 2026.
+- Built with EASYMESH_VERSION > 2 and USE_LIBDPP, map-agent sets DPP Onboarding supported in its Profile-2 AP
+  Capability TLV (agent_gen_profile2_ap_cap()) unconditionally, and sends that TLV at profile 2 and above. On a
+  20.3.c router without an event tee in the stock hostapd it can't do what the bit claims for a Wi-Fi Enrollee: the
+  Enrollee's DPP action frames never reach map-agent, and the stock hostapd's GAS server answers its configuration
+  request with status 59 before map-agent's relayed response. IOPSYS map-controller does not read the bit; another
+  controller may act on it.
+- New agent option dpp_onboarding: '0' leaves the bit out; absent or '1' claims it as before. easymesh-agent's init
+  writes '1' only when the running hostapd has an event tee with the DPP GAS filter.
+--- a/map-agent/src/agent_tlv.c
++++ b/map-agent/src/agent_tlv.c
+@@ -340,7 +340,8 @@
+ 	data->caps |= PRIORITIZATION_SUPPORTED;
+ 	data->caps |= TRAFFIC_SEPARATION_SUPPORTED;
+ #ifdef USE_LIBDPP
+-	data->caps |= DPP_ONBOARDING_SUPPORTED;
++	if (a->cfg.dpp_onboarding)	/* tch-feed patch (dpp onboarding option) */
++		data->caps |= DPP_ONBOARDING_SUPPORTED;
+ #endif /* USE_LIBDPP */
+ #else
+ 	data->unit = STATS_UNIT_BYTE;
+--- a/map-agent/src/config.c
++++ b/map-agent/src/config.c
+@@ -2372,6 +2372,7 @@
+ 		A_PHYSICAL_MLD,
+ #endif
+ 		A_ASSOC_CTRL_FILE,
++		A_DPP_ONBOARDING,	/* tch-feed patch (dpp onboarding option) */
+ 		NUM_POLICIES
+ 	};
+ 	const struct uci_parse_option opts[] = {
+@@ -2419,6 +2420,7 @@
+ 		[A_PHYSICAL_MLD] = { .name = "physical_mld", .type = UCI_TYPE_STRING },
+ #endif
+ 		[A_ASSOC_CTRL_FILE] = { .name = "assoc_ctrl_file", .type = UCI_TYPE_STRING },
++		[A_DPP_ONBOARDING] = { .name = "dpp_onboarding", .type = UCI_TYPE_STRING },
+ 	};
+ 	struct uci_option *tb[NUM_POLICIES];
+ 	int prefix_idx = 0;
+@@ -2445,6 +2447,10 @@
+ 	else
+ 		a->map_profile = DEFAULT_MULTIAP_PROFILE;
+ 
++	/* tch-feed patch (dpp onboarding option): '0' leaves DPP Onboarding out of the Profile-2 AP Capability TLV,
++	 * for a platform that can't relay an Enrollee's DPP frames over Wi-Fi; absent or '1' claims it, as before */
++	a->dpp_onboarding = !tb[A_DPP_ONBOARDING] || atoi(tb[A_DPP_ONBOARDING]->v.string) == 1;
++
+ 	if (tb[A_BRCM_SETUP])
+ 		a->brcm_setup = atoi(tb[A_BRCM_SETUP]->v.string);
+ 
+--- a/map-agent/src/config.h
++++ b/map-agent/src/config.h
+@@ -287,6 +287,7 @@
+ #endif
+ 
+ 	uint8_t map_profile;
++	bool dpp_onboarding;	/* tch-feed patch (dpp onboarding option): claim DPP onboarding (default 1) */
+ 	bool brcm_setup;
+ 	bool configured;
+ 	bool dyn_cntlr_sync;

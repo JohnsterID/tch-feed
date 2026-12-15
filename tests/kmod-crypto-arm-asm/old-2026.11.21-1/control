@@ -1,0 +1,19 @@
+Package: kmod-crypto-arm-asm
+Version: 2026.11.21-1
+Architecture: arm_cortex-a9
+Depends: kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://download.iopsys.eu/iopsys/opensdk/bcmopen-SPHINX-dfc76b792313df765ce7462954899e673cd86d27.tar.gz (kernel/linux-4.1/arch/arm/crypto/aes-armv4.S, aes_glue.c, aes_glue.h, sha1-armv4-large.S, sha1_glue.c, sha1.h, sha256-core.S_shipped (from sha256-armv4.pl), sha256_glue.c, sha256_glue.h), unpatched
+SourceDateEpoch: 1795219200
+License: GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later
+LicenseFiles: COPYING
+Section: kernel
+Priority: optional
+Description: ARM assembler AES, SHA-1 and SHA-256 for the stock 20.3.c kernel (4.1.52).
+ The stock kernel has only the generic C AES and SHA code. These three modules (aes-arm, sha1-arm, sha256-arm)
+ are the kernel's own scalar ARM assembler from Broadcom's public BSP 5.02L.07p1 (Andy Polyakov's code from
+ the OpenSSL project; no NEON glue), built against the stock kernel ABI. They register above the generic code,
+ so IPsec SAs set up afterwards use them: on a DJA0231, forwarded ESP for one tunnel, Mbit/s each way, AES-GCM
+ 28/27 -> 33/31 and AES-CBC+HMAC-SHA1 37/35 -> 45/41; with kmod-crypto-pcrypt GCM 71/47 -> 81/51 and CBC+SHA1
+ 80/55 -> 94/58. Loaded now and at boot (/etc/modules.d/09-crypto-arm-asm); if kmod-crypto-pcrypt has instances,
+ they are created again over them.

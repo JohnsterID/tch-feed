@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:37:15 +1100
+Subject: [PATCH 18/33] odhcpd: use clock_gettime() so that it builds where
+ time_t has 64 bits
+
+---
+ src/odhcpd.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/odhcpd.c b/src/odhcpd.c
+index 4b8e589..26094b1 100644
+--- a/src/odhcpd.c
++++ b/src/odhcpd.c
+@@ -440,7 +440,7 @@ int odhcpd_urandom(void *data, size_t len)
+ time_t odhcpd_time(void)
+ {
+ 	struct timespec ts;
+-	syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts);
++	clock_gettime(CLOCK_MONOTONIC, &ts);
+ 	return ts.tv_sec;
+ }
+ 
+-- 
+2.43.0
+

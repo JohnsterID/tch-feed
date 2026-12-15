@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# procd's command for /etc/init.d/ipsec, and (with "reap") its service_stopped step.
+# starter supervises only a charon it started itself: when starter dies or is killed (procd's SIGKILL after
+# term_timeout included), its charon keeps running, and every later starter logs "charon is already running" and
+# leaves it unsupervised, so no restart would replace it. A starter started outside procd (`ipsec start`, or
+# `ipsec restart` racing procd's respawn) makes procd's own starter exit at once ("starter is already running").
+# So, at every start, respawn and stop: wait (up to 15 s) for a starter that is still stopping; end one that is
+# still there after that (it is not procd's current instance: that is this process, or procd has stopped it); then
+# end a charon that no starter supervises (SIGTERM: charon deletes its SAs and policies; SIGKILL after 10 s) and
+# drop the stale files. Without "reap", exec starter in the foreground.
+wait_gone() {   # NAME SECONDS
+	i=0
+	while pidof "$1" > /dev/null && [ $i -lt "$2" ]; do sleep 1; i=$((i+1)); done
+	! pidof "$1" > /dev/null
+}
+end_all() {     # NAME: SIGTERM, 10 s, SIGKILL
+	for p in $(pidof "$1"); do
+		logger -t strongswan-static "ending $1 $p, which procd does not supervise"
+		kill -TERM "$p"
+	done
+	wait_gone "$1" 10 || for p in $(pidof "$1"); do kill -KILL "$p"; done
+}
+wait_gone starter 15 || end_all starter
+wait_gone starter 3
+if ! pidof starter > /dev/null; then
+	pidof charon > /dev/null && end_all charon
+	rm -f /var/run/charon.pid /var/run/charon.ctl /var/run/starter.charon.pid
+fi
+[ "${1:-}" = reap ] && exit 0
+mkdir -p /var/run
+exec /usr/lib/ipsec/starter --daemon charon --nofork

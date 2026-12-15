@@ -1,0 +1,63 @@
+# easymesh-agent: IOPSYS map-agent + ieee1905d (+ optionally mapcontroller) on this router, over
+# wifimngr-tch and the Homeware /lib/wifi/multiap. Needs the stock EasyMesh off (multiap.agent.enabled '0' and
+# multiap.controller.enabled '0', set through the GUI). Templates: /etc/easymesh-agent/.
+config easymesh-agent 'main'
+	option enabled '0'
+	# 1 = also run the IOPSYS controller here (it onboards this agent and any other agents on the AL bridge)
+	option controller '1'
+	# EasyMesh profile the agent and the controller claim; keep 2 until DPP onboarding and 1905 security exist
+	option profile '2'
+	# AL MAC of the IOPSYS AL entity; empty = multiap.controller.macaddress
+	option almac ''
+	# bridge ieee1905d and map-agent use for 1905 (its ports are the AL interfaces)
+	option al_bridge 'br-lan'
+	# controller fronthaul credentials sent to the agents in M2 (both bands). Empty ssid / key_file = this router's
+	# own per band (wl0 for 2.4 GHz, wl1 for 5 GHz), so the M2 apply changes nothing on this router.
+	option ssid ''
+	option key_file ''
+	# 0 quiet, 1 daemons verbose (-vvv), 2 also ieee1905d -dd, 3 also mapagent -vvvv (to syslog through procd)
+	option debug '0'
+	# tmpfs directory for mapagent.log and mapcontroller.log instead of syslog (debugging; empty = syslog)
+	option logdir ''
+	# backhaul STA run by wlclient (its ifname, e.g. wlc1): wifimngr-tch serves wifi.bsta.<ifname> and the agent
+	# gets a bsta section; empty = none. Band/device: 5/wl1 or 2/wl0
+	option bsta ''
+	option bsta_band '5'
+	option bsta_device 'wl1'
+	# DPP Enrollee chirp for that bSTA (a map-agent dpp_chirp section, only with bsta set): the channel number(s) it
+	# sends Presence Announcements on, space separated or as a list; empty = no chirp. The bSTA can listen only on
+	# its radio's current channel, so give wl1's (or wl0's) own channel
+	option dpp_chirp_channel ''
+	# Device Inventory (profile 3 AP Capability Report): 1 = send this router's serial number (env.var.serial, as the
+	# stock agent's WSC M1 does) to the controller; 0 = send an empty serial. The software version always goes
+	option send_serial '1'
+	# EasyMesh R2 traffic separation on a wired backhaul (EXPERIMENTAL).
+	# 0 = map-agent's `ts` actions are only logged (as before). 1 = applied by /usr/lib/easymesh-agent/ts.sh through
+	# apply-rollback: switch VLANs in the GUI's model (bcmsw_ext), ethB.<VID> + bridge ts_<VID> per secondary VID,
+	# BSSes moved into it. Refused while the GUI's own VLANs are on. Pre-TS files are restored when TS ends.
+	option ts_wired '0'
+	# the LAN port(s) of the Ethernet backhaul (eth0..eth3), space separated; the agent doesn't say which port it is.
+	# On a satellite the first one is the uplink
+	option ts_backhaul_ports ''
+	# auto (gateway when controller is 1), gateway (routes: static ts_<VID>, DHCP, firewall zone) or satellite (bridges only)
+	option ts_role 'auto'
+	# 1 = tag the primary VID on the backhaul port too; 0 = untagged, as IOPSYS's traffic_separation does
+	option ts_primary_tagged '0'
+	# gateway addresses: <ts_gw_net>.<VID mod 256>.1/24 (refused when it overlaps another interface)
+	option ts_gw_net '10.0'
+	# apply-rollback dead-man window (30..900 s); auto = confirm when the AL bridge is up (and ts_check_ip answers,
+	# when set), manual = leave it for '/usr/lib/easymesh-agent/ts.sh confirm'
+	option ts_timeout '300'
+	option ts_confirm 'auto'
+	option ts_check_ip ''
+	# seconds of quiet before an apply (map-agent sends create/keep/reload/isolate_ap in a burst)
+	option ts_settle '5'
+	# traffic separation over a Wi-Fi (4-address) backhaul (EXPERIMENTAL; needs ts_wired 1).
+	# 1 = each secondary VID gets an 802.1Q sub-interface of every
+	# 4-address link (tdR_B_NvV for a downstream wdsR_B_N, tu<bsta>vV for the uplink) in bridge ts_<VID>; the primary
+	# stays untagged on the link in the AL bridge; map-agent's isolate_wds_* calls become EM_TS rules. ts_backhaul_ports
+	# may then be empty (no switch VLANs). Peers must take the primary untagged (Homeware nodes running this; not a
+	# spec Profile-2 peer, which tags it)
+	option ts_wifi '0'
+	# this node's Wi-Fi uplink bSTA netdev(s); empty = main.bsta
+	option ts_wifi_uplink ''

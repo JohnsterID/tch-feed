@@ -1,0 +1,21 @@
+Package: kmod-wl-sta
+Version: 2026.12.14-1
+Architecture: arm_cortex-a9
+Depends: kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: packages/kmod-wl-sta/src
+SourceDateEpoch: 1797206400
+License: GPL-2.0-only
+Section: kernel
+Priority: optional
+Description: Wi-Fi client support for the DJA0230's AP-only 2.4 GHz wl.ko; loaded by wl-sta-uplink only.
+ A GPL kernel module that adds the Wi-Fi client (station) join that the stock 2.4 GHz wl.ko (7.14.170.43) of a
+ DJA0230 on 20.3.c MR21.1 does not have. It takes the stock driver's functions by name and changes no file of the
+ firmware. The install refuses any wl.ko but the one it is matched to (sha256 8068bdd8...) and loads nothing:
+ wl-sta-uplink loads it for one access point (WPA2 with PMF, or WPA3-SAE) and carries unicast data through wlsta0;
+ everything is undone when the module is unloaded, and a plain insmod is inert (arm=0). Group-addressed frames
+ (broadcast and multicast) from the joined access point are not received while the radio also serves your own
+ 2.4 GHz network, because the radio decrypts them with your network's group key, which the module never reads: the
+ uplink uses static addressing. tx_rate= sends the data frames at a legacy rate, with the radio's own retries at
+ lower rates (tx_fallback); while the access point acknowledges nothing, one data frame per 250 ms goes out
+ (tx_hold); the counters are in /sys/module/wl_sta/parameters. The module also carries a radio-free self-test (sim=).

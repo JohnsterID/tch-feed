@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 JohnsterID (changes to wireguard-linux-compat, which is GPL-2.0-only)
+# wireguard-linux-compat 1.0.20220627 (18fbcd6): define the fallthrough pseudo-keyword for Linux 4.1.
+# compat/siphash (built on kernels without siphash, such as 4.1) uses it; it arrived in Linux 5.4/5.7.
+# Without this the module does not compile on the stock 20.3.c kernel. No code change: __fallthrough__ is a
+# warning attribute only.
+--- a/src/compat/compat.h
++++ b/src/compat/compat.h
+@@ -1199,4 +1199,17 @@
+ #define from_timer(var, callback_timer, timer_fieldname) container_of((struct timer_list *)callback_timer, typeof(*var), timer_fieldname)
+ #endif
+ 
++
++#ifndef fallthrough
++/* The fallthrough pseudo-keyword arrived in Linux 5.4/5.7; compat/siphash uses it on kernels without siphash. */
++#if defined(__has_attribute)
++#if __has_attribute(__fallthrough__)
++#define fallthrough __attribute__((__fallthrough__))
++#endif
++#endif
++#ifndef fallthrough
++#define fallthrough do {} while (0) /* fallthrough */
++#endif
++#endif
++
+ #endif /* _WG_COMPAT_H */

@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:37:34 +1100
+Subject: [PATCH 20/33] odhcpd: read the DNS search domain from
+ /etc/resolv.conf
+
+musl's res_init() does not fill _res.dnsrch, so router advertisements and DHCP replies went out without it.
+---
+ src/dhcpv4.c |  5 +++--
+ src/dhcpv6.c |  5 +++--
+ src/odhcpd.c | 26 ++++++++++++++++++++++++++
+ src/odhcpd.h |  1 +
+ src/router.c |  5 +++--
+ 5 files changed, 36 insertions(+), 6 deletions(-)
+
+diff --git a/src/dhcpv4.c b/src/dhcpv4.c
+index 51236d2..f48f1c4 100644
+--- a/src/dhcpv4.c
++++ b/src/dhcpv4.c
+@@ -805,12 +805,13 @@ static void handle_dhcpv4(void *addr, void *data, size_t len,
+ 		dhcpv4_put(&reply, &cookie, DHCPV4_OPT_MTU, 2, &mtu);
+ 	}
+ 
++	char search_name[256];
+ 	if (iface->search && iface->search_len <= 255)
+ 		dhcpv4_put(&reply, &cookie, DHCPV4_OPT_SEARCH_DOMAIN,
+ 				iface->search_len, iface->search);
+-	else if (!res_init() && _res.dnsrch[0] && _res.dnsrch[0][0]) {
++	else if (odhcpd_get_search_domain(search_name, sizeof(search_name))) {
+ 		uint8_t search_buf[256];
+-		int len = dn_comp(_res.dnsrch[0], search_buf,
++		int len = dn_comp(search_name, search_buf,
+ 						sizeof(search_buf), NULL, NULL);
+ 		if (len > 0)
+ 			dhcpv4_put(&reply, &cookie, DHCPV4_OPT_SEARCH_DOMAIN,
+diff --git a/src/dhcpv6.c b/src/dhcpv6.c
+index bfd86c2..598a2ef 100644
+--- a/src/dhcpv6.c
++++ b/src/dhcpv6.c
+@@ -335,10 +335,11 @@ static void handle_client_request(void *addr, void *data, size_t len,
+ 
+ 	/* DNS Search options */
+ 	uint8_t search_buf[256], *search_domain = iface->search;
++	char search_name[256];
+ 	size_t search_len = iface->search_len;
+ 
+-	if (!search_domain && !res_init() && _res.dnsrch[0] && _res.dnsrch[0][0]) {
+-		int len = dn_comp(_res.dnsrch[0], search_buf,
++	if (!search_domain && odhcpd_get_search_domain(search_name, sizeof(search_name))) {
++		int len = dn_comp(search_name, search_buf,
+ 				sizeof(search_buf), NULL, NULL);
+ 		if (len > 0) {
+ 			search_domain = search_buf;
+diff --git a/src/odhcpd.c b/src/odhcpd.c
+index 26094b1..f55aaa5 100644
+--- a/src/odhcpd.c
++++ b/src/odhcpd.c
+@@ -437,6 +437,32 @@ int odhcpd_urandom(void *data, size_t len)
+ }
+ 
+ 
++/*
++ * The first search domain of /etc/resolv.conf (the last "search" or "domain" line counts, as in res_init()).
++ * musl's res_init() does nothing, so _res.dnsrch stays empty there.
++ */
++bool odhcpd_get_search_domain(char *name, size_t len)
++{
++	char line[512];
++	FILE *fp = fopen("/etc/resolv.conf", "re");
++
++	name[0] = '\0';
++	if (!fp)
++		return false;
++
++	while (fgets(line, sizeof(line), fp)) {
++		char *save, *key = strtok_r(line, " \t\r\n", &save);
++		char *value = key ? strtok_r(NULL, " \t\r\n", &save) : NULL;
++
++		if (value && (!strcmp(key, "search") || !strcmp(key, "domain")) && strlen(value) < len)
++			strcpy(name, value);
++	}
++
++	fclose(fp);
++
++	return name[0] != '\0';
++}
++
+ time_t odhcpd_time(void)
+ {
+ 	struct timespec ts;
+diff --git a/src/odhcpd.h b/src/odhcpd.h
+index 072a148..694d228 100644
+--- a/src/odhcpd.h
++++ b/src/odhcpd.h
+@@ -350,6 +350,7 @@ int odhcpd_get_interface_config(const char *ifname, const char *what);
+ int odhcpd_get_mac(const struct interface *iface, uint8_t mac[6]);
+ struct interface* odhcpd_get_interface_by_index(int ifindex);
+ int odhcpd_urandom(void *data, size_t len);
++bool odhcpd_get_search_domain(char *name, size_t len);
+ 
+ void odhcpd_run(void);
+ time_t odhcpd_time(void);
+diff --git a/src/router.c b/src/router.c
+index 295bdfb..b03c893 100644
+--- a/src/router.c
++++ b/src/router.c
+@@ -608,6 +608,7 @@ static int send_router_advert(struct interface *iface, const struct in6_addr *fr
+ 		size_t dns_cnt = 0, search_len = iface->search_len;
+ 		uint8_t *search_domain = iface->search;
+ 		uint8_t search_buf[256];
++		char search_name[256];
+ 
+ 		/* DNS Recursive DNS */
+ 		if (iface->dns_cnt > 0) {
+@@ -630,8 +631,8 @@ static int send_router_advert(struct interface *iface, const struct in6_addr *fr
+ 		}
+ 
+ 		/* DNS Search options */
+-		if (!search_domain && !res_init() && _res.dnsrch[0] && _res.dnsrch[0][0]) {
+-			int len = dn_comp(_res.dnsrch[0], search_buf,
++		if (!search_domain && odhcpd_get_search_domain(search_name, sizeof(search_name))) {
++			int len = dn_comp(search_name, search_buf,
+ 					sizeof(search_buf), NULL, NULL);
+ 			if (len > 0) {
+ 				search_domain = search_buf;
+-- 
+2.43.0
+

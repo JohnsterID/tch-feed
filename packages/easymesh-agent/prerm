@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stops the stack. opkg also runs this on an upgrade ("upgrade <new version>"): the boot link then stays as the user
+# left it, and a stack that was running (its run directory exists) is started again by the new postinst.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+if [ "$1" = upgrade ]; then
+	[ -d /var/run/easymesh-agent ] && : > /var/run/easymesh-agent.restart
+	/etc/init.d/easymesh-agent stop
+	exit 0
+fi
+/etc/init.d/easymesh-agent stop
+/etc/init.d/easymesh-agent disable
+exit 0

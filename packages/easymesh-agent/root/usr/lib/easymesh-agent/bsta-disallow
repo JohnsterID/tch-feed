@@ -1,0 +1,187 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# bsta-disallow (easymesh-agent): run the controller's Profile-1/2 bSTA disallowed setting (map-agent's
+# disallow_bsta_profile) on the stock backhaul BSSes of a radio whose dongle can (radio-caps "RADIO bsta_disallow
+# 1": the .116 4366c0 of dongle-sae-fw). The firmware takes
+# it as `map_profile 2` plus `map` bit 5 (0x20, Profile-1 bSTA disallowed) and/or bit 6 (0x40, Profile-2) beside
+# the Backhaul-BSS bit 1; both iovars need the radio down. The stock hostapd writes `map` (bits 0-1 only) at every
+# BSS bring-up, so a restart, a reload or a GUI change clears the bits: this script puts them back.
+#
+#   sync    one pass: compare each listed BSS with what it wants; a BSS that has differed for SETTLE passes in a
+#           row (hostapd's own bring-up has finished: its down/up per BSS, hostapd_running present) gets one
+#           radio bounce for all such BSSes of its radio (down, map_profile, map, up), at most one per GAP s per
+#           radio, and none before the apply's hold time; a value that doesn't read back counts as a failure, and
+#           after FAILS failures that BSS is left alone until its wanted setting changes. A BSS no longer listed
+#           gets the bits removed and its earlier map_profile back (only what this script set is undone).
+#   watch   sync every POLL s (the procd instance of /etc/init.d/easymesh-agent)
+#   clear   undo everything this script set at once (the init's service_stopped), then forget it
+#
+# Input $RUN/bsta-disallow (multiap-tch-apply.lua, the agent's wireless_reload): "hold UPTIME" (no bounce before
+# then: the Transformer apply that may reload hostapd is still pending) and "IFNAME RADIO MASK" lines, MASK 1
+# Profile-1, 2 Profile-2, 3 both. State $RUN/bsta-disallow.state: "IFNAME RADIO PROFILE_BEFORE MASK SEEN FAILS".
+# The dfs160-guard lock (/var/run/dfs160-guard/lock) is taken around a bounce when that guard is installed, so
+# the two never flip the radio at the same time. Environment (test overrides): EASYMESH_RUN, EASYMESH_WLCTL,
+# BSTA_DISALLOW_{VRUN,POLL,SETTLE,GAP,FAILS,LOCK_WAIT,UPTIME}. Device-side POSIX sh for the stock BusyBox ash.
+RUN=${EASYMESH_RUN:-/var/run/easymesh-agent}
+WLCTL=${EASYMESH_WLCTL:-/usr/bin/wlctl}
+VRUN=${BSTA_DISALLOW_VRUN:-/var/run}
+POLL=${BSTA_DISALLOW_POLL:-5}
+SETTLE=${BSTA_DISALLOW_SETTLE:-2}
+GAP=${BSTA_DISALLOW_GAP:-20}
+FAILS=${BSTA_DISALLOW_FAILS:-2}
+LOCK_WAIT=${BSTA_DISALLOW_LOCK_WAIT:-10}
+UPTIME=${BSTA_DISALLOW_UPTIME:-/proc/uptime}
+WANT=$RUN/bsta-disallow
+ST=$RUN/bsta-disallow.state
+
+log() { logger -t bsta-disallow "$*"; }
+now() { cut -d. -f1 "$UPTIME"; }
+W() { "$WLCTL" "$@" 2> /dev/null < /dev/null; }
+
+# `wl map` prints "0x22:  Backhaul-BSS" (or "0x0:"); `wl map_profile` a decimal. Empty when the read fails.
+rd_map() { W -i "$1" map | sed -n '1s/^\(0x[0-9a-fA-F]*\).*/\1/p'; }
+rd_prof() { W -i "$1" map_profile | sed -n '1s/^\([0-9][0-9]*\).*/\1/p'; }
+hex() { printf '0x%x' "$1"; }
+bits() { echo $(( ($1 & 1 ? 0x20 : 0) | ($1 & 2 ? 0x40 : 0) )); }
+pname() { case "$1" in 1) echo "Profile-1" ;; 2) echo "Profile-2" ;; 3) echo "Profile-1 and Profile-2" ;; *) echo "no" ;; esac; }
+valid_if() { case "$1" in wl[0-9] | wl[0-9]_[0-9] | wl[0-9]_[0-9][0-9]) return 0 ;; esac; return 1; }
+
+hold_until() { sed -n 's/^hold \([0-9][0-9]*\)$/\1/p' "$WANT" 2> /dev/null | head -1; }
+want_lines() { [ -f "$WANT" ] && grep -E '^wl[0-9][_0-9]* wl[0-9] [0-3]$' "$WANT"; }
+st_get() { [ -f "$ST" ] && awk -v i="$1" '$1 == i' "$ST"; }
+
+# the stock hostapd is up and not mid-(re)start (its init writes hostapd_running once every BSS is up)
+hostapd_ready() { [ -f "$VRUN/hostapd.pid" ] && [ -f "$VRUN/hostapd_running" ]; }
+
+lock_take() {
+	[ -d "$VRUN/dfs160-guard" ] || return 0
+	n=0
+	while ! mkdir "$VRUN/dfs160-guard/lock" 2> /dev/null; do
+		p=$(cat "$VRUN/dfs160-guard/lock/pid" 2> /dev/null)
+		if [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null; then rm -rf "$VRUN/dfs160-guard/lock"; continue; fi
+		n=$((n + 1)); [ $n -gt "$LOCK_WAIT" ] && return 1
+		sleep 1
+	done
+	echo $$ > "$VRUN/dfs160-guard/lock/pid"
+	echo "bsta-disallow" > "$VRUN/dfs160-guard/lock/what"
+	LOCKED=1
+}
+lock_drop() { [ "${LOCKED:-0}" = 1 ] && rm -rf "$VRUN/dfs160-guard/lock"; LOCKED=0; }
+
+# bounce RADIO with "IFNAME MAP PROFILE" lines in $TODO; one line per BSS to $DONE: "IFNAME ok|fail"
+bounce() {
+	r=$1
+	lock_take || { log "$r: the dfs160-guard lock is held; next pass"; return 1; }
+	W -i "$r" down
+	echo "$TODO" | while read -r i m p; do
+		[ -n "$i" ] || continue
+		[ "$(rd_prof "$i")" = "$p" ] || W -i "$i" map_profile "$p"
+		W -i "$i" map "$m"
+	done
+	W -i "$r" up
+	lock_drop
+	now > "$RUN/bsta-disallow.bounce.$r"
+	return 0
+}
+
+# one pass; $1 = clear: undo all at once
+sync_pass() {
+	mode=${1:-sync}
+	t=$(now)
+	hold=$(hold_until); hold=${hold:-0}
+	new=$RUN/bsta-disallow.state.new
+	: > "$new"
+	# every BSS listed or remembered, with its wanted mask (0 = undo what this script set)
+	{ [ "$mode" = clear ] || want_lines; [ -f "$ST" ] && awk '{ print $1, $2, 0 }' "$ST"; } |
+		awk '!seen[$1]++' > "$RUN/bsta-disallow.work"
+	radios=$(awk '{ print $2 }' "$RUN/bsta-disallow.work" | sort -u)
+	for r in $radios; do
+		TODO=
+		acts=
+		while read -r i rr mask; do
+			{ [ "$rr" = "$r" ] && valid_if "$i"; } || continue
+			s=$(st_get "$i")
+			p0=$(echo "$s" | awk '{ print $3 }'); smask=$(echo "$s" | awk '{ print $4 }')
+			seen=$(echo "$s" | awk '{ print $5 }'); fails=$(echo "$s" | awk '{ print $6 }')
+			seen=${seen:-0}; fails=${fails:-0}
+			[ -n "$smask" ] && [ "$smask" != "$mask" ] && { seen=0; fails=0; }	# a new setting: try again
+			m=$(rd_map "$i"); p=$(rd_prof "$i")
+			if [ -z "$m" ] || [ -z "$p" ]; then
+				[ -n "$s" ] && echo "$s" >> "$new"
+				[ "$mask" != 0 ] && [ -z "$s" ] && log "$i: map/map_profile unreadable; $(pname "$mask") bSTA disallowed not set"
+				continue
+			fi
+			[ -n "$p0" ] || p0=$p
+			if [ "$mask" != 0 ] && [ $((m & 2)) = 0 ]; then
+				# the firmware refuses bits 5/6 without the Backhaul-BSS bit (hostapd sets it from UCI backhaul)
+				[ "$seen" = 0 ] && log "$i: not a backhaul BSS (map $m); $(pname "$mask") bSTA disallowed not set"
+				echo "$i $r $p0 $mask 1 $fails" >> "$new"
+				continue
+			fi
+			wm=$(( (m & ~0x60) | $(bits "$mask") ))
+			if [ "$mask" != 0 ]; then wp=$p; [ "$p" -ge 2 ] || wp=2; else wp=$p0; fi
+			if [ $((m)) = "$wm" ] && [ "$p" = "$wp" ]; then
+				[ "$mask" != 0 ] && echo "$i $r $p0 $mask 0 0" >> "$new"
+				continue
+			fi
+			seen=$((seen + 1))
+			if [ "$fails" -ge "$FAILS" ] && [ "$mode" != clear ]; then
+				[ "$fails" = "$FAILS" ] && log "$i: gave up after $fails tries (map $m map_profile $p; wanted $(hex $wm) $wp)"
+				echo "$i $r $p0 $mask $seen $((fails + 1))" >> "$new"
+				continue
+			fi
+			echo "$i $r $p0 $mask $seen $fails" >> "$new"
+			if [ "$mode" = clear ] || { [ "$seen" -ge "$SETTLE" ] && [ "$t" -ge "$hold" ] && hostapd_ready; }; then
+				TODO="$TODO$i $(hex $wm) $wp
+"
+				acts="$acts $i"
+			fi
+		done < "$RUN/bsta-disallow.work"
+		[ -n "$TODO" ] || continue
+		[ "$(W -i "$r" isup)" = 1 ] || { log "$r: radio down; not bounced"; continue; }
+		last=$(cat "$RUN/bsta-disallow.bounce.$r" 2> /dev/null); last=${last:-0}
+		if [ "$mode" != clear ] && [ "$last" -gt 0 ] && [ $((t - last)) -lt "$GAP" ]; then
+			continue
+		fi
+		bounce "$r" || continue
+		# read back: what the firmware kept
+		echo "$TODO" | while read -r i wm wp; do
+			[ -n "$i" ] || continue
+			m=$(rd_map "$i"); p=$(rd_prof "$i")
+			l=$(awk -v i="$i" '$1 == i' "$new")
+			# shellcheck disable=SC2086 # the state line's fields
+			set -- $l
+			if [ $((${m:-0})) = $((wm)) ] && [ "$p" = "$wp" ]; then
+				log "$i: map $m map_profile $p ($(pname "$4") bSTA disallowed) after a $r down/up"
+				if [ "$4" = 0 ]; then
+					awk -v i="$i" '$1 != i' "$new" > "$new.t" && mv "$new.t" "$new"
+				else
+					awk -v i="$i" '$1 == i { $5 = 0; $6 = 0 } { print }' "$new" > "$new.t" && mv "$new.t" "$new"
+				fi
+			else
+				log "$i: set map $wm map_profile $wp, read back map ${m:-?} map_profile ${p:-?}"
+				awk -v i="$i" '$1 == i { $6 = $6 + 1 } { print }' "$new" > "$new.t" && mv "$new.t" "$new"
+			fi
+		done
+	done
+	if [ "$mode" = clear ]; then rm -f "$ST" "$new"; else mv "$new" "$ST"; fi
+	rm -f "$RUN/bsta-disallow.work"
+	[ -s "$ST" ] || rm -f "$ST"
+}
+
+case "${1:-}" in
+sync) sync_pass sync ;;
+clear) [ -f "$ST" ] && sync_pass clear; rm -f "$RUN"/bsta-disallow.bounce.* ;;
+watch)
+	# a stop (SIGTERM) takes effect between passes, so the radio is never left down mid-bounce
+	stop=
+	trap 'stop=1' TERM INT
+	while [ -z "$stop" ]; do
+		sync_pass sync
+		[ -n "$stop" ] || sleep "$POLL"
+	done
+	;;
+*) echo "usage: $0 sync|watch|clear" >&2; exit 2 ;;
+esac
+exit 0

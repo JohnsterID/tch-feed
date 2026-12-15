@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Refuse before anything is unpacked unless the stock libraries are the 20.3.c 1.1.1g-2 files the pair was checked
+# against (MR21.1 or DJA0231 MR22.1). On an upgrade the old package's pair may be bound; /rom is checked then.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+STOCK_SSL=739f13b2cfff7d4b43cd33d16d2d99eec35fb5ef2d165903203de934ca85576b
+STOCK_CRYPTO_MR21=811844e58805a391363e178998c42fc63e3208a2a2856d0c6cf7134a5c0879aa
+STOCK_CRYPTO_MR22=88c3bf1360b7584c1c4452269fd311cfed25094fd993b8e381164e78158b76cf
+ROM=${OSSLU_ROM:-/rom}
+MOUNTS=${OSSLU_PROC:-/proc}/mounts
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+no() { echo "libopenssl1.1-upgrade: $*; not installing" >&2; exit 1; }
+d=/usr/lib
+if grep -q -e ' /usr/lib/libssl.so.1.1 ' -e ' /usr/lib/libcrypto.so.1.1 ' "$MOUNTS" 2>/dev/null; then
+	[ "$1" = upgrade ] || no "/usr/lib/libssl.so.1.1 or libcrypto.so.1.1 is already a mount point (another experiment?)"
+	d=$ROM/usr/lib
+fi
+[ "$(sha $d/libssl.so.1.1)" = "$STOCK_SSL" ] || no "$d/libssl.so.1.1 is not the stock 20.3.c 1.1.1g-2 file"
+case "$(sha $d/libcrypto.so.1.1)" in
+	"$STOCK_CRYPTO_MR21"|"$STOCK_CRYPTO_MR22") ;;
+	*) no "$d/libcrypto.so.1.1 is not the stock 20.3.c 1.1.1g-2 file" ;;
+esac
+exit 0

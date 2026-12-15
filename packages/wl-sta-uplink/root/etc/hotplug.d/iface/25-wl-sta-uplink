@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# /etc/hotplug.d/iface/25-wl-sta-uplink -- sourced by hotplug-call for netifd interface events: move established
+# flows off the Wi-Fi uplink at failback (/usr/lib/wl-sta-uplink/flows.sh), and bring network.wlsta back up after
+# a netifd restart (its loopback ifup comes first; a `network restart` leaves the auto 0 interface down while the
+# service still holds the link).
+case "$ACTION" in
+	ifup|ifdown) [ -x /usr/lib/wl-sta-uplink/flows.sh ] && /usr/lib/wl-sta-uplink/flows.sh "$ACTION" "$INTERFACE" "$DEVICE" ;;
+esac
+if [ "$ACTION" = ifup ] && [ "$INTERFACE" = loopback ] && [ -e /var/run/wl-sta-uplink/ifup ]; then
+	wlsu_pid=$(cat /var/run/wl-sta-uplink/run.pid 2>/dev/null)
+	[ -n "$wlsu_pid" ] && grep -q wl-sta-uplink "/proc/$wlsu_pid/cmdline" 2>/dev/null &&
+		ubus call network.interface.wlsta up >/dev/null 2>&1 && logger -t wl-sta-uplink "network.wlsta up again (netifd restarted)"
+	unset wlsu_pid
+fi

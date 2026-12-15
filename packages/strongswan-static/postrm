@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# opkg leaves directories behind: remove the empty /etc/ipsec.d directories (certificates and keys stay; rmdir
+# leaves a symlink such as the IPsec extra's cacerts alone), the licence directory, and /usr/share/licenses and
+# /usr/lib/ipsec and /usr/lib/strongswan-static if no other package uses them.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+# the new defaults opkg put next to edited conffiles on an upgrade (NAME-opkg) belong to no package
+for f in /etc/ipsec.conf /etc/ipsec.secrets /etc/strongswan.conf /etc/strongswan.d/*.conf /etc/strongswan.d/charon/*.conf; do
+  rm -f "$f-opkg"
+done
+for d in aacerts acerts cacerts certs crls ocspcerts private reqs; do
+  rmdir "/etc/ipsec.d/$d" 2>/dev/null
+done
+rmdir /etc/ipsec.d /etc/strongswan.d/charon /etc/strongswan.d /usr/lib/ipsec /usr/lib/strongswan-static 2>/dev/null
+rmdir /usr/share/licenses/strongswan-static /usr/share/licenses 2>/dev/null
+exit 0

@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: unbind and restart the stock dropbear, and drop the boot hook. Upgrade: unbind only (dropbear keeps
+# running from the old file); the new package's postinst binds the new program and restarts dropbear once.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+if [ "$1" = upgrade ]; then
+	/etc/init.d/dropbear-upgrade unbind
+	exit 0
+fi
+/etc/init.d/dropbear-upgrade unbind restart ||
+	echo "dropbear-upgrade: could not unmount /usr/sbin/dropbear; the running dropbear keeps its binary until dropbear restarts or the router reboots" >&2
+/etc/init.d/dropbear-upgrade disable
+exit 0

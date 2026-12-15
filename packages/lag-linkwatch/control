@@ -1,0 +1,16 @@
+Package: lag-linkwatch
+Version: 2026.11.20-1
+Architecture: arm_cortex-a9
+Depends: lag (>= 2026.11.20-3)
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: packages/lag-linkwatch
+SourceDateEpoch: 1795132800
+License: GPL-3.0-or-later AND MIT
+Section: net
+Priority: optional
+Description: Early link-loss report for the LAN link aggregation members (opt-in add-on to lag).
+ The stock Ethernet driver learns of a lost link from swmdk's once-a-second PHY scan, so a bond member keeps
+ transmitting into a dead link for up to a second. /usr/sbin/lag-linkwatch polls each member's PHY every 20 ms and
+ tells the driver at once, the same way swmdk does; link up is left to swmdk. A loss it reported that swmdk never
+ saw is undone (also when it stops). /etc/init.d/lag starts it once bond0 is up and stops it before it releases the
+ members. Installing the package is the opt-in; remove it to go back.

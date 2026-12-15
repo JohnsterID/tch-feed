@@ -1,0 +1,266 @@
+IOPSYS map-agent and ieee1905 (055ca033; apply after iopsys-mapagent-tunneled.diff, in the order of
+easymesh/patches/series). Ours. Written 1 Nov 2026.
+- map-agent agent_map.c handle_bss_config_extended_request(): a stand-alone BSS Configuration Extended Request
+  (0x804C) wrote the agent's view (hidden from the BSS Advanced Configuration TLV, owe for a pending "invalid") but
+  armed no reload, so the change waited for the next M2. agent_process_bss_advanced_config() and
+  agent_process_rsn_parameters_config() now return the number of BSSes they changed, and the handler arms the M2
+  path's reload (AGENT_RECONFIG_REASON_AP_AUTOCONF, RELOAD_TIMEOUT) only when that number is not 0; a request
+  that repeats the current settings arms nothing. The M2 and AP MLD paths ignore the count (unchanged).
+- map-agent agent_tlv.c agent_build_rsne(): the RSN IE of the BSS Configuration Extended Report takes MFPC/MFPR from
+  the BSS's ieee80211w in the agent's wireless view (0 none, 1 MFPC, 2 MFPC + MFPR, absent 0); sae and owe keep
+  MFPC + MFPR, sae-mixed at least MFPC; the Group Management Cipher (BIP-CMAC-128) whenever MFPC is set. Before,
+  MFPC was set for the SAE modes only, so a psk2 BSS with PMF capable was reported without it.
+- ieee1905 extensions/map cmduchecker.c (AP Metrics Response) and tlv_checker.c: TLVs 6-8 of the R6 policy
+  (Associated Wi-Fi 6 STA Status Report 0xB0, Affiliated AP Metrics 0xE5, Affiliated STA Metrics 0xE4) are
+  validated; the checker stopped at index 5, and the two Affiliated validators were TODO stubs that accepted any
+  length. Affiliated AP/STA Metrics need their fixed 42/26 octets (struct tlv_affiliated_{ap,sta}_metrics; trailing
+  reserved octets allowed). map-controller (which runs this checker) has no consumer for them yet.
+--- a/map-agent/src/agent_map.c
++++ b/map-agent/src/agent_map.c
+@@ -2481,16 +2481,20 @@
+ #endif
+ 
+ #if (EASYMESH_VERSION >= 6)
+-static void agent_process_bss_advanced_config(struct agent *a,
++/* tch-feed patch (bss config ext reload): returns the number of BSSes whose hidden flag changed, so a stand-alone BSS
++ * Configuration Extended Request can arm the reload that applies it (the M2 path arms one anyway)
++ */
++static int agent_process_bss_advanced_config(struct agent *a,
+ 		const uint8_t *data, uint16_t len)
+ {
+ 	const uint8_t *p = data;
+ 	const uint8_t *end = data + len;
+ 	uint8_t num_radio;
++	int changed = 0;
+ 	int r;
+ 
+ 	if (p >= end)
+-		return;
++		return 0;
+ 
+ 	num_radio = *p++;
+ 
+@@ -2532,6 +2536,10 @@
+ 				continue;
+ 			}
+ 
++			if (ap->cfg->hidden !=
++			    !(bss_entry->flags & BSS_ADV_CONFIG_SSID_ADVERTISEMENT))
++				changed++;
++
+ 			ap->cfg->hidden =
+ 				!(bss_entry->flags & BSS_ADV_CONFIG_SSID_ADVERTISEMENT);
+ 
+@@ -2548,19 +2556,23 @@
+ 				 ap->cfg->hidden);
+ 		}
+ 	}
++
++	return changed;
+ }
+ 
+-static void agent_process_rsn_parameters_config(struct agent *a,
++/* tch-feed patch (bss config ext reload): returns the number of BSSes whose encryption it changed */
++static int agent_process_rsn_parameters_config(struct agent *a,
+ 						const uint8_t *data,
+ 						uint16_t len)
+ {
+ 	const uint8_t *p = data;
+ 	const uint8_t *end = data + len;
+ 	uint8_t num_radio;
++	int changed = 0;
+ 	int r;
+ 
+ 	if (p >= end)
+-		return;
++		return 0;
+ 
+ 	num_radio = *p++;
+ 
+@@ -2628,6 +2640,7 @@
+ 							 "%s: BSS index %u on radio " MACFMT
+ 							 " set encryption=owe (RSN IE len=%u)\n",
+ 							 __func__, bss_index, MAC2STR(ruid), ielen);
++						changed++;
+ 					}
+ 				}
+ 			}
+@@ -2640,6 +2653,8 @@
+ 
+ 		p += 16;	/* rsvd2[16] */
+ 	}
++
++	return changed;
+ }
+ #endif
+ 
+@@ -6852,6 +6867,7 @@
+ 	struct cmdu_buff *resp;
+ 	bool include_bss_adv = false;
+ 	bool include_rsn = false;
++	int changed = 0;
+ 	int ret;
+ 
+ 	if (memcmp(cmdu->origin, a->cntlr_almac, 6)) {
+@@ -6870,19 +6886,30 @@
+ 	send_1905_acknowledge(a, cmdu->origin, cmdu_get_mid(cmdu), NULL, 0);
+ 
+ 	if (tv[BSS_CFG_EXT_REQ_RSN_PARAMS_CONFIG_IDX][0]) {
+-		agent_process_rsn_parameters_config(a,
++		changed += agent_process_rsn_parameters_config(a,
+ 			tv[BSS_CFG_EXT_REQ_RSN_PARAMS_CONFIG_IDX][0]->data,
+ 			tlv_length(tv[BSS_CFG_EXT_REQ_RSN_PARAMS_CONFIG_IDX][0]));
+ 		include_rsn = true;
+ 	}
+ 
+ 	if (tv[BSS_CFG_EXT_REQ_BSS_ADVANCED_CONFIG_IDX][0]) {
+-		agent_process_bss_advanced_config(a,
++		changed += agent_process_bss_advanced_config(a,
+ 			tv[BSS_CFG_EXT_REQ_BSS_ADVANCED_CONFIG_IDX][0]->data,
+ 			tlv_length(tv[BSS_CFG_EXT_REQ_BSS_ADVANCED_CONFIG_IDX][0]));
+ 		include_bss_adv = true;
+ 	}
+ 
++	/* tch-feed patch (bss config ext reload): a stand-alone Extended Request
++	 * only wrote the agent's view, so a hidden change waited for the next
++	 * M2. Arm the reload the M2 path uses, only when a BSS changed.
++	 */
++	if (changed > 0) {
++		agnt_dbg(LOG_APCFG, "%s: %d BSS setting(s) changed, reload in %d s\n",
++			 __func__, changed, RELOAD_TIMEOUT);
++		a->reconfig_reason |= AGENT_RECONFIG_REASON_AP_AUTOCONF;
++		timer_set(&a->reload_scheduler, RELOAD_TIMEOUT * 1000);
++	}
++
+ 	resp = agent_gen_bss_config_extended_report(a, cmdu->origin,
+ 						    cmdu_get_mid(cmdu),
+ 						    include_rsn,
+--- a/map-agent/src/agent_tlv.c
++++ b/map-agent/src/agent_tlv.c
+@@ -5057,7 +5057,12 @@
+ 	return 0;
+ }
+ 
+-static size_t agent_build_rsne(const char *enc, uint8_t *buf)
++/* tch-feed patch (rsn mfp from ieee80211w): RSN capabilities follow the BSS's
++ * ieee80211w (0 none, 1 MFPC, 2 MFPC + MFPR); SAE and OWE keep the MFP they
++ * require (sae, owe: MFPR; sae-mixed: at least MFPC). Before, MFPC was set for
++ * SAE modes only, so a psk2 BSS with PMF capable was reported without it.
++ */
++static size_t agent_build_rsne(const char *enc, int ieee80211w, uint8_t *buf)
+ {
+ 	static const uint8_t oui[3] = { 0x00, 0x0f, 0xac };	/* RSN OUI */
+ 	uint16_t rsn_caps = 0, auth;
+@@ -5069,6 +5074,11 @@
+ 	if (!enc || enc[0] == '\0')
+ 		return 0;
+ 
++	if (ieee80211w == 2)
++		rsn_caps = 0x00c0;	/* MFPC | MFPR */
++	else if (ieee80211w == 1)
++		rsn_caps = 0x0080;	/* MFPC */
++
+ 	auth = get_encryption(enc);
+ 
+ 	if (auth == 0 || (auth & WPS_AUTH_OPEN)) /* open / none / unrecognized */
+@@ -5076,16 +5086,13 @@
+ 
+ 	if (auth & WPS_AUTH_INVALID) {	/* OWE */
+ 		akms[num_akm++] = 0x12;	/* OWE */
+-		mfp = true;
+ 		rsn_caps = 0x00c0;	/* MFPC | MFPR */
+ 	} else if ((auth & WPS_AUTH_SAE) && (auth & WPS_AUTH_WPA2PSK)) {	/* sae-mixed */
+ 		akms[num_akm++] = 0x08;	/* SAE */
+ 		akms[num_akm++] = 0x02;	/* PSK */
+-		mfp = true;
+-		rsn_caps = 0x0080;	/* MFPC (capable, not required) */
++		rsn_caps |= 0x0080;	/* MFPC (capable, not required) */
+ 	} else if (auth & WPS_AUTH_SAE) {	/* sae */
+ 		akms[num_akm++] = 0x08;	/* SAE */
+-		mfp = true;
+ 		rsn_caps = 0x00c0;	/* MFPC | MFPR */
+ 	} else if (auth & (WPS_AUTH_WPAPSK | WPS_AUTH_WPA2PSK)) {	/* psk / psk2 / psk-mixed */
+ 		akms[num_akm++] = 0x02;	/* PSK */
+@@ -5095,6 +5102,8 @@
+ 		return 0;
+ 	}
+ 
++	mfp = !!(rsn_caps & 0x0080);	/* the group management cipher with MFPC */
++
+ 	buf[len++] = 0x30;		/* Element ID: RSNE */
+ 	buf[len++] = 0;			/* Length, filled in below */
+ 
+@@ -5166,13 +5175,21 @@
+ 		t->data[offset++] = 0;
+ 
+ 		list_for_each_entry(ap, &re->aplist, list) {
++			char pmf[4] = {0};
+ 			uint8_t rsne[64];
++			int ieee80211w = 0;
+ 			size_t ielen;
+ 
+ 			if (!ap->bss.enabled || !ap->cfg)
+ 				continue;
+ 
+-			ielen = agent_build_rsne(ap->cfg->encryption, rsne);
++			/* the BSS's PMF from the agent's wireless view (absent: 0) */
++			if (!wifi_get_section_option("wireless", "wifi-iface", "ifname",
++						     ap->ifname, "ieee80211w", pmf,
++						     sizeof(pmf)))
++				ieee80211w = atoi(pmf);
++
++			ielen = agent_build_rsne(ap->cfg->encryption, ieee80211w, rsne);
+ 			if (!ielen)
+ 				continue;
+ 
+--- a/ieee1905/src/extensions/map/cmduchecker.c
++++ b/ieee1905/src/extensions/map/cmduchecker.c
+@@ -486,6 +486,23 @@
+ 	if (num_tv > 5 && tv[5][0] && tlv_validate_multi(idx, MAP_TLV_ASSOCIATED_STA_EXT_LINK_METRICS, tv[5][idx]))
+ 		return false;
+ 
++	/* tch-feed patch (ap metrics tlv 6-8): the R6 policy (r6.c CMDU_AP_METRICS_RESPONSE) also accepts zero or more
++	 * Associated Wi-Fi 6 STA Status Report (0xB0), Affiliated AP Metrics (0xE5) and Affiliated STA Metrics (0xE4)
++	 * TLVs; they were passed on to the handler with any length.
++	 */
++#if (EASYMESH_VERSION >= 3)
++	if (num_tv > 6 && tv[6][0] && tlv_validate_multi(idx, MAP_TLV_ASSOCIATED_WIFI6_STA_STATUS, tv[6][idx]))
++		return false;
++#endif
++
++#if (EASYMESH_VERSION >= 6)
++	if (num_tv > 7 && tv[7][0] && tlv_validate_multi(idx, MAP_TLV_AFFILIATED_AP_METRICS, tv[7][idx]))
++		return false;
++
++	if (num_tv > 8 && tv[8][0] && tlv_validate_multi(idx, MAP_TLV_AFFILIATED_STA_METRICS, tv[8][idx]))
++		return false;
++#endif
++
+ 	return true;
+ }
+ 
+--- a/ieee1905/src/extensions/map/tlv_checker.c
++++ b/ieee1905/src/extensions/map/tlv_checker.c
+@@ -1891,16 +1891,18 @@
+ 	return 0;
+ }
+ 
++/* tch-feed patch (ap metrics tlv 6-8): the fixed part of struct tlv_affiliated_ap_metrics (BSSID + nine 4-octet
++ * counters, 42 octets) and struct tlv_affiliated_sta_metrics (MAC + five counters, 26 octets) must be present; the
++ * trailing reserved octets (rsvd[]) may be any length. Both were TODO stubs that accepted anything.
++ */
+ int FUNC(MAP_TLV_AFFILIATED_AP_METRICS)(const uint8_t *data, size_t datalen)
+ {
+-	/* TODO */
+-	return 0;
++	return datalen < sizeof(struct tlv_affiliated_ap_metrics) ? -1 : 0;
+ }
+ 
+ int FUNC(MAP_TLV_AFFILIATED_STA_METRICS)(const uint8_t *data, size_t datalen)
+ {
+-	/* TODO */
+-	return 0;
++	return datalen < sizeof(struct tlv_affiliated_sta_metrics) ? -1 : 0;
+ }
+ 
+ int FUNC(MAP_TLV_TID_TO_LINK_MAPPING_POLICY)(const uint8_t *data,

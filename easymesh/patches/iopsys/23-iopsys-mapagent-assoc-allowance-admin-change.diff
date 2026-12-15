@@ -1,0 +1,159 @@
+IOPSYS map-agent (apply after iopsys-map-assoc-control-tlv-length.diff, in the order of easymesh/patches/series).
+Ours. Written 20 Nov 2026 for the two items the 18 Nov review of iopsys-mapagent-full-bss-keeps-stations.diff left
+open.
+- An administrative change of a BSS's allowance sent no Association Status Notification. A Client Association
+  Control Request for the broadcast address on a backhaul BSS closes or reopens it (assoc_ctrl.c); the agent told
+  the driver and its config, but not the controller. EasyMesh 6.1 (p. 94): "If the association status in the BSS
+  changes, the Multi-AP Agent shall send a new Association Status Notification message." The new
+  agent_set_ap_admin_disallow() tells the driver (limit OR administrative disallow), the config and UCI, and sends
+  0x8025 when the allowance changed. A BSS that stays closed because it is full sends nothing new. A BSS the
+  platform cannot program keeps its state, as upstream did for every failed write: UBUS_STATUS_NOT_SUPPORTED (a
+  radio without MBO) or UBUS_STATUS_NOT_FOUND for an object the agent never saw (no wifi.ap object of that name; on
+  these routers the agent calls its own backhaul BSS wl1.1 while Homeware's is wl1_1, seen on a DJA0231 20 Nov:
+  0x8025 "not allowed" with the BSS still open, before this condition). Another failed write (a timeout, or
+  NOT_FOUND while the shim restarts) still records the decision; the object-add re-write and refresh_bssinfo()
+  write the driver again.
+- In that broadcast case every block mode (0x00, 0x02, 0x03) closes the BSS and only 0x01 opens it; upstream
+  opened it for 0x02, 0x03 and reserved values, which the notification would now have announced. Reserved values
+  are refused as in the per-STA path. There is no validity timer in this case (upstream had none either).
+- A wifimngr-tch restart left the BSS open until the next refresh_bssinfo() (up to 60 s): the shim releases the MBO
+  disallow it set when it exits, and the agent re-programmed it only at the refresh. The wifi.ap.<ifname>
+  object-add event (the shim's objects coming back) now programs the driver at once
+  (agent_ap_reprogram_assoc_mode()). The firmware's own reason 2 at a full BSS is not the shim's and stays.
+- Not changed (reviewed 20 Nov): a run-time re-read of the agent's UCI (agent_config_reload()) that changes
+  disallow_assoc reaches the driver at the next refresh_bssinfo() without a notification (this package renders the
+  agent's UCI at each stack start and edits it at run time only through the handler above); the start-up
+  notifications stay gated on max_sta; the 0x8025 goes out before the handler's 1905 ACK (both within the second).
+--- a/map-agent/src/agent.c
++++ b/map-agent/src/agent.c
+@@ -1788,6 +1788,60 @@
+ 	return true;
+ }
+ 
++/* tch-feed patch (assoc allowance on admin change): the controller closes or
++ * reopens a backhaul BSS (Client Association Control of the broadcast
++ * address). The driver gets the allowance (limit OR administrative
++ * disallow). Upstream sent no Association Status Notification here;
++ * EasyMesh 6.1 (p. 94): "If the association status in the BSS changes,
++ * the Multi-AP Agent shall send a new Association Status Notification
++ * message." So one goes out when the allowance changes (not for a BSS
++ * that stays closed because it is full).
++ * A BSS the platform cannot program keeps its state, as upstream did for
++ * any failed write: UBUS_STATUS_NOT_SUPPORTED (a radio without MBO, the
++ * 2.4 GHz radio here) and UBUS_STATUS_NOT_FOUND for an object never seen
++ * (no wifi.ap object of that name: on these routers the agent's own
++ * backhaul BSS "wlX.N" is Homeware's "wlX_N", so the BSS on the air would
++ * stay open while the controller hears "not allowed"). Any other failed
++ * write, NOT_FOUND for an object that was there (the shim restarting)
++ * included, still records the controller's decision; the object-add
++ * re-write and refresh_bssinfo() write the driver again.
++ */
++int agent_set_ap_admin_disallow(struct agent *a, struct netif_ap *ap,
++				bool disallow)
++{
++	bool was;
++	int ret;
++
++	if (!ap->cfg)
++		return -EINVAL;
++
++	was = agent_ap_assoc_disallowed(ap);
++	ret = wifi_set_ap_mbo_association_mode(ap->ifname,
++			disallow || ap->sta_limit_reached);
++	if (ret == UBUS_STATUS_NOT_SUPPORTED ||
++	    (ret == UBUS_STATUS_NOT_FOUND && ap->obj_id == WIFI_OBJECT_INVALID))
++		return ret;
++
++	ap->cfg->disallow_assoc = disallow;
++	uci_apply_bss_association_mode(ap->ifname, disallow);
++
++	if (agent_ap_assoc_disallowed(ap) != was)
++		agent_notify_assoc_status(a, ap->bssid,
++					  !agent_ap_assoc_disallowed(ap));
++	return ret;
++}
++
++/* tch-feed patch (assoc allowance on admin change): the wifi.ap.<ifname> object
++ * came (back) onto the bus, e.g. after a wifimngr-tch restart, which
++ * releases the MBO disallow it set at its exit. Program the driver again
++ * at once instead of at the next refresh_bssinfo() (up to 60 s open).
++ */
++void agent_ap_reprogram_assoc_mode(struct netif_ap *ap)
++{
++	wifi_set_ap_mbo_association_mode(ap->ifname,
++			agent_ap_assoc_disallowed(ap));
++}
++
+ struct sta *wifi_add_sta(struct agent *a, const char *ifname,
+ 				unsigned char *macaddr)
+ {
+--- a/map-agent/src/agent.h
++++ b/map-agent/src/agent.h
+@@ -1016,6 +1016,9 @@
+ int prepare_tunneled_message(void *agent, const char *ifname,
+ 		uint8_t protocol, const char *framestr);
+ bool agent_may_enable_fhs(struct agent *a);
++/* tch-feed patch (assoc allowance on admin change) */
++int agent_set_ap_admin_disallow(struct agent *a, struct netif_ap *ap, bool disallow);
++void agent_ap_reprogram_assoc_mode(struct netif_ap *ap);
+ int wifi_mod_bridge(struct agent *a, struct netif_bk *bk, bool add);
+ struct wifi_assoc_frame *wifi_get_frame(struct agent *a, uint8_t *macaddr);
+ 
+--- a/map-agent/src/assoc_ctrl.c
++++ b/map-agent/src/assoc_ctrl.c
+@@ -800,21 +800,36 @@
+ 		 && hwaddr_is_bcast(data->sta[0].macaddr)) {
+ 		bool disallow = false;
+ 
+-		if (data->control == ASSOC_CTRL_BLOCK)
++		/* tch-feed patch (assoc allowance on admin change): every block
++		 * mode closes the BSS and only Unblock opens it; upstream
++		 * opened it for Timed and Indefinite Block and for reserved
++		 * values too. No validity timer in this case (upstream had
++		 * none either). Reserved values are refused as below.
++		 */
++		switch (data->control) {
++		case ASSOC_CTRL_BLOCK:
++		case ASSOC_CTRL_TIMED_BLOCK:
++		case ASSOC_CTRL_INDEF_BLOCK:
+ 			disallow = true;
++			break;
++		case ASSOC_CTRL_UNBLOCK:
++			break;
++		default:
++			agnt_warn(LOG_STEER, "Reserved Association Control mode!\n");
++			ret = -1;
++			goto send_ack;
++		}
+ 
+ 		agnt_trace(LOG_STEER, "%s: %s assoc. for bBSS: " MACFMT " [%s]\n",
+ 			  __func__, disallow ? "Disallow" : "Allow",
+ 			  MAC2STR(data->bssid), ap->ifname);
+ 
+ 		/* tch-feed patch (full bss keeps its stations): an "allow" for a
+-		 * BSS that is at its station limit leaves it closed
++		 * BSS that is at its station limit leaves it closed.
++		 * tch-feed patch (assoc allowance on admin change): and the
++		 * controller hears of a changed allowance (0x8025)
+ 		 */
+-		if (!wifi_set_ap_mbo_association_mode(ap->ifname,
+-				disallow || ap->sta_limit_reached)) {
+-			ap->cfg->disallow_assoc = disallow;
+-			uci_apply_bss_association_mode(ap->ifname, disallow);
+-		}
++		agent_set_ap_admin_disallow(a, ap, disallow);
+ 
+ 		goto send_ack;
+ 	}
+--- a/map-agent/src/agent_ubus_events.c
++++ b/map-agent/src/agent_ubus_events.c
+@@ -1859,6 +1859,9 @@
+ 		ap->obj_id = id;
+ 		dbg("%s: wifi.ap.%s object added is [%u]\n", __func__,
+ 		    ap->ifname, ap->obj_id);
++		/* tch-feed patch (assoc allowance on admin change): the shim
++		 * released its MBO disallow when it went away */
++		agent_ap_reprogram_assoc_mode(ap);
+ 	}
+ #if (EASYMESH_VERSION >= 6)
+ 	else if (!strncmp(path, "wifi.apmld.", 11)) {

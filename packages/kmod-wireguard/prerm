@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+[ -n "$IPKG_INSTROOT" ] && exit 0
+# opkg also runs the old package's prerm on an upgrade ("upgrade <new version>"); only a removal is refused.
+logger -t kmod-wireguard "prerm $*"
+[ "$1" = upgrade ] && exit 0
+if grep -q '^wireguard ' /proc/modules; then
+  ip -o link show type wireguard 2>/dev/null | grep -q . && { echo "wireguard interfaces exist; remove them first" >&2; exit 1; }
+  rmmod wireguard
+fi
+exit 0

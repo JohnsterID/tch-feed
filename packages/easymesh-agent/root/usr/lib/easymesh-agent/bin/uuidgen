@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# uuidgen for map-agent (Homeware has none; its WPS UUID failed without it)
+cat /proc/sys/kernel/random/uuid

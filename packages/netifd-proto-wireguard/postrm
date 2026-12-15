@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# opkg leaves directories behind; remove the licence directory, and /usr/share/licenses if no other package uses it.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$1" = upgrade ] && exit 0
+rmdir /usr/share/licenses/netifd-proto-wireguard /usr/share/licenses 2>/dev/null
+exit 0

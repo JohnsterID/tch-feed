@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Removal: opkg leaves the emptied licence directory.
+[ "$1" = upgrade ] && exit 0
+rmdir "$IPKG_INSTROOT/usr/share/licenses/wpa-supplicant-wl" "$IPKG_INSTROOT/usr/share/licenses" 2>/dev/null
+exit 0

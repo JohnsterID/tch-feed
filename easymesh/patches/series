@@ -1,0 +1,31 @@
+# applied in this order with patch -p1 at the source tree's top (ieee1905/, map-agent/, map-controller/)
+iopsys/01-iopsys-r1-agent-interop.diff
+iopsys/02-iopsys-mapagent-socket.diff
+iopsys/03-iopsys-no-1905-security-cap.diff
+iopsys/04-iopsys-ieee1905-sockerr-backoff.diff
+iopsys/05-iopsys-mapagent-dpp-relay.diff
+iopsys/06-iopsys-mapagent-dpp-enrollee.diff
+iopsys/07-iopsys-mapagent-cred-hooks.diff
+iopsys/08-iopsys-mapagent-tunneled.diff
+iopsys/09-iopsys-mapagent-bss-ext.diff
+iopsys/10-iopsys-mapagent-bsta-disallow.diff
+iopsys/11-iopsys-mapagent-anqp-protected.diff
+iopsys/12-iopsys-1905-security-cap-optional.diff
+iopsys/13-iopsys-mapcontroller-scan-request-ack.diff
+iopsys/14-iopsys-timestamp-gmtoff.diff
+iopsys/15-iopsys-timestamp-readback.diff
+iopsys/16-iopsys-mapagent-scan-not-scanned.diff
+iopsys/17-iopsys-mapagent-bsteer-fail-response.diff
+iopsys/18-iopsys-mapcontroller-bsteer-request-ack.diff
+woziwrt/  (every *.patch in name order, each into its component: see woziwrt/README.md)
+iopsys/20-iopsys-mapagent-assocnotif-startup.diff
+iopsys/21-iopsys-mapagent-full-bss-keeps-stations.diff
+iopsys/22-iopsys-map-assoc-control-tlv-length.diff
+iopsys/23-iopsys-mapagent-assoc-allowance-admin-change.diff
+iopsys/24-iopsys-mapagent-dpp-onboarding-option.diff
+iopsys/25-iopsys-ieee1905-upstream-20261212.diff
+iopsys/26-iopsys-map-agent-upstream-20261212.diff
+iopsys/27-iopsys-map-controller-upstream-20261212.diff
+iopsys/28-iopsys-map-agent-ap-without-config.diff
+iopsys/29-iopsys-traffic-separation-order-client-ssid.diff
+iopsys/30-iopsys-mapagent-search-al-mac.diff

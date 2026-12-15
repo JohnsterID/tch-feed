@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# easymesh-agent, traffic separation over a Wi-Fi backhaul (r2-ts-wifi-bh):
+# when a 4-address link (the stock dhd's wdsR_B_N, or this node's bSTA) or one of TS's br-ts_<VID> bridges comes or
+# goes, re-sync the links' VLAN sub-interfaces (/usr/lib/easymesh-agent/ts.sh link). After the stock 70-broadcom_wds,
+# which bridges the raw link into its BSS's network first. Does nothing unless easymesh_agent.main.ts_wifi is 1 and
+# TS has applied a policy.
+[ -n "$INTERFACE" ] || exit 0
+case "$ACTION" in add | register | remove | unregister) ;; *) exit 0 ;; esac
+case "$INTERFACE" in
+*.*) exit 0 ;;	# the dotted wds1.B.N of the dongle-sae-fw rename window; the renamed wds1_B_N follows
+wds[0-9]_*_* | br-ts_*) ;;
+*)
+	u=$(uci -q get easymesh_agent.main.ts_wifi_uplink) || u=""
+	[ -n "$u" ] || u=$(uci -q get easymesh_agent.main.bsta) || u=""
+	case " $u " in *" $INTERFACE "*) ;; *) exit 0 ;; esac
+	;;
+esac
+[ -f /etc/easymesh-agent/ts/applied ] || [ -s /var/run/easymesh-agent/ts/links ] || exit 0
+[ "$(uci -q get easymesh_agent.main.ts_wifi)" = 1 ] || [ -s /var/run/easymesh-agent/ts/links ] || exit 0
+/usr/lib/easymesh-agent/ts.sh link "$ACTION" "$INTERFACE" >/dev/null 2>&1
+exit 0

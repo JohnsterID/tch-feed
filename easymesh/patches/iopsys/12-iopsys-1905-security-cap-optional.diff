@@ -1,0 +1,101 @@
+IOPSYS ieee1905 map extension (055ca033; apply after iopsys-mapagent-anqp-protected.diff, in the order of
+easymesh/patches/series). Ours. Tested on a DJA0231, 6 Nov 2026.
+- ieee1905 extensions/map policy.c, r3.c, r4.c, r6.c: iopsys-no-1905-security-cap.diff stops our agent and
+  controller sending the 1905 Layer Security Capability TLV (0xA9), but the r3, r4 and r6 policies for the
+  AP-Autoconfiguration Response and the AP Capability Report require exactly one. map_cmdu_parse_tlvs() then falls
+  back to an older revision whose policy has no slot for the R3+ TLVs: the agent never saw the Controller
+  Capability TLV (no Early AP Capability Report) and the controller lost the Device Inventory and AKM Suite
+  Capabilities TLVs. These six entries now accept zero or one (LAB_1905_SECURITY_CAPS_PRESENT), and stay
+  TLV_PRESENT_ONE in a build with -DLAB_ADVERTISE_1905_SECURITY, which sends the TLV again (upstream behaviour).
+  mapagent and mapcontroller change; ieee1905d does not (the same bytes: its --gc-sections drops these tables).
+diff --git a/ieee1905/src/extensions/map/policy.c b/ieee1905/src/extensions/map/policy.c
+index 78ee1cb..530f184 100644
+--- a/ieee1905/src/extensions/map/policy.c
++++ b/ieee1905/src/extensions/map/policy.c
+@@ -30,6 +30,20 @@ struct cmdu_tlv_policy {
+ 	struct tlv_policy *pol;
+ };
+ 
++/* tch-feed patch (1905 security cap optional): our map-agent and map-controller don't send the 1905 Layer Security
++ * Capability TLV (0xA9; iopsys-no-1905-security-cap.diff: nothing implements 1905-layer security and
++ * the TLV can only claim DPP + HMAC-SHA256 + AES-SIV), but the r3, r4 and r6 policies for the AP-Autoconfiguration
++ * Response and the AP Capability Report require exactly one. Without it those policies fail, an older revision
++ * parses the CMDU and the R3+ TLVs have no slot: the agent never saw the Controller Capability TLV (no Early AP
++ * Capability Report) and the controller lost the Device Inventory and AKM Suite Capabilities TLVs. Accept zero or
++ * one unless the build advertises the TLV again (-DLAB_ADVERTISE_1905_SECURITY: upstream policies).
++ */
++#ifdef LAB_ADVERTISE_1905_SECURITY
++#define LAB_1905_SECURITY_CAPS_PRESENT	TLV_PRESENT_ONE
++#else
++#define LAB_1905_SECURITY_CAPS_PRESENT	TLV_PRESENT_OPTIONAL_ONE
++#endif
++
+ #include "r1.c"
+ #include "r2.c"
+ #include "r3.c"
+diff --git a/ieee1905/src/extensions/map/r3.c b/ieee1905/src/extensions/map/r3.c
+index 756fbf4..437e8b7 100644
+--- a/ieee1905/src/extensions/map/r3.c
++++ b/ieee1905/src/extensions/map/r3.c
+@@ -161,7 +161,7 @@ DEFINE_POLICY(CMDU_TYPE_AP_AUTOCONFIGURATION_RESPONSE) = {
+ 		.len = 1, /* tlv_map_profile */
+ 	},
+ 	[4] = { .type = MAP_TLV_1905_SECURITY_CAPS,
+-		.present = TLV_PRESENT_ONE,
++		.present = LAB_1905_SECURITY_CAPS_PRESENT,
+ 	},
+ 	[5] = { .type = MAP_TLV_DPP_CHIRP_VALUE,
+ 		.present = TLV_PRESENT_OPTIONAL_ONE,
+@@ -361,7 +361,7 @@ DEFINE_POLICY(CMDU_AP_CAPABILITY_REPORT) = {
+ 		.present = TLV_PRESENT_OPTIONAL_MORE,
+ 	},
+ 	[10] = { .type = MAP_TLV_1905_SECURITY_CAPS,
+-		.present = TLV_PRESENT_ONE,
++		.present = LAB_1905_SECURITY_CAPS_PRESENT,
+ 	},
+ 	[11] = { .type = MAP_TLV_DEVICE_INVENTORY,
+ 		.present = TLV_PRESENT_ONE,
+diff --git a/ieee1905/src/extensions/map/r4.c b/ieee1905/src/extensions/map/r4.c
+index a429316..e28cb56 100644
+--- a/ieee1905/src/extensions/map/r4.c
++++ b/ieee1905/src/extensions/map/r4.c
+@@ -161,7 +161,7 @@ DEFINE_POLICY(CMDU_TYPE_AP_AUTOCONFIGURATION_RESPONSE) = {
+ 		.len = 1, /* tlv_map_profile */
+ 	},
+ 	[4] = { .type = MAP_TLV_1905_SECURITY_CAPS,
+-		.present = TLV_PRESENT_ONE,
++		.present = LAB_1905_SECURITY_CAPS_PRESENT,
+ 	},
+ 	[5] = { .type = MAP_TLV_DPP_CHIRP_VALUE,
+ 		.present = TLV_PRESENT_OPTIONAL_ONE,
+@@ -364,7 +364,7 @@ DEFINE_POLICY(CMDU_AP_CAPABILITY_REPORT) = {
+ 		.present = TLV_PRESENT_OPTIONAL_MORE,
+ 	},
+ 	[10] = { .type = MAP_TLV_1905_SECURITY_CAPS,
+-		.present = TLV_PRESENT_ONE,
++		.present = LAB_1905_SECURITY_CAPS_PRESENT,
+ 	},
+ 	[11] = { .type = MAP_TLV_DEVICE_INVENTORY,
+ 		.present = TLV_PRESENT_ONE,
+diff --git a/ieee1905/src/extensions/map/r6.c b/ieee1905/src/extensions/map/r6.c
+index d09551f..37a5a7f 100644
+--- a/ieee1905/src/extensions/map/r6.c
++++ b/ieee1905/src/extensions/map/r6.c
+@@ -176,7 +176,7 @@ DEFINE_POLICY(CMDU_TYPE_AP_AUTOCONFIGURATION_RESPONSE) = {
+ 		.len = 1, /* tlv_map_profile */
+ 	},
+ 	[4] = { .type = MAP_TLV_1905_SECURITY_CAPS,
+-		.present = TLV_PRESENT_ONE,
++		.present = LAB_1905_SECURITY_CAPS_PRESENT,
+ 	},
+ 	[5] = { .type = MAP_TLV_DPP_CHIRP_VALUE,
+ 		.present = TLV_PRESENT_OPTIONAL_ONE,
+@@ -391,7 +391,7 @@ DEFINE_POLICY(CMDU_AP_CAPABILITY_REPORT) = {
+ 		.present = TLV_PRESENT_OPTIONAL_MORE,
+ 	},
+ 	[10] = { .type = MAP_TLV_1905_SECURITY_CAPS,
+-		.present = TLV_PRESENT_ONE,
++		.present = LAB_1905_SECURITY_CAPS_PRESENT,
+ 	},
+ 	[11] = { .type = MAP_TLV_DEVICE_INVENTORY,
+ 		.present = TLV_PRESENT_ONE,

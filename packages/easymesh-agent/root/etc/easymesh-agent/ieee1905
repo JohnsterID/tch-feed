@@ -1,0 +1,15 @@
+# easymesh-agent template for IOPSYS ieee1905d, rendered to /var/run/easymesh-agent/config/ieee1905 at start
+# (@ALMAC@ and @ALIF@ from /etc/config/easymesh_agent). The AL interfaces are the bridge's ports.
+config ieee1905 'ieee1905'
+	option enabled '1'
+	option extension '1'
+	list extmodule 'map'
+	option macaddress '@ALMAC@'
+	option registrar '2 5'
+	option manufacturer 'tch-feed'
+	option model_name 'easymesh-agent'
+	option device_name 'easymesh-agent'
+
+config al-iface
+	option enabled '1'
+	list ifname '@ALIF@'

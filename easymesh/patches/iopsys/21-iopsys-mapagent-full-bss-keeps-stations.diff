@@ -1,0 +1,305 @@
+IOPSYS map-agent (apply after iopsys-mapagent-assocnotif-startup.diff, in the order of easymesh/patches/series).
+Ours. Written 17 Nov 2026, revised 18 Nov 2026 after an independent review.
+- A BSS at its station limit (num_sta >= max_sta) and a BSS the controller closed (Client Association Control for a
+  backhaul BSS with the broadcast address) shared one flag, cfg->disallow_assoc, which agent_modify_assoc_status()
+  also wrote to UCI. agent_init_ifaces_assoc_mode() disconnects every station (reason 30) of a BSS with that flag.
+  At an agent start agent_init_wifi_radios() adds the stations already on a BSS; with the limit reached, wifi_add_sta()
+  set the flag, and a later step of the start-up (when the radio status replies had been handled by then; it depends
+  on timing) emptied the BSS: a station on a full BSS was thrown off at agent starts (a DJA0231, 17 Nov 2026: 5 of 5
+  starts with max_assoc 1 and one station; the agent's own "wifi.ap.<ifname> disconnect" with reason 30 on its bus).
+  The other way round, a slot coming free (wifi_del_sta(), the roam path, clear_stalist()) cleared the flag and
+  re-allowed a BSS the controller had closed.
+- The station limit is now a run-time state of its own, netif_ap.sta_limit_reached. agent_modify_assoc_status()
+  sets it and no longer touches cfg->disallow_assoc or UCI; every place that programs the driver passes
+  "administrative disallow OR limit reached" (agent_ap_assoc_disallowed()); only the administrative disallow
+  disconnects. A missing cfg (agent_gen_netif_ap(), teardown) counts as no administrative disallow.
+- agent_sync_sta_limit() sets sta_limit_reached from num_sta and max_sta (0 = unlimited) and programs the driver
+  when it changes. wifi_add_sta(), wifi_del_sta(), the roam path and agent_init_interfaces_post_actions() call it,
+  and so does refresh_bssinfo() after it re-reads max_sta (and otherwise writes the same state to the driver again,
+  for a write that failed or a shim restart that dropped it). The upstream release test (num_sta == max_sta - 1)
+  missed a max_sta that changed while the BSS was full and left the BSS closed until the next agent start.
+- The Association Status Notification carries the BSS's allowance (limit or administrative disallow) and is sent
+  when it changes, once, and in the two start-up paths, instead of the limit alone for every further station.
+- num_sta counts the agent's own station list: parse_ap() and apmld_parse() (mld.c) no longer store the driver's
+  num_stations, which every wifi_add_sta() of the start-up counted again (2N for N stations).
+- wifi_clean_torndown_ifaces() and wifi_clean_torndown_ifaces_on_radio() clear ap->cfg after clean_ap() freed it:
+  netif_free() -> clear_stalist() -> agent_modify_assoc_status() read it (upstream wrote to it).
+--- a/map-agent/src/agent.c
++++ b/map-agent/src/agent.c
+@@ -1706,6 +1706,14 @@
+ 	s->num_rssi_rep = 0;
+ }
+ 
++/* tch-feed patch (full bss keeps its stations): what the driver is told and the
++ * controller hears: closed while the controller closed the BSS
++ * (cfg->disallow_assoc, the administrative disallow) or it is full */
++static bool agent_ap_assoc_disallowed(struct netif_ap *ap)
++{
++	return ap->sta_limit_reached || (ap->cfg && ap->cfg->disallow_assoc);
++}
++
+ static int agent_modify_assoc_status(struct netif_ap *ap, bool allowed)
+ {
+ 	int ret = 0;
+@@ -1714,16 +1722,22 @@
+ 		trace("%s: ap is NULL\n", __func__);
+ 		return -EINVAL;
+ 	}
+-	if (!ap->cfg) {
+-		trace("%s: ap has NULL cfg\n", __func__);
+-		return -EINVAL;
+-	}
+ 
+-	ret = wifi_set_ap_mbo_association_mode(ap->ifname, !allowed);
+-	if (!ret) {
+-		ap->cfg->disallow_assoc = !allowed;
+-		uci_apply_bss_association_mode(ap->ifname, !allowed);
+-	}
++	/* tch-feed patch (full bss keeps its stations): this function is only
++	 * called for the station limit (BSS full / a slot free again). It
++	 * used to store that in cfg->disallow_assoc and in UCI, the flag of
++	 * the administrative disallow (Client Association Control for a
++	 * backhaul BSS), which agent_init_ifaces_assoc_mode() answers by
++	 * disconnecting every station. So a BSS that was merely full lost
++	 * its stations at each agent start, and a slot coming free
++	 * re-allowed a BSS the controller had closed. The limit is now a
++	 * run-time state of its own; the driver gets "disallow" while
++	 * either holds. An AP without a cfg (agent_gen_netif_ap(), or one
++	 * whose cfg was freed at teardown) has no administrative disallow.
++	 */
++	ap->sta_limit_reached = !allowed;
++	ret = wifi_set_ap_mbo_association_mode(ap->ifname,
++			agent_ap_assoc_disallowed(ap));
+ 
+ 	return ret;
+ }
+@@ -1749,6 +1763,31 @@
+ 	return ret;
+ }
+ 
++/* tch-feed patch (full bss keeps its stations): bring sta_limit_reached in
++ * line with num_sta and max_sta and tell the driver when it changes, and
++ * the controller when the BSS's allowance (limit or administrative
++ * disallow) changes. The upstream release test (num_sta == max_sta - 1)
++ * missed a max_sta that changed while the BSS was full, which left the
++ * BSS closed until the agent restarted. Returns true if it programmed
++ * the driver.
++ */
++static bool agent_sync_sta_limit(struct agent *a, struct netif_ap *ap)
++{
++	bool reached = ap->max_sta && ap->num_sta >= ap->max_sta;
++	bool was = agent_ap_assoc_disallowed(ap);
++
++	if (reached == ap->sta_limit_reached)
++		return false;
++
++	/* Set association mode in driver */
++	agent_modify_assoc_status(ap, !reached);
++	/* Notify ctrl whether adding a STA is allowed */
++	if (agent_ap_assoc_disallowed(ap) != was)
++		agent_notify_assoc_status(a, ap->bssid,
++					  !agent_ap_assoc_disallowed(ap));
++	return true;
++}
++
+ struct sta *wifi_add_sta(struct agent *a, const char *ifname,
+ 				unsigned char *macaddr)
+ {
+@@ -1788,14 +1827,10 @@
+ 			if (oldap) {
+ 				if (oldap->num_sta > 0) {
+ 					oldap->num_sta--;
+-					if (oldap->num_sta == oldap->max_sta - 1) {
+-						/* Set association mode in driver and update config
+-						 * tch-feed patch (assoc notif startup): of the BSS the
+-						 * station left (oldap), not the one it joined */
+-						agent_modify_assoc_status(oldap, true);
+-						/* Notify ctrl that adding STA is allowed again */
+-						agent_notify_assoc_status(a, oldap->bssid, true);
+-					}
++					/* tch-feed patch (assoc notif startup): of the BSS the
++					 * station left (oldap), not the one it joined;
++					 * tch-feed patch (full bss keeps its stations): by state */
++					agent_sync_sta_limit(a, oldap);
+ 				}
+ 			}
+ 			clear_sta(sptr);
+@@ -1840,12 +1875,8 @@
+ 	/* Remove from unassociated list */
+ 	agent_del_unassoc_sta(a, new->macaddr);
+ 
+-	if (ap->max_sta && ap->num_sta >= ap->max_sta) {
+-		/* Set association mode in driver and update config */
+-		agent_modify_assoc_status(ap, false);
+-		/* Notify ctrl that adding more STA is disallowed */
+-		agent_notify_assoc_status(a, ap->bssid, false);
+-	}
++	/* tch-feed patch (full bss keeps its stations): by state */
++	agent_sync_sta_limit(a, ap);
+ 
+ 	timer_set(&new->sta_timer, 1 * 1000);
+ 	return new;
+@@ -1867,12 +1898,8 @@
+ 						MAC2STR(macaddr));
+ 			if (ap->num_sta > 0) {
+ 				ap->num_sta--;
+-				if (ap->num_sta == ap->max_sta - 1) {
+-					/* Set association mode in driver and update config */
+-					agent_modify_assoc_status(ap, true);
+-					/* Notify ctrl that adding STA is allowed again */
+-					agent_notify_assoc_status(a, ap->bssid, true);
+-				}
++				/* tch-feed patch (full bss keeps its stations): by state */
++				agent_sync_sta_limit(a, ap);
+ 			}
+ 			clear_sta(s);
+ 			return 0;
+@@ -1957,12 +1984,16 @@
+ 		struct netif_ap *ap = NULL;
+ 
+ 		list_for_each_entry(ap, &re->aplist, list) {
+-			if (ap->cfg->disallow_assoc) {
++			/* tch-feed patch (full bss keeps its stations): only the
++			 * administrative disallow empties the BSS; a full
++			 * BSS keeps its stations and stays closed to new ones
++			 */
++			if (ap->cfg && ap->cfg->disallow_assoc) {
+ 				agent_iface_disconnect_all_sta(ap,
+ 					WIFI_REASON_SERVICE_NOT_AUTHORIZED_IN_THIS_LOCATION);
+ 			}
+ 			wifi_set_ap_mbo_association_mode(ap->ifname,
+-							ap->cfg->disallow_assoc);
++					agent_ap_assoc_disallowed(ap));
+ 		}
+ 	}
+ }
+@@ -2858,6 +2889,13 @@
+ 		if (ap_status.ap.bss.load.utilization != 0xff)
+ 			ap->bssload = ap_status.ap.bss.load.utilization;
+ 		ap->max_sta = ap_status.ap.assoclist_max;
++		/* tch-feed patch (full bss keeps its stations): a max_sta that
++		 * changed at run time opens or closes the BSS now; otherwise
++		 * program the driver again (a write that failed, or a shim
++		 * restart that dropped it; the shim ignores a repeat) */
++		if (!agent_sync_sta_limit(a, ap))
++			wifi_set_ap_mbo_association_mode(ap->ifname,
++					agent_ap_assoc_disallowed(ap));
+ 
+ 		dbg("%s: ap: %s  max_sta: %d  bssid: " MACFMT \
+ 		    "  channel: %d  bssload: %d\n",
+@@ -3843,8 +3881,10 @@
+ 	if (tb[9])
+ 		ap->enabled = blobmsg_get_bool(tb[9]);
+ 
+-	if (tb[8])
+-		ap->num_sta = blobmsg_get_u32(tb[8]);
++	/* tch-feed patch (full bss keeps its stations): num_sta counts the agent's
++	 * own stalist (wifi_add_sta()/wifi_del_sta()); the driver's
++	 * num_stations (tb[8]) stored here was counted again by every
++	 * wifi_add_sta() of the start-up, 2N for N stations */
+ 
+ 
+ 	if (!ap->enabled && agent_may_enable_fhs(ap->agent))
+@@ -3931,8 +3971,9 @@
+ 		list_for_each_entry(ap, &re->aplist, list) {
+ 			if (!ap->max_sta || ap->sent_assocnotif)
+ 				continue;
++			/* tch-feed patch (full bss keeps its stations): the allowance */
+ 			if (!agent_notify_assoc_status(a, ap->bssid,
+-						       ap->num_sta >= ap->max_sta ? false : true))
++						       !agent_ap_assoc_disallowed(ap)))
+ 				ap->sent_assocnotif = true;
+ 		}
+ 	}
+@@ -3955,13 +3996,18 @@
+ 
+ 			/* Add stations to the interface */
+ 			num_sta = agent_ap_add_stations(a, ap);
++			(void)num_sta;
++			/* tch-feed patch (full bss keeps its stations): this round re-read
++			 * max_sta (parse_ap()) */
++			agent_sync_sta_limit(a, ap);
+ 
+ 			/* Notify ctrl once upon start if adding STA is allowed.
+ 			 * tch-feed patch (assoc notif startup): only a notification that had a
+ 			 * controller to go to counts as sent; otherwise
+ 			 * agent_send_pending_assoc_status() sends it once one is found */
+ 			if (ap->max_sta && !ap->sent_assocnotif) {
+-				if (!agent_notify_assoc_status(a, ap->bssid, num_sta >= ap->max_sta ? false : true))
++				/* tch-feed patch (full bss keeps its stations): the allowance */
++				if (!agent_notify_assoc_status(a, ap->bssid, !agent_ap_assoc_disallowed(ap)))
+ 					ap->sent_assocnotif = true;
+ 			}
+ 		}
+@@ -4715,6 +4761,9 @@
+ 
+ 		wifi_clean_iface(ap->ifname);
+ 		clean_ap(ap->cfg);
++		/* tch-feed patch (full bss keeps its stations): netif_free() ->
++		 * clear_stalist() programs the driver; the cfg is freed */
++		ap->cfg = NULL;
+ 		netif_free(ap);
+ 	}
+ 
+@@ -4734,6 +4783,7 @@
+ 				continue;
+ 			wifi_clean_iface(ap->ifname);
+ 			clean_ap(ap->cfg);
++			ap->cfg = NULL;	/* tch-feed patch (full bss keeps its stations) */
+ 			netif_free(ap);
+ 		}
+ 	}
+--- a/map-agent/src/agent.h
++++ b/map-agent/src/agent.h
+@@ -313,6 +313,9 @@
+ 	uint16_t max_sta; /* max number of stations: 0 - unlimited */
+ 	uint16_t num_sta;
+ 	bool sent_assocnotif;
++	/* tch-feed patch (full bss keeps its stations): num_sta reached max_sta.
++	 * Run-time only; cfg->disallow_assoc is the administrative disallow */
++	bool sta_limit_reached;
+ 	struct list_head stalist;
+ 	struct agent *agent;
+ 
+--- a/map-agent/src/agent_ubus_events.c
++++ b/map-agent/src/agent_ubus_events.c
+@@ -1366,8 +1366,10 @@
+ 	struct netif_ap *ap = agent_get_ap_by_ifname(a, ifname);
+ 
+ 	if (ap) {
++		/* tch-feed patch (full bss keeps its stations) */
+ 		wifi_set_ap_mbo_association_mode(ifname,
+-						       ap->cfg->disallow_assoc);
++				ap->sta_limit_reached ||
++				(ap->cfg && ap->cfg->disallow_assoc));
+ 	}
+ }
+ 
+--- a/map-agent/src/assoc_ctrl.c
++++ b/map-agent/src/assoc_ctrl.c
+@@ -807,7 +807,11 @@
+ 			  __func__, disallow ? "Disallow" : "Allow",
+ 			  MAC2STR(data->bssid), ap->ifname);
+ 
+-		if (!wifi_set_ap_mbo_association_mode(ap->ifname, disallow)) {
++		/* tch-feed patch (full bss keeps its stations): an "allow" for a
++		 * BSS that is at its station limit leaves it closed
++		 */
++		if (!wifi_set_ap_mbo_association_mode(ap->ifname,
++				disallow || ap->sta_limit_reached)) {
+ 			ap->cfg->disallow_assoc = disallow;
+ 			uci_apply_bss_association_mode(ap->ifname, disallow);
+ 		}
+--- a/map-agent/src/mld.c
++++ b/map-agent/src/mld.c
+@@ -305,8 +305,8 @@
+ 	if (tb[9])
+ 		strncpy(ap->standard, blobmsg_data(tb[9]), sizeof(ap->standard) - 1);
+ 
+-	if (tb[10])
+-		ap->num_sta = blobmsg_get_u32(tb[10]);
++	/* tch-feed patch (full bss keeps its stations): num_sta counts the agent's
++	 * own stalist, as in parse_ap() */
+ 
+ 	ap->enabled = tb[17] ? blobmsg_get_bool(tb[17]) : false;
+ 

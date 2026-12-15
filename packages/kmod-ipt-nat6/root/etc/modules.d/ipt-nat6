@@ -1,0 +1,5 @@
+nf_nat_ipv6
+nf_nat_masquerade_ipv6
+ip6table_nat
+ip6t_MASQUERADE
+ip6t_NPT

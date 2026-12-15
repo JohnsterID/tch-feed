@@ -1,0 +1,160 @@
+# Patch for IOPSYS ieee1905 (apply with patch -p1 in the source copy's root, after 01-03 of patches/series): back off
+# before re-creating a 1905 or LLDP raw socket after a socket error. A packet socket bound to a down interface gets
+# ENETDOWN at once and uloop drops the fd, so upstream's immediate re-create spins (~40/s on the 1905 socket and
+# ~75/s on the LLDP socket of the DJA0231's down wl1_2 bridge port).
+# Build with -DLAB_NO_SOCKERR_BACKOFF for upstream behaviour.
+--- a/ieee1905/src/i1905.h	2026-10-17 15:08:01.534942498 +1100
++++ b/ieee1905/src/i1905.h	2026-10-17 15:39:08.971555847 +1100
+@@ -65,6 +65,11 @@
+ 	uint32_t flags;
+ 	struct uloop_fd uloop_1905;
+ 	struct uloop_fd uloop_lldp;
++	/* tch-feed patch: re-create a raw socket after an error with a back-off (see i1905_sock_backoff) */
++	struct uloop_timeout sock_1905_retry;
++	struct uloop_timeout sock_lldp_retry;
++	uint32_t sock_1905_errors;
++	uint32_t sock_lldp_errors;
+ 	struct cmdufrag_queue rxfrag_queue;
+ 	void *i1905private;
+ 
+--- a/ieee1905/src/i1905.c	2026-10-17 15:08:01.534916325 +1100
++++ b/ieee1905/src/i1905.c	2026-10-17 15:39:08.971827330 +1100
+@@ -1006,6 +1006,56 @@
+ 	return sk;
+ }
+ 
++#ifndef LAB_NO_SOCKERR_BACKOFF
++/* tch-feed patch (tch mesh, 17 Oct 2026): a packet socket bound to an interface that is down gets ENETDOWN at once
++ * (af_packet packet_do_bind), uloop drops the fd on EPOLLERR, and the handlers below re-created the socket at
++ * once: about 40 (1905) plus 75 (LLDP) loops a second on the DJA0231's down wl1_2 bridge port. Retry from a
++ * timer instead while the interface is down, or after repeated errors: 1 s, doubling to 60 s; a successful
++ * receive resets the back-off. Returns 1 when a retry was scheduled (the caller must not re-create now). */
++static int i1905_sock_backoff(const char *ifname, uint32_t *errors, struct uloop_timeout *t,
++			      uloop_timeout_handler cb)
++{
++	uint32_t ifflags = 0, ms = 1000, n;
++
++	if (if_getflags(ifname, &ifflags) >= 0 && (ifflags & IFF_UP) && *errors == 0) {
++		(*errors)++;
++		return 0;
++	}
++	for (n = *errors; n > 0 && ms < 60000; n--)
++		ms *= 2;
++	if (ms > 60000)
++		ms = 60000;
++	(*errors)++;
++	t->cb = cb;
++	uloop_timeout_set(t, ms);
++	return 1;
++}
++
++static void i1905_retry_socket_1905(struct uloop_timeout *t)
++{
++	struct i1905_interface_private *ifpriv =
++		container_of(t, struct i1905_interface_private, sock_1905_retry);
++	struct i1905_interface *iface = i1905_interface_priv(ifpriv);
++
++	if (ifpriv->sock_1905 >= 0 || !ifpriv->i1905private)
++		return;
++	if (i1905_init_interface_socket_1905(iface, ifpriv) < 0)
++		uloop_timeout_set(&ifpriv->sock_1905_retry, 60000);
++}
++
++static void i1905_retry_socket_lldp(struct uloop_timeout *t)
++{
++	struct i1905_interface_private *ifpriv =
++		container_of(t, struct i1905_interface_private, sock_lldp_retry);
++	struct i1905_interface *iface = i1905_interface_priv(ifpriv);
++
++	if (ifpriv->sock_lldp >= 0 || !ifpriv->i1905private)
++		return;
++	if (i1905_init_interface_socket_lldp(iface, ifpriv) < 0)
++		uloop_timeout_set(&ifpriv->sock_lldp_retry, 60000);
++}
++#endif
++
+ static void i1905_recv_1905(struct uloop_fd *fd, unsigned int events)
+ {
+ 	struct i1905_interface_private *ifpriv =
+@@ -1015,6 +1065,17 @@
+ 
+ 	if (fd->error) {
+ 		i1905_dbg(LOG_RX, "%s: socket error. events = 0x%x\n", iface->ifname, events);
++#ifndef LAB_NO_SOCKERR_BACKOFF
++		if (i1905_sock_backoff(iface->ifname, &ifpriv->sock_1905_errors,
++				       &ifpriv->sock_1905_retry, i1905_retry_socket_1905)) {
++			ifpriv->uloop_1905.cb = NULL;
++			uloop_fd_delete(&ifpriv->uloop_1905);
++			close(ifpriv->sock_1905);
++			ifpriv->sock_1905 = -1;
++			fd->error = false;
++			return;
++		}
++#endif
+ 		close(ifpriv->sock_1905);
+ 		ifpriv->sock_1905 = i1905_create_raw_socket(iface);
+ 		if (ifpriv->sock_1905 < 0)
+@@ -1046,6 +1107,9 @@
+ 				return;
+ 			break;
+ 		}
++#ifndef LAB_NO_SOCKERR_BACKOFF
++		ifpriv->sock_1905_errors = 0;
++#endif
+ 
+ 		i1905_dbg(LOG_RX, "%s: Rx 1905 CMDU ifname = %s (len = %d)\n",
+ 			  __func__, iface->ifname, res);
+@@ -1108,6 +1172,11 @@
+ 	if (!ifpriv->uloop_1905.registered) {
+ 		dbg("%s: ULOOP 1905 re-registering...\n", iface->ifname);
+ 		i1905_free_interface_socket_1905(iface, iface->priv);
++#ifndef LAB_NO_SOCKERR_BACKOFF
++		if (i1905_sock_backoff(iface->ifname, &ifpriv->sock_1905_errors,
++				       &ifpriv->sock_1905_retry, i1905_retry_socket_1905))
++			return;
++#endif
+ 		i1905_init_interface_socket_1905(iface, iface->priv);
+ 	}
+ }
+@@ -1144,6 +1213,9 @@
+ {
+ 	struct packet_mreq mr;
+ 
++#ifndef LAB_NO_SOCKERR_BACKOFF
++	uloop_timeout_cancel(&ifpriv->sock_1905_retry);
++#endif
+ 	if (ifpriv->sock_1905 < 0)
+ 		return;
+ 
+@@ -1190,6 +1262,9 @@
+ 				return;
+ 			break;
+ 		}
++#ifndef LAB_NO_SOCKERR_BACKOFF
++		ifpriv->sock_lldp_errors = 0;
++#endif
+ 
+ 		//bufprintf(rxf->head, res, "Received lldp data");
+ 		if (*(rxf->head + 12) == 0x81 && *(rxf->head + 13) == 0x00) {
+@@ -1215,6 +1290,11 @@
+ 	if (!ifpriv->uloop_lldp.registered) {
+ 		dbg("%s: ULOOP lldp re-registering...\n", iface->ifname);
+ 		i1905_free_interface_socket_lldp(iface, iface->priv);
++#ifndef LAB_NO_SOCKERR_BACKOFF
++		if (i1905_sock_backoff(iface->ifname, &ifpriv->sock_lldp_errors,
++				       &ifpriv->sock_lldp_retry, i1905_retry_socket_lldp))
++			return;
++#endif
+ 		i1905_init_interface_socket_lldp(iface, iface->priv);
+ 	}
+ }
+@@ -1290,6 +1370,9 @@
+ {
+ 	struct packet_mreq mr;
+ 
++#ifndef LAB_NO_SOCKERR_BACKOFF
++	uloop_timeout_cancel(&ifpriv->sock_lldp_retry);
++#endif
+ 	if (ifpriv->sock_lldp < 0)
+ 		return;
+ 

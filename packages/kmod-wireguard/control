@@ -1,0 +1,15 @@
+Package: kmod-wireguard
+Version: 1.0.20220627-tch8
+Architecture: arm_cortex-a9
+Depends: kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5) | kernel (= git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-7ccab18b461e7dbcd98a4827bd1f494a), kmod-udptunnel4, kmod-udptunnel6
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://git.zx2c4.com/wireguard-linux-compat (v1.0.20220627, 18fbcd6), patches/0001-0002
+SourceDateEpoch: 1797206400
+License: GPL-2.0-only AND GPL-3.0-or-later
+LicenseFiles: COPYING
+Section: kernel
+Priority: optional
+Description: WireGuard kernel module for the stock 20.3.c kernel (4.1.52), with blog_skip.
+ wireguard-linux-compat 1.0.20220627 (18fbcd6) built against the stock kernel ABI, plus a
+ patch that keeps tunnel skbs off the Broadcom flow cache. Without it, an unpatched module
+ can send LAN-to-tunnel traffic in clear on the WAN while the flow cache is on.

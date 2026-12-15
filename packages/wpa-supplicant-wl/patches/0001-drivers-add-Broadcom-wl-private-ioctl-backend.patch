@@ -1,0 +1,42 @@
+SPDX-License-Identifier: BSD-3-Clause
+
+drivers: register the Broadcom wl private-ioctl backend (src/driver_wl.c of this package)
+
+diff -ru a/src/drivers/drivers.c b/src/drivers/drivers.c
+--- a/src/drivers/drivers.c
++++ b/src/drivers/drivers.c
+@@ -10,9 +10,15 @@
+ #include "utils/common.h"
+ #include "driver.h"
+ 
++#ifdef CONFIG_DRIVER_WL
++extern const struct wpa_driver_ops wpa_driver_wl_ops; /* driver_wl.c */
++#endif /* CONFIG_DRIVER_WL */
+ 
+ const struct wpa_driver_ops *const wpa_drivers[] =
+ {
++#ifdef CONFIG_DRIVER_WL
++	&wpa_driver_wl_ops,
++#endif /* CONFIG_DRIVER_WL */
+ #ifdef CONFIG_DRIVER_NL80211
+ 	&wpa_driver_nl80211_ops,
+ #endif /* CONFIG_DRIVER_NL80211 */
+diff -ru a/src/drivers/drivers.mak b/src/drivers/drivers.mak
+--- a/src/drivers/drivers.mak
++++ b/src/drivers/drivers.mak
+@@ -12,6 +12,15 @@
+ 
+ ##### COMMON DRIVERS
+ 
++ifdef CONFIG_DRIVER_WL
++DRV_CFLAGS += -DCONFIG_DRIVER_WL
++DRV_OBJS += ../src/drivers/driver_wl.o
++ifdef CONFIG_SAE
++# SAE uses the external-auth handlers in sme.c
++NEED_SME=y
++endif
++endif
++
+ ifdef CONFIG_DRIVER_WIRED
+ DRV_CFLAGS += -DCONFIG_DRIVER_WIRED
+ DRV_OBJS += ../src/drivers/driver_wired.o

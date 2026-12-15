@@ -1,0 +1,14 @@
+Fix-up for woziwrt ieee1905 0006 (ours, 25 Oct 2026): our i1905_cmdu_tx() takes the relay argument, so the
+bridge-fallback send that 0006 adds passes it on. Apply after 02-ieee1905-0006.
+
+--- a/src/i1905_cmdresp.c
++++ b/src/i1905_cmdresp.c
+@@ -1154,7 +1154,7 @@
+ 
+ 				ret = i1905_cmdu_tx(iface->priv, vid, dst, src,
+ 						    type, &mid, data, data_len,
+-						    true);
++						    true, relay);
+ 				if (!ret) {
+ 					i1905_warn(LOG_TX,
+ 						   "%s: cmdu %04x to " MACFMT " handed to bridge %s\n",

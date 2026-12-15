@@ -1,0 +1,296 @@
+IOPSYS map-agent and map-controller (055ca033; apply after iopsys-mapagent-bss-ext.diff, in the order of
+easymesh/patches/series). Ours. Written 1 Nov 2026 (Profile-1/2 bSTA disallowed). Spec: EasyMesh v6.1 Table 20
+(Multi-AP Extension subelement bit 3 Profile-1, bit 2 Profile-2 bSTA association disallowed), section 12.1, the
+Backhaul BSS Configuration TLV (bit 7 Profile-1, bit 6 Profile-2).
+- map-agent config.c uci_apply_wps_credentials(): an M2 for a backhaul BSS tested (mapie >> 2) against the TLV's
+  bits 7/6 (0x80/0x40), which is always 0, so every M2 removed both disallow_bsta_profile entries and never set
+  one. It now reads bit 3 (0x08, Profile-1) and bit 2 (0x04, Profile-2).
+- map-agent config.c agent_config_get_ap(): a reload reuses the ap's config (agent_config_load() frees nothing), so
+  bsta_disallow |= kept a profile disallowed (and reported) after the list lost it; it now starts from 0.
+- map-agent agent_tlv.c agent_fill_backhaul_bss_config(_all)(): return 1 when the Policy Config Request's Backhaul
+  BSS Configuration TLV changed a BSS's profiles, and handle_map_policy_config() (agent_map.c) then arms the M2
+  path's wireless reload (AGENT_RECONFIG_REASON_AP_AUTOCONF; the reload timer is already set there), so the
+  platform's apply runs; a repeat of the current setting arms nothing. Before, a policy-only change never reached
+  the platform script.
+- map-agent config.c/config.h, agent_tlv.c agent_gen_bss_config_report_tlv(): a radio option bsta_disallow ('1' =
+  the platform enforces the disallow bits on this radio's backhaul BSSes; the easymesh-agent init writes it from
+  radio-caps). The BSS Configuration Report's Profile-1/2 disallowed bits (0x20/0x10) are sent only for such a
+  radio, so the agent no longer reports a policy the radio does not run.
+- map-controller cntlr_tlv.c cntlr_gen_backhaul_bss_config(): set Profile-1 bSTA disallowed on every backhaul BSS
+  unconditionally (the node-policy test was under #if 0; struct node_policy has no disallow_bsta_p1/p2). The bits
+  now come from the backhaul credentials' disallow_bsta_profile lists (the BSS's band when the controller knows the
+  BSS, every backhaul credential for the wildcard BSSID).
+- map-controller config.c: the credential's M2 mapie took disallow_bsta << 2 before the list was parsed (always 0)
+  and with the bits swapped; it now sets bit 3 / bit 2 after the parse, backhaul credentials only.
+--- a/map-agent/src/config.h
++++ b/map-agent/src/config.h
+@@ -245,6 +245,7 @@
+ 	int channels_num;
+ 	bool channel_allowed[256];
+ 	char ifprefix[IFNAMSIZ];
++	bool bsta_disallow;	/* tch-feed patch: the platform enforces Profile-1/2 bSTA disallowed */
+ 	struct list_head list;
+ };
+ 
+--- a/map-agent/src/config.c
++++ b/map-agent/src/config.c
+@@ -1062,15 +1062,20 @@
+ 
+ 	if (multi_ap & 0x01) {
+ 		bool add;
+-		uint8_t disallow_profile = (out->mapie >> 2);
+ 
+-		add = (disallow_profile & BBSS_CONFIG_P1_BSTA_DISALLOWED);
++		/* tch-feed patch (bsta disallow): the Multi-AP Extension
++		 * subelement carries Profile-1 bSTA disallowed in bit 3 and
++		 * Profile-2 in bit 2 (EasyMesh v6.1 Table 20). (mapie >> 2)
++		 * tested against the Backhaul BSS Configuration TLV's bits 7
++		 * and 6 was always 0, so every M2 cleared the list.
++		 */
++		add = !!(out->mapie & 0x08);
+ 		config_update2("mapagent", cfg, "ap", "ifname",
+ 				ifname, "disallow_bsta_profile",
+ 				add, "1", 1);
+ 		ap->bsta_disallow = !!add;
+ 
+-		add = (disallow_profile & BBSS_CONFIG_P2_BSTA_DISALLOWED);
++		add = !!(out->mapie & 0x04);
+ 		config_update2("mapagent", cfg, "ap", "ifname",
+ 				ifname, "disallow_bsta_profile",
+ 				add, "2", 1);
+@@ -2744,6 +2749,7 @@
+ #if (EASYMESH_VERSION >= 6)
+ 		WIFI_RADIO_PUNCT_BITMAP,
+ #endif
++		WIFI_RADIO_BSTA_DISALLOW,
+ 		NUM_WIFI_RADIO_POLICIES,
+ 	};
+ 	const struct uci_parse_option opts[] = {
+@@ -2766,6 +2772,7 @@
+ #if (EASYMESH_VERSION >= 6)
+ 		[WIFI_RADIO_PUNCT_BITMAP] = { .name = "punct_bitmap", .type = UCI_TYPE_STRING },
+ #endif
++		[WIFI_RADIO_BSTA_DISALLOW] = { .name = "bsta_disallow", .type = UCI_TYPE_STRING },
+ 	};
+ 	struct uci_option *tb[NUM_WIFI_RADIO_POLICIES];
+ 	const char *ifname = NULL;
+@@ -2912,6 +2919,12 @@
+ 			ifprefix = tb[WIFI_RADIO_IFPREFIX]->v.string;
+ 			strncpy(n->ifprefix, ifprefix, sizeof(n->ifprefix) - 1);
+ 		}
++
++		/* tch-feed patch (bsta disallow): '1' when the platform enforces
++		 * Profile-1/2 bSTA disallowed on this radio's backhaul BSSes
++		 */
++		n->bsta_disallow = tb[WIFI_RADIO_BSTA_DISALLOW] &&
++			!strcmp(tb[WIFI_RADIO_BSTA_DISALLOW]->v.string, "1");
+ #if (EASYMESH_VERSION >= 6)
+ 		if (tb[WIFI_RADIO_PUNCT_BITMAP]) {
+ 			const char *val = tb[WIFI_RADIO_PUNCT_BITMAP]->v.string;
+@@ -3290,6 +3303,11 @@
+ 		}
+ 	}
+ 
++	/* tch-feed patch (bsta disallow): a reload reuses this ap's config, so
++	 * start from 0; with |= alone a profile once disallowed stayed so
++	 * (and was reported) after the list lost it, until a restart
++	 */
++	ap->bsta_disallow = 0;
+ 	if (tb[AP_BSTA_DISALLOW]) {
+ 		struct uci_element *xi;
+ 
+@@ -3297,7 +3315,7 @@
+ 			uint8_t profile;
+ 
+ 			profile = atoi(xi->name);
+-			if (profile > 2)
++			if (profile < 1 || profile > 2)
+ 				continue;
+ 
+ 			ap->bsta_disallow |= profile;
+--- a/map-agent/src/agent_tlv.c
++++ b/map-agent/src/agent_tlv.c
+@@ -2957,6 +2957,15 @@
+ 	return 0;
+ }
+ 
++/* tch-feed patch (bsta disallow): a Backhaul BSS Configuration TLV's bits as the
++ * view's profile mask (1 Profile-1, 2 Profile-2 bSTA disallowed)
++ */
++static uint8_t bbss_disallow_mask(uint8_t config)
++{
++	return ((config & BBSS_CONFIG_P1_BSTA_DISALLOWED) ? 1 : 0) |
++	       ((config & BBSS_CONFIG_P2_BSTA_DISALLOWED) ? 2 : 0);
++}
++
+ int agent_fill_backhaul_bss_config(struct agent *a,
+ 		struct tlv_bbss_config *p, struct uci_context *ctx,
+ 		struct uci_package *pkg)
+@@ -2981,7 +2990,10 @@
+ 			ap->cfg->name, "disallow_bsta_profile",
+ 			add, "2", 1);
+ 
+-	return 0;
++	/* tch-feed patch (bsta disallow): 1 when the BSS's profiles changed, so
++	 * the caller arms the wireless reload that applies them
++	 */
++	return bbss_disallow_mask(p->config) != ap->cfg->bsta_disallow;
+ }
+ 
+ int agent_fill_backhaul_bss_config_all(struct agent *a,
+@@ -2989,6 +3001,7 @@
+ 		struct uci_package *pkg)
+ {
+ 	struct netif_apcfg *apcfg = NULL;
++	int changed = 0;
+ 
+ 	list_for_each_entry(apcfg, &a->cfg.aplist, list) {
+ 		bool add;
+@@ -2996,6 +3009,9 @@
+ 		if (!(apcfg->multi_ap & 1))
+ 			continue;
+ 
++		if (bbss_disallow_mask(p->config) != apcfg->bsta_disallow)
++			changed = 1;
++
+ 		add = (p->config & BBSS_CONFIG_P1_BSTA_DISALLOWED);
+ 		config_update2("mapagent", &a->cfg, "ap", "ifname",
+ 				apcfg->name, "disallow_bsta_profile",
+@@ -3007,7 +3023,7 @@
+ 				add, "2", 1);
+ 	}
+ 
+-	return 0;
++	return changed;
+ }
+ 
+ struct tlv_vendor_specific *agent_gen_vendor_specific_tlv(struct agent *a, uint8_t depth)
+@@ -3929,12 +3945,20 @@
+ 				 * So if it is backhaul the fronthaul flag is 1
+ 				 */
+ 				if (ap->cfg->multi_ap == 0x01 || ap->cfg->multi_ap == 0x03) {
++					/* tch-feed patch (bsta disallow): report only
++					 * what the platform enforces on this radio
++					 */
++					struct agent_config_radio *rcfg =
++						get_agent_config_radio(&a->cfg, ap->cfg->device);
++					uint8_t dis = (rcfg && rcfg->bsta_disallow) ?
++						ap->cfg->bsta_disallow : 0;
++
+ 					/*As the R1 or R2 disallow will only happen in backhaul*/
+-					if (ap->cfg->bsta_disallow == 0x01)
++					if (dis == 0x01)
+ 						report = report | 0x20;
+-					else if (ap->cfg->bsta_disallow == 0x02)
++					else if (dis == 0x02)
+ 						report = report | 0x10;
+-					else if (ap->cfg->bsta_disallow == 0x03) {
++					else if (dis == 0x03) {
+ 						report = report | 0x20;
+ 						report = report | 0x10;
+ 					}
+--- a/map-agent/src/agent_map.c
++++ b/map-agent/src/agent_map.c
+@@ -3598,10 +3598,20 @@
+ 		struct tlv_bbss_config *p = (struct tlv_bbss_config *)
+ 			tv[MAP_POLICY_CONFIG_REQ_BACKHAUL_BSS_CONFIG_IDX][idx++]->data;
+ 
++		int changed;
++
+ 		if (!memcmp(p->bssid, generic_id, 6)) {
+-			agent_fill_backhaul_bss_config_all(a, p, ctx, pkg);
++			changed = agent_fill_backhaul_bss_config_all(a, p, ctx, pkg);
+ 		} else
+-			agent_fill_backhaul_bss_config(a, p, ctx, pkg);
++			changed = agent_fill_backhaul_bss_config(a, p, ctx, pkg);
++
++		/* tch-feed patch (bsta disallow): a changed Profile-1/2 bSTA
++		 * disallowed setting reaches the platform only through the
++		 * wireless reload (the M2 path's), so arm it; the reload
++		 * timer is already set above
++		 */
++		if (changed > 0)
++			a->reconfig_reason |= AGENT_RECONFIG_REASON_AP_AUTOCONF;
+ 	}
+ 
+ 	/* update agent config file */
+--- a/map-controller/src/config.c
++++ b/map-controller/src/config.c
+@@ -1922,7 +1922,9 @@
+ 
+ 	ap->cred.mapie = (ap->multi_ap & 0x01) << 6;
+ 	ap->cred.mapie |= (ap->multi_ap & 0x02) << 4;
+-	ap->cred.mapie |= (ap->disallow_bsta << 2);
++	/* tch-feed patch (bsta disallow): the disallow bits go in below, after the
++	 * list is read (here disallow_bsta was still 0)
++	 */
+ 
+ 	if (use_default_security)
+ 		ap->sec |= BIT(WIFI_SECURITY_NONE);
+@@ -1946,13 +1948,24 @@
+ 				    __func__, x->name);
+ 				continue;
+ 			}
+-			if (profile > 2)
++			if (profile < 1 || profile > 2)
+ 				continue;
+ 
+ 			ap->disallow_bsta |= profile;
+ 		}
+ 	}
+ 
++	/* tch-feed patch (bsta disallow): Multi-AP Extension subelement bit 3
++	 * Profile-1, bit 2 Profile-2 bSTA disallowed (EasyMesh v6.1 Table 20;
++	 * disallow_bsta << 2 had them swapped), backhaul BSSes only
++	 */
++	if (ap->multi_ap & 0x01) {
++		if (ap->disallow_bsta & 0x01)
++			ap->cred.mapie |= 0x08;
++		if (ap->disallow_bsta & 0x02)
++			ap->cred.mapie |= 0x04;
++	}
++
+ 
+ #ifdef EASYMESH_VENDOR_EXT
+ #ifdef PROVISION_DISABLED_AP
+--- a/map-controller/src/cntlr_tlv.c
++++ b/map-controller/src/cntlr_tlv.c
+@@ -444,14 +444,30 @@
+ 
+ 	memcpy(data->bssid, bssid, 6);
+ 
+-#if 0
+-	if (a->disallow_bsta_p1)
+-#endif
+-	data->config |= BBSS_CONFIG_P1_BSTA_DISALLOWED;
+-#if 0
+-	if (a->disallow_bsta_p2)
+-		data->config |= BBSS_CONFIG_P2_BSTA_DISALLOWED;
+-#endif
++	/* tch-feed patch (bsta disallow): the profiles the backhaul credentials'
++	 * disallow_bsta_profile lists name (of the BSS's band when the BSS is
++	 * known; all backhaul credentials for the wildcard BSSID). It set
++	 * Profile-1 bSTA disallowed on every backhaul BSS unconditionally
++	 * (the node policy has no disallow_bsta_p1/p2).
++	 */
++	{
++		struct netif_iface *bss = cntlr_find_iface(c, (uint8_t *)bssid);
++		struct iface_credential *cred = NULL;
++		uint8_t dis = 0;
++
++		list_for_each_entry(cred, &c->cfg.aplist, list) {
++			if (!(cred->multi_ap & 0x01))
++				continue;
++			if (bss && (bss->band == BAND_2 || bss->band == BAND_5 ||
++				    bss->band == BAND_6) && cred->band != bss->band)
++				continue;
++			dis |= cred->disallow_bsta;
++		}
++		if (dis & 0x01)
++			data->config |= BBSS_CONFIG_P1_BSTA_DISALLOWED;
++		if (dis & 0x02)
++			data->config |= BBSS_CONFIG_P2_BSTA_DISALLOWED;
++	}
+ 	ret = cmdu_put_tlv(frm, t);
+ 	if (ret) {
+ 		warn("%s: error: cmdu_put_tlv()\n", __func__);

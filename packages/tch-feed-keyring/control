@@ -1,0 +1,14 @@
+Package: tch-feed-keyring
+Version: 2026.12.14-1
+Architecture: arm_cortex-a9
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://github.com/openwrt/usign (c4c72b1), and packages/tch-feed-keyring/root
+SourceDateEpoch: 1797206400
+License: GPL-3.0-or-later AND ISC AND MIT
+Section: admin
+Priority: optional
+Description: Signature verification for the tch-feed package feed.
+ Installs usign (ISC, OpenWrt), which the stock opkg-key needs, the public key and a separate
+ opkg configuration (/etc/tch-feed/opkg.conf) that checks Packages.sig, plus the
+ tch-opkg wrapper, which reads only that configuration. The stock /etc/opkg.conf and other feeds
+ are not changed.

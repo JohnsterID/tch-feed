@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:37:29 +1100
+Subject: [PATCH 19/33] dhcpv6-ia: print lease times with a width that fits a
+ 64-bit time_t
+
+---
+ src/dhcpv6-ia.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/dhcpv6-ia.c b/src/dhcpv6-ia.c
+index ddeb577..d7122cc 100644
+--- a/src/dhcpv6-ia.c
++++ b/src/dhcpv6-ia.c
+@@ -382,12 +382,12 @@ void dhcpv6_ia_write_statefile(void)
+ 					if (!state_line_begin(&ctxt))
+ 						continue;
+ 
+-					fprintf(ctxt.line, "# %s %s %x %s%s %ld %x %u ",
++					fprintf(ctxt.line, "# %s %s %x %s%s %lld %x %u ",
+ 								ctxt.iface->ifname, duidbuf, ntohl(ctxt.c->iaid),
+ 								(ctxt.c->flags & OAF_BROKEN_HOSTNAME) ? "broken\\x20" : "",
+ 								escape_hostname(hostbuf, sizeof(hostbuf),
+ 										ctxt.c->hostname ? ctxt.c->hostname : "-"),
+-								(ctxt.c->valid_until > now ?
++								(long long)(ctxt.c->valid_until > now ?
+ 									(ctxt.c->valid_until - now + wall_time) :
+ 									(INFINITE_VALID(ctxt.c->valid_until) ? -1 : 0)),
+ 								ctxt.c->assigned, (unsigned)ctxt.c->length);
+@@ -415,12 +415,12 @@ void dhcpv6_ia_write_statefile(void)
+ 					if (!state_line_begin(&ctxt))
+ 						continue;
+ 
+-					fprintf(ctxt.line, "# %s %s ipv4 %s%s %ld %x 32 ",
++					fprintf(ctxt.line, "# %s %s ipv4 %s%s %lld %x 32 ",
+ 								ctxt.iface->ifname, duidbuf,
+ 								(c->flags & OAF_BROKEN_HOSTNAME) ? "broken\\x20" : "",
+ 								escape_hostname(hostbuf, sizeof(hostbuf),
+ 										c->hostname ? c->hostname : "-"),
+-								(c->valid_until > now ?
++								(long long)(c->valid_until > now ?
+ 									(c->valid_until - now + wall_time) :
+ 									(INFINITE_VALID(c->valid_until) ? -1 : 0)),
+ 								ntohl(c->addr));
+-- 
+2.43.0
+

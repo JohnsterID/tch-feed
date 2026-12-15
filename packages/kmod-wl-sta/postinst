@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# The wl.ko sha256 gate again (preinst already refused a mismatch before unpacking; this one keeps the package
+# unconfigured if wl.ko changed in between). Never loads the module.
+# preinst kept the kernel from running modprobe while the .ko files were written
+[ -z "${IPKG_INSTROOT:-}" ] && [ -f /var/run/kmod-unpack ] && { echo /sbin/modprobe > /proc/sys/kernel/modprobe; rm -f /var/run/kmod-unpack; }
+WL_KO=$IPKG_INSTROOT/lib/modules/4.1.52/wl.ko
+WANT=$(cut -d' ' -f1 "$IPKG_INSTROOT/usr/share/wl-sta/wl-sta.expected-sha256")
+if [ ! -f "$WL_KO" ]; then
+	echo "kmod-wl-sta: wl.ko not found at $WL_KO; refusing" >&2
+	exit 1
+fi
+GOT=$(sha256sum "$WL_KO" | cut -d' ' -f1)
+if [ "$GOT" != "$WANT" ]; then
+	echo "kmod-wl-sta: wl.ko sha256 $GOT != expected $WANT; refusing" >&2
+	echo "kmod-wl-sta: this module is matched to a specific wl.ko build only" >&2
+	exit 1
+fi
+[ -n "$IPKG_INSTROOT" ] && exit 0
+# an upgrade replaces the file only: a loaded wl_sta stays the previous build until whoever loaded it reloads it
+if grep -q '^wl_sta ' /proc/modules 2>/dev/null; then
+	echo "kmod-wl-sta: wl.ko matched ($WANT); module installed." >&2
+	echo "kmod-wl-sta: wl_sta is loaded and stays the previous build until it is reloaded" >&2
+	echo "kmod-wl-sta: (wl-sta-uplink: /etc/init.d/wl-sta-uplink restart)." >&2
+else
+	echo "kmod-wl-sta: wl.ko matched ($WANT); module installed, NOT loaded." >&2
+	echo "kmod-wl-sta: the wl-sta-uplink service loads it; a plain 'insmod wl_sta' is inert (arm=0)." >&2
+fi
+exit 0

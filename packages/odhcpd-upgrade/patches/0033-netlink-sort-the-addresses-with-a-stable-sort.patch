@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 06:56:27 +1100
+Subject: [PATCH 33/33] netlink: sort the addresses with a stable sort
+
+With musl's qsort() the order of equally preferred prefixes, and the DNS server taken from them, differ from glibc's.
+---
+ src/netlink.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/netlink.c b/src/netlink.c
+index 39f6245..c6d6eff 100644
+--- a/src/netlink.c
++++ b/src/netlink.c
+@@ -669,7 +669,16 @@ ssize_t netlink_get_interface_addrs(int ifindex, bool v6, struct odhcpd_ipaddr *
+ 	time_t now = odhcpd_time();
+ 	struct odhcpd_ipaddr *addr = *addrs;
+ 
+-	qsort(addr, ctxt.ret, sizeof(*addr), v6 ? prefix6_cmp : prefix_cmp);
++	/* a stable sort, which glibc's qsort() is and musl's isn't: equal addresses keep the kernel's order */
++	for (ssize_t i = 1; i < ctxt.ret; ++i) {
++		struct odhcpd_ipaddr tmp = addr[i];
++		ssize_t j = i;
++
++		for (; j > 0 && (v6 ? prefix6_cmp : prefix_cmp)(&addr[j - 1], &tmp) > 0; --j)
++			addr[j] = addr[j - 1];
++
++		addr[j] = tmp;
++	}
+ 
+ 	for (ssize_t i = 0; i < ctxt.ret; ++i) {
+ 		if (addr[i].preferred < UINT32_MAX - now)
+-- 
+2.43.0
+

@@ -1,0 +1,101 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# /etc/init.d/packet-steering (package packet-steering): receive packet steering for the stock Ethernet ports and
+# xDSL netdevs, onto the CPUs the driver's RX thread does not use. See /lib/functions/packet-steering.sh.
+# S20, after the stock brcm_kthrd_prios (S19), which pins bcmsw_rx and bcmxtm_rx: before it the threads may run on
+# any CPU and the mask would come out empty. 'start' computes the masks, writes them to the candidate netdevs present
+# and leaves them in /var/run/packet-steering for the hotplug hook (a netdev that appears later: ptm0 when the xDSL
+# line trains); 'stop' writes back what it found. A start first writes back what an earlier start found, so a change
+# of the configuration (enabled 0 included) takes effect. Configuration: /etc/config/packet_steering; 'restart' applies a
+# change.
+START=20
+EXTRA_COMMANDS="status"
+EXTRA_HELP="	status	the masks in use and every candidate netdev's rps_cpus"
+
+. ${IPKG_INSTROOT}/lib/functions/packet-steering.sh
+
+# ps_compute KIND THREAD MASK_OPTION: prints the hex mask for KIND, or nothing (and says why)
+ps_compute() {
+	local kind=$1 thread=$2 opt=$3 online rx m
+	online=$(ps_online)
+	if [ "$online" -eq 0 ]; then
+		ps_log "no online CPU found in $PS_PROC/stat; $kind netdevs left alone"
+		return 0
+	fi
+	if [ -n "$opt" ] && [ "$opt" != auto ]; then
+		case "$opt" in
+		*[!0-9a-fA-F]*)
+			ps_log "mask '$opt' is not a hex CPU mask; $kind netdevs left alone"
+			return 0
+			;;
+		esac
+		m=$((0x$opt & online))
+	else
+		if ! rx=$(ps_thread_mask "$thread"); then
+			ps_log "no $thread thread; $kind netdevs left alone"
+			return 0
+		fi
+		m=$((online & ~rx))
+		if [ "$m" -eq 0 ]; then
+			ps_log "$thread may run on every online CPU ($(printf %x "$rx")), so no CPU is free of it; $kind netdevs left alone"
+			return 0
+		fi
+	fi
+	[ "$m" -eq 0 ] && { ps_log "mask '$opt' names no online CPU; $kind netdevs left alone"; return 0; }
+	printf '%x\n' "$m"
+}
+
+ps_start() {
+	local enabled opt sel me mx dev kind m done=""
+	[ -d "$PS_STATE" ] && ps_restore_all
+	enabled=$($PS_UCI -q get packet_steering.global.enabled)
+	if [ "${enabled:-1}" != 1 ]; then
+		ps_log "disabled (packet_steering.global.enabled $enabled)"
+		return 0
+	fi
+	opt=$($PS_UCI -q get packet_steering.global.mask)
+	sel=$($PS_UCI -q get packet_steering.global.device)
+	me=$(ps_compute enet bcmsw_rx "$opt")
+	mx=$(ps_compute xtm bcmxtm_rx "$opt")
+	[ -z "$me" ] && [ -z "$mx" ] && return 0
+	mkdir -p "$PS_STATE"
+	echo "$me" >"$PS_STATE/mask.enet"
+	echo "$mx" >"$PS_STATE/mask.xtm"
+	echo "$sel" >"$PS_STATE/devices"
+	for dev in "$PS_SYSNET"/*; do
+		dev=${dev##*/}
+		kind=$(ps_kind "$dev") || continue
+		ps_selected "$dev" || continue
+		m=$(ps_mask_for "$kind")
+		[ -n "$m" ] || continue
+		ps_apply "$dev" "$m" && done="$done $dev:$m"
+	done
+	ps_log "rps_cpus set:${done:- none}"
+	return 0
+}
+
+start() {
+	ps_locked ps_start
+}
+
+stop() {
+	ps_locked ps_restore_all
+}
+
+status() {
+	local k m dev f v
+	for k in enet xtm; do
+		m=$(ps_mask_for "$k")
+		echo "mask.$k: ${m:-(not set)}"
+	done
+	echo "devices: $(cat "$PS_STATE/devices" 2>/dev/null)"
+	for dev in "$PS_SYSNET"/*; do
+		dev=${dev##*/}
+		ps_kind "$dev" >/dev/null || continue
+		for f in "$PS_SYSNET/$dev"/queues/rx-*/rps_cpus; do
+			[ -f "$f" ] || continue
+			read -r v <"$f"
+			echo "$dev ${f%/rps_cpus}: $v" | sed "s|$PS_SYSNET/$dev/queues/||"
+		done
+	done
+}

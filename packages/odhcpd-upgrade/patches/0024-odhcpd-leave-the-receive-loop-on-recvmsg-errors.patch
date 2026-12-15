@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: YAMAMOTO Masaya <pandax381@gmail.com>
+Date: Tue, 23 Jun 2026 03:30:56 +0900
+Subject: [PATCH 24/33] odhcpd: leave the receive loop on recvmsg errors
+
+recvmsg() errors other than EAGAIN restart the receive loop without a
+log entry, so an error that repeats keeps the loop busy without a
+trace. Leave the loop on such errors and log them; uloop calls the
+handler again while the socket is readable. Retry on EINTR.
+
+Signed-off-by: YAMAMOTO Masaya <pandax381@gmail.com>
+[reworded the commit message, dropped an else after continue]
+Link: https://github.com/openwrt/odhcpd/pull/403
+Signed-off-by: John Crispin <john@phrozen.org>
+(cherry picked from commit 1e7cc9f5804f00c7816b7710985a1198faafdc45)
+---
+ src/odhcpd.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/odhcpd.c b/src/odhcpd.c
+index f55aaa5..76306b9 100644
+--- a/src/odhcpd.c
++++ b/src/odhcpd.c
+@@ -341,10 +341,11 @@ static void odhcpd_receive_packets(struct uloop_fd *u, _unused unsigned int even
+ 
+ 		ssize_t len = recvmsg(u->fd, &msg, MSG_DONTWAIT);
+ 		if (len < 0) {
+-			if (errno == EAGAIN)
+-				break;
+-			else
++			if (errno == EINTR)
+ 				continue;
++			if (errno != EAGAIN)
++				syslog(LOG_ERR, "Failed to recvmsg %d (%m)", u->fd);
++			break;
+ 		}
+ 
+ 
+-- 
+2.43.0
+

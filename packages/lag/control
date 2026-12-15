@@ -1,0 +1,16 @@
+Package: lag
+Version: 2026.11.20-3
+Architecture: all
+Depends: kmod-bonding-bcm, kmod-enet-bond-glue
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: packages/lag
+SourceDateEpoch: 1794873600
+License: GPL-3.0-or-later
+Section: net
+Priority: optional
+Description: LAN link aggregation: bond0 over SF2 LAN ports in br-lan (802.3ad/LACP or static).
+ /etc/init.d/lag (S99) builds bond0 from the LAN ports in /etc/config/lag after netifd has built the bridge,
+ with bonding.ko and the enet glue, so the SF2 switch trunks the members, CPU broadcasts leave once, and routed
+ flows over the bond stay offloaded. A boot guard keeps link aggregation off after a start that did not complete;
+ a hotplug hook puts bond0 back when netifd rebuilds the bridge. Installed disabled (lag.global.enabled 0).
+ Starts and stops the optional lag-linkwatch add-on (early link-loss report) when it is installed.

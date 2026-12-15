@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+"""Offline test of the wireguard netifd protocol handler under the stock 20.3.c userland.
+
+Runs the handler the way netifd does (`cd /lib/netifd/proto; ./wireguard.sh wireguard setup <iface> <json> <ifname>`)
+inside bubblewrap, with the stock root filesystem mounted read-only, so the shell is the stock BusyBox 1.31.1 ash
+(ARM, run by qemu-arm through the host binfmt handler with the F flag), and /lib/functions.sh, netifd-proto.sh,
+jshn and uci are the stock ones. `ip`, `wg`, `ubus`, `modprobe`/`insmod` and `logger` are stubs that record their
+arguments (`ubus` records the JSON netifd would receive); nothing touches the host network or kernel.
+
+Usage: run.py --rootfs ROOTFS --handler wireguard.sh [--upstream upstream-wireguard.sh] --out OUTDIR
+With --upstream (OpenWrt's file, e.g. openwrt-24.10 package/network/utils/wireguard-tools/files/wireguard.sh),
+each comparable case also runs upstream's handler and the two recordings are diffed.
+Keys below are throwaway test keys generated for these fixtures; they protect nothing.
+"""
+import argparse, difflib, json, os, re, shutil, subprocess, sys, tempfile
+
+HOOK = None
+
+K = {  # private, public
+    "if":  ("ECGSgDh/HIa8X5lbjuU247a1o20bI8C469qQ7tzr82U=", "Ia6oSs/OZdw9cYnWRecUyfsb7L3tgJUGtcpFnJhM+Ug="),
+    "p1":  ("IEDb/juSrnKb+/KmM0v91Ahc0CfDyd+oFDYEGY9dzW8=", "GEu67R+f/B7DckdTOLbBHDvpf5PbAgj6z1p0vW2C9mg="),
+    "p2":  ("QFC19r2ksrb/i3KX44YS08yRvNLpXuv3RONhw1dZ3kg=", "kpQt1FzkDQ8P7IkamlnH0cJ0gP4wMyRPJvuvuH/k/Qw="),
+    # public keys only (the endpoint cases need more peers)
+    "p3":  (None, "sQ1RnpNc84jlp79bDZkDad7A/qUwuCyLj4GiPNrF3Wk="),
+    "p4":  (None, "rrsy6WaKXpQEjiDTn08EmF0wYMeaY5wp1mdXiN4A8Ek="),
+    "p5":  (None, "ovebf5jHd2mLOMiWtB3dvIIxV2YDk7wEzO7+DLX+lgM="),
+    "p6":  (None, "0zQEkVpOAb2Fs/HrCeM2iPzoBvbK9iCwgoDrbsJ3RBM="),
+}
+PSK = "qk5WT3U2U7eGFXGLn1+VrXXNzRzzrEHwIqPoqzVXB/0="
+GENKEY = "YF0gJtRbtj5eCgqJJ9Y0NUXF7mqf0cZEFLzBdg6mWXk="
+
+STUB_LOG = 'echo "$(basename "$0") $*" >> /tmp/rec.log\n'
+STUBS = {
+    "ip": "#!/bin/sh\n" + 'echo "ip $*" >> /tmp/rec.log\n' + r'''
+case "$1 $2" in
+"link add")
+	[ -e /tmp/.fail-link-add ] && { echo "RTNETLINK answers: Operation not supported" >&2; exit 2; }
+	[ -e "/tmp/.link-$4" ] && { echo "RTNETLINK answers: File exists" >&2; exit 2; }
+	: > "/tmp/.link-$4"
+	n=$(($(cat /tmp/.ifindex 2>/dev/null || echo 10) + 1)); echo $n > /tmp/.ifindex
+	mkdir -p "/sys/class/net/$4"; echo $n > "/sys/class/net/$4/ifindex" ;;
+"link del")
+	[ -e "/tmp/.link-$4" ] || { echo "Cannot find device \"$4\"" >&2; exit 1; }
+	rm -rf "/tmp/.link-$4" "/tmp/.wgconf-$4" "/tmp/.wgstate-$4" "/sys/class/net/$4" ;;
+esac
+exit 0
+''',
+    "kmodloader": "#!/bin/sh\n" + STUB_LOG + r'''
+case "$(basename "$0")" in
+modprobe|insmod)
+	[ -e /tmp/.fail-modprobe ] && exit 1
+	mkdir -p /sys/module/wireguard ;;
+esac
+exit 0
+''',
+    "ubus": "#!/bin/sh\n" + STUB_LOG + "exit 0\n",
+    "logger": "#!/bin/sh\n" + STUB_LOG + "exit 0\n",
+    # wg keeps per-link state in /tmp/.wgstate-IF ("key endpoint keepalive", "-" for none). Endpoint names
+    # resolve through /tmp/.resolve ("name address" lines); any other name fails as wg does when DNS doesn't
+    # answer: after STALL s with wg's default retries (it stands for 15 retries with back-off, 155 s in the
+    # qemu run), after LOOKUP s with WG_ENDPOINT_RESOLUTION_RETRIES=0 (one resolver timeout, about 5 s).
+    "wg": "#!/bin/sh\n" + 'echo "wg $*$(case "$1" in set|setconf) echo " [retries=${WG_ENDPOINT_RESOLUTION_RETRIES-default}]";; esac)" >> /tmp/rec.log\n' + r'''
+STALL=4; LOOKUP=1
+resolve() {
+	case "$1" in \[*) echo "$1"; return 0 ;; esac
+	h=${1%:*}; p=${1##*:}
+	case "$h" in *[!0-9.]*) ;; *) echo "$1"; return 0 ;; esac
+	a=$(awk -v h="$h" '$1 == h { print $2; exit }' /tmp/.resolve 2>/dev/null)
+	if [ -n "$a" ]; then
+		case "$a" in *:*) echo "[$a]:$p" ;; *) echo "$a:$p" ;; esac
+		return 0
+	fi
+	if [ "${WG_ENDPOINT_RESOLUTION_RETRIES-15}" = 0 ]; then sleep $LOOKUP; else sleep $STALL; fi
+	echo "Try again: \`$1'" >&2
+	return 1
+}
+lock() { while ! mkdir /tmp/.wglock 2>/dev/null; do :; done; }
+unlock() { rmdir /tmp/.wglock; }
+case "$1" in
+genkey) echo "''' + GENKEY + r'''" ;;
+setconf)
+	echo "  mode $(ls -ln "$3" | cut -c1-10)" >> /tmp/rec.log
+	sed 's/^/  | /' "$3" >> /tmp/rec.log
+	[ -e "/tmp/.link-$2" ] || { echo "Unable to modify interface: No such device" >&2; exit 1; }
+	k="$(sed -n 's/^PrivateKey=//p' "$3")"
+	[ ${#k} -eq 44 ] || { echo "Key is not the correct length or format: \`$k'" >&2; exit 1; }
+	awk -F= '
+		/^\[Peer\]/ { if (pk != "") print pk, ep, ka; pk = ""; ep = "-"; ka = "-" }
+		/^PublicKey=/ { pk = substr($0, 11) }
+		/^Endpoint=/ { ep = substr($0, 10) }
+		/^PersistentKeepalive=/ { ka = substr($0, 21) }
+		END { if (pk != "") print pk, ep, ka }' "$3" > "/tmp/.wgparse-$2"
+	: > "/tmp/.wgnew-$2"
+	while read -r pk ep ka; do
+		if [ "$ep" != - ]; then ep=$(resolve "$ep") || { echo "Configuration parsing error" >&2; exit 1; }; fi
+		echo "$pk $ep $ka" >> "/tmp/.wgnew-$2"
+	done < "/tmp/.wgparse-$2"
+	lock; mv "/tmp/.wgnew-$2" "/tmp/.wgstate-$2"; unlock
+	cp "$3" "/tmp/.wgconf-$2" ;;
+set)
+	[ -e "/tmp/.link-$2" ] || { echo "Unable to modify interface: No such device" >&2; exit 1; }
+	i=$2; shift 2
+	[ "$1" = peer ] || exit 0
+	pk=$2; shift 2; ep=""; ka=""
+	while [ $# -gt 0 ]; do
+		case "$1" in endpoint) ep=$2; shift 2 ;; persistent-keepalive) ka=$2; shift 2 ;; *) shift ;; esac
+	done
+	if [ -n "$ep" ]; then ep=$(resolve "$ep") || { echo "Configuration parsing error" >&2; exit 1; }; fi
+	lock
+	awk -v pk="$pk" -v ep="$ep" -v ka="$ka" '$1 == pk { if (ep != "") $2 = ep; if (ka != "") $3 = ka } { print }' \
+		"/tmp/.wgstate-$i" > "/tmp/.wgset-$i" && mv "/tmp/.wgset-$i" "/tmp/.wgstate-$i"
+	unlock ;;
+show)
+	[ "$3" = endpoints ] && [ -e "/tmp/.wgstate-$2" ] && awk '{ print $1 "\t" ($2 == "-" ? "(none)" : $2) }' "/tmp/.wgstate-$2" ;;
+esac
+exit 0
+''',
+}
+
+
+def uci(sections):
+    out = []
+    for kind, name, opts in sections:
+        out.append(f"config {kind}" + (f" '{name}'" if name else ""))
+        for k, v in opts.items():
+            for item in (v if isinstance(v, list) else [v]):
+                out.append(f"\t{'list' if isinstance(v, list) else 'option'} {k} '{item}'")
+        out.append("")
+    return "\n".join(out) + "\n"
+
+
+LAN = ("interface", "lan", {"ifname": "eth0", "proto": "static", "ipaddr": "192.168.0.1", "netmask": "255.255.255.0"})
+
+
+def wg0(**o):
+    base = {"proto": "wireguard", "private_key": K["if"][0], "listen_port": "51820"}
+    base.update(o)
+    return ("interface", "wg0", {k: v for k, v in base.items() if v is not None})
+
+
+def peer(name, **o):
+    return ("wireguard_wg0", name, o)
+
+
+NAMEPEER = peer("remote", public_key=K["p1"][1], allowed_ips=["10.99.0.2/32"], route_allowed_ips="1",
+                endpoint_host="vpn.example.net", endpoint_port="51820", persistent_keepalive="25")
+
+# Runs the setup the way netifd does, times it, then the case's "after" steps in the same sandbox (so a
+# background endpoint retry keeps running). $1 is the interface JSON.
+DRIVER = r'''
+mark() { echo "--- $* (+$(awk -v t0="$T0" '{ printf "%.1f", $1 - t0 }' /proc/uptime) s)" >> /tmp/rec.log; }
+snap() {
+	{ echo "--- state:"; sed 's/^/  wg /' /tmp/.wgstate-wg0 2>/dev/null
+	  for f in /tmp/wireguard/wg0.pending /tmp/wireguard/wg0.retry.pid; do [ -e "$f" ] && sed "s|^|  ${f##*/}: |" "$f"; done
+	  p=$(cat /tmp/wireguard/wg0.retry.pid 2>/dev/null); [ -n "$p" ] && [ -d "/proc/$p" ] && echo "  retry running"
+	  [ -d /sys/class/net/wg0 ] && echo "  link ifindex $(cat /sys/class/net/wg0/ifindex)"; } >> /tmp/rec.log
+}
+waitfor() { local n=$1; shift; while [ $n -gt 0 ]; do eval "$*" && return 0; sleep 1; n=$((n - 1)); done
+	echo "--- waitfor timed out: $*" >> /tmp/rec.log; return 1; }
+T0=$(cut -d' ' -f1 /proc/uptime)
+./wireguard.sh wireguard setup wg0 "$1" wg0
+rc=$?
+awk -v t0="$T0" -v rc=$rc '{ printf "%d %.2f\n", rc, $1 - t0 }' /proc/uptime > /tmp/.setup-time
+'''
+
+
+CASES = [
+    # name, UCI sections, comparable with upstream, flags
+    ("two-peers", [LAN, wg0(addresses=["10.99.0.1/24", "fd00:99::1/64"], mtu="1420", fwmark="0x51"),
+                   peer("remote", public_key=K["p1"][1], preshared_key=PSK, allowed_ips=["10.99.0.2/32", "198.51.100.0/24"],
+                        route_allowed_ips="1", endpoint_host="198.51.100.91", endpoint_port="51820",
+                        persistent_keepalive="25"),
+                   peer("phone", public_key=K["p2"][1], allowed_ips=["10.99.0.3"], route_allowed_ips="0")],
+     True, {}),
+    ("one-peer-route-0", [LAN, wg0(addresses=["10.99.0.1/24"]),
+                          peer("remote", public_key=K["p1"][1], allowed_ips=["0.0.0.0/0"], route_allowed_ips="0",
+                               endpoint_host="vpn.example.net")],
+     True, {"resolve": {"vpn.example.net": "203.0.113.5"}}),
+    ("ipv6", [LAN, wg0(addresses=["10.99.0.1/24", "fd00:99::1/64", "fd00:98::1"], ip6prefix=["fd00:97::/48"]),
+              peer("v6", public_key=K["p1"][1], allowed_ips=["::/0", "fd00:99::2/128", "fd00:96::5", "10.99.0.2/32"],
+                   route_allowed_ips="1", endpoint_host="2001:db8::91", endpoint_port="51821")],
+     True, {}),
+    ("disabled-and-keyless-peers", [LAN, wg0(addresses=["10.99.0.1/24"]),
+                                    peer("off", public_key=K["p1"][1], allowed_ips=["10.99.0.2/32"], disabled="1",
+                                         route_allowed_ips="1"),
+                                    peer("nokey", allowed_ips=["10.99.0.4/32"], route_allowed_ips="1"),
+                                    peer("ok", public_key=K["p2"][1], allowed_ips=["10.99.0.3/32"], route_allowed_ips="1")],
+     True, {}),
+    ("generate-key", [LAN, wg0(private_key="generate", addresses=["10.99.0.1/24"]),
+                      peer("remote", public_key=K["p1"][1], allowed_ips=["10.99.0.2/32"])],
+     True, {}),
+    ("generate-key-pending-changes", [LAN, wg0(private_key="generate", addresses=["10.99.0.1/24"]),
+                                      peer("remote", public_key=K["p1"][1], allowed_ips=["10.99.0.2/32"])],
+     True, {"pending": "network.lan.proto='dhcp'\n"}),
+    ("nohostroute", [LAN, wg0(addresses=["10.99.0.1/24"], nohostroute="1"),
+                     peer("remote", public_key=K["p1"][1], allowed_ips=["10.99.0.2/32"], endpoint_host="198.51.100.91")],
+     True, {}),
+    ("missing-key", [LAN, wg0(private_key=None, addresses=["10.99.0.1/24"]),
+                     peer("remote", public_key=K["p1"][1], allowed_ips=["10.99.0.2/32"])],
+     True, {}),
+    ("module-not-loaded", [LAN, wg0(addresses=["10.99.0.1/24"]),
+                           peer("remote", public_key=K["p1"][1], allowed_ips=["10.99.0.2/32"])],
+     False, {"module": False}),
+    ("module-load-fails", [LAN, wg0(addresses=["10.99.0.1/24"]),
+                           peer("remote", public_key=K["p1"][1], allowed_ips=["10.99.0.2/32"])],
+     False, {"module": False, "fail_modprobe": True}),
+    ("gui-style-ipv6-0-debug", [LAN, wg0(addresses=["172.23.1.1/24", "fd12:3456:789a:2301::1/120"], enabled="1",
+                                         ipv6="0", log_level="debug"),
+                                peer("phone", public_key=K["p2"][1], allowed_ips=["172.23.1.2/32", "fd12:3456:789a:2301::2/128"],
+                                     route_allowed_ips="1", wan_access="1", lan_access="1")],
+     False, {}),
+    ("gui-style-enabled-0", [LAN, wg0(addresses=["172.23.1.1/24"], enabled="0"),
+                             peer("phone", public_key=K["p2"][1], allowed_ips=["172.23.1.2/32"])],
+     False, {}),
+    # endpoint names (an unresolvable name used to hold 'wg setconf' for about 155 s)
+    ("name-resolvable", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
+     True, {"resolve": {"vpn.example.net": "203.0.113.5"}}),
+    ("name-unresolvable", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER,
+                           peer("phone", public_key=K["p2"][1], allowed_ips=["10.99.0.3/32"], route_allowed_ips="1")],
+     True, {"after": "sleep 1; snap"}),
+    ("name-resolves-later", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
+     False, {"after": "snap; mark resolvable; echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; "
+                      "waitfor 12 'grep -q \"network.interface up\" /tmp/rec.log'; snap; mark done"}),
+    ("name-resolves-later-nohostroute", [LAN, wg0(addresses=["10.99.0.1/24"], nohostroute="1"), NAMEPEER],
+     False, {"after": "mark resolvable; echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; "
+                      "waitfor 12 '! [ -e /tmp/wireguard/wg0.retry.pid ]'; snap; mark done"}),
+    ("name-hotplug-wake", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
+     False, {"after": "mark resolvable; echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; "
+                      "ACTION=ifup INTERFACE=wg0 sh /tmp/hook; ACTION=ifdown INTERFACE=wan sh /tmp/hook; sleep 1; "
+                      "mark hotplug-wan; ACTION=ifup INTERFACE=wan sh /tmp/hook; "
+                      "waitfor 12 'grep -q \"network.interface up\" /tmp/rec.log'; mark done"}),
+    ("name-link-replaced", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
+     False, {"after": "p=$(cat /tmp/wireguard/wg0.retry.pid); echo 99 > /sys/class/net/wg0/ifindex; "
+                      "echo 'other pending' > /tmp/wireguard/wg0.pending; "
+                      "echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; kill -USR1 $p; sleep 2; snap; "
+                      "[ -d /proc/$p ] && echo '--- old retry still running' >> /tmp/rec.log"}),
+    ("name-teardown-stops-retry", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
+     False, {"after": "snap; mark teardown; ./wireguard.sh wireguard teardown wg0 \"$1\" wg0; sleep 1; snap"}),
+    ("names-mixed", [LAN, wg0(addresses=["10.99.0.1/24", "fd00:99::1/64"]),
+                     peer("v4lit", public_key=K["p1"][1], allowed_ips=["10.99.0.2/32"], endpoint_host="198.51.100.91",
+                          endpoint_port="51820", persistent_keepalive="25"),
+                     peer("v6lit", public_key=K["p2"][1], allowed_ips=["10.99.0.3/32"], endpoint_host="2001:db8::91",
+                          endpoint_port="51821"),
+                     peer("v6name", public_key=K["p3"][1], allowed_ips=["10.99.0.4/32"], endpoint_host="v6.example.net",
+                          persistent_keepalive="15"),
+                     peer("bad1", public_key=K["p4"][1], allowed_ips=["10.99.0.5/32"], endpoint_host="bad1.example.net",
+                          endpoint_port="51900", persistent_keepalive="25"),
+                     peer("bad2", public_key=K["p5"][1], allowed_ips=["10.99.0.6/32"], endpoint_host="bad2.example.net"),
+                     peer("dialin", public_key=K["p6"][1], allowed_ips=["10.99.0.7/32"], persistent_keepalive="25")],
+     True, {"resolve": {"v6.example.net": "2001:db8::7"},
+            "after": "sleep 1; snap; mark resolvable; echo 'bad2.example.net 198.51.100.9' >> /tmp/.resolve; "
+                     "ACTION=ifup INTERFACE=wan sh /tmp/hook; waitfor 12 'grep -q \"network.interface up\" /tmp/rec.log'; "
+                     "snap; mark done"}),
+]
+
+
+def run_handler(rootfs, handler, usrbin, case, workdir):
+    name, sections, _, flags = case
+    tmp, sysd, etc, netifd = (os.path.join(workdir, d) for d in ("tmp", "sys", "etc-config", "netifd"))
+    for d in (tmp, sysd, etc):
+        os.makedirs(d)
+    if flags.get("module", True):
+        os.makedirs(os.path.join(sysd, "module", "wireguard"))
+    if flags.get("fail_modprobe"):
+        open(os.path.join(tmp, ".fail-modprobe"), "w").close()
+    if flags.get("resolve"):
+        with open(os.path.join(tmp, ".resolve"), "w") as f:
+            f.writelines(f"{n} {a}\n" for n, a in flags["resolve"].items())
+    shutil.copy(HOOK, os.path.join(tmp, "hook"))
+    if flags.get("pending"):  # someone else's staged, uncommitted change
+        os.makedirs(os.path.join(tmp, ".uci"))
+        open(os.path.join(tmp, ".uci", "network"), "w").write(flags["pending"])
+    shutil.copytree(os.path.join(rootfs, "lib/netifd"), netifd, symlinks=True)
+    shutil.copy(handler, os.path.join(netifd, "proto", "wireguard.sh"))
+    os.chmod(os.path.join(netifd, "proto", "wireguard.sh"), 0o755)
+    with open(os.path.join(etc, "network"), "w") as f:
+        f.write(uci(sections))
+    stubs = os.path.join(workdir, "stubs")
+    os.makedirs(stubs)
+    for n in ("ip", "kmodloader", "ubus"):
+        p = os.path.join(stubs, n)
+        open(p, "w").write(STUBS[n])
+        os.chmod(p, 0o755)
+    iface = next(o for k, n, o in sections if n == "wg0")
+    data = json.dumps({k: (int(v) if k in ("listen_port", "mtu") else v)
+                       for k, v in iface.items() if k in ("private_key", "listen_port", "mtu", "fwmark")},
+                      separators=(",", ":"))
+    base = ["bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--die-with-parent", "--new-session",
+            "--ro-bind", rootfs, "/", "--proc", "/proc", "--dev", "/dev",
+            "--ro-bind", usrbin, "/usr/bin", "--ro-bind", netifd, "/lib/netifd",
+            "--bind", etc, "/etc/config", "--bind", tmp, "/tmp", "--bind", sysd, "/sys",
+            "--ro-bind", os.path.join(stubs, "ip"), "/usr/libexec/ip-full",
+            "--ro-bind", os.path.join(stubs, "ubus"), "/bin/ubus",
+            "--ro-bind", os.path.join(stubs, "kmodloader"), "/sbin/kmodloader",
+            "--chdir", "/lib/netifd/proto", "--clearenv",
+            "--setenv", "PATH", "/usr/sbin:/usr/bin:/sbin:/bin", "--"]
+    steps = {}
+    log = os.path.join(tmp, "rec.log")
+    driver = DRIVER + flags.get("after", "") + "\nexit $rc\n"
+    for step, argv in (("dump", ["./wireguard.sh", "", "dump"]),
+                       ("setup", ["/bin/sh", "-c", driver, "sh", data]),
+                       ("teardown", ["./wireguard.sh", "wireguard", "teardown", "wg0", data, "wg0"])):
+        if os.path.exists(log):
+            os.remove(log)
+        p = subprocess.run(base + argv, capture_output=True, text=True, timeout=180)
+        rec = open(log).read().splitlines() if os.path.exists(log) else []
+        steps[step] = {"rc": p.returncode, "stdout": p.stdout.strip().splitlines(),
+                       "stderr": p.stderr.strip().splitlines(), "recorded": rec}
+        if step == "setup":
+            rc_t = open(os.path.join(tmp, ".setup-time")).read().split()
+            steps[step]["handler_rc"], steps[step]["elapsed"] = int(rc_t[0]), float(rc_t[1])
+            steps[step]["leftover_wg_cfg"] = os.path.exists(os.path.join(tmp, "wireguard", "wg0"))
+            steps[step]["link_present_after"] = os.path.exists(os.path.join(tmp, ".link-wg0"))
+    steps["teardown"]["link_present_after"] = os.path.exists(os.path.join(tmp, ".link-wg0"))
+    steps["network_after"] = open(os.path.join(etc, "network")).read().splitlines()
+    return steps
+
+
+def flat(steps):
+    lines = []
+    for s in ("dump", "setup", "teardown"):
+        st = steps[s]
+        lines.append(f"## {s} rc={st['rc']}")
+        lines += ["  stdout: " + l for l in st["stdout"]]
+        lines += ["  stderr: " + l for l in st["stderr"]]
+        lines += st["recorded"]
+        for k in ("leftover_wg_cfg", "link_present_after"):
+            if k in st:
+                lines.append(f"  {k}={st[k]}")
+    lines.append("## /etc/config/network after: private_key " +
+                 " ".join(l.split("'")[1] for l in steps["network_after"] if "private_key" in l) +
+                 ", lan proto " + " ".join(l.split("'")[1] for l in steps["network_after"] if "option proto 'static'" in l
+                                           or "option proto 'dhcp'" in l))
+    return lines
+
+
+def netifd_view(steps):
+    """What netifd sees from the setup (the ubus calls before any "after" step) and the handler's exit status."""
+    rec = steps["setup"]["recorded"]
+    rec = rec[:next((i for i, l in enumerate(rec) if l.startswith("--- ")), len(rec))]
+    return [f"rc={steps['setup']['handler_rc']}"] + [l for l in rec if l.startswith("ubus ")]
+
+
+def state(rec, nth=-1):
+    """Peer lines ("key endpoint keepalive") of the nth "--- state:" snapshot, plus its other lines."""
+    snaps, cur = [], None
+    for l in rec:
+        if l == "--- state:":
+            cur = []
+            snaps.append(cur)
+        elif cur is not None and l.startswith("  "):
+            cur.append(l.strip())
+        else:
+            cur = None
+    return snaps[nth] if snaps else []
+
+
+def host_deps(rec):
+    return sorted(m.group(1) for l in rec if "notify_proto" in l for m in [re.search(r'"host": "([^"]+)"', l)] if m)
+
+
+def mark_time(rec, name):
+    return next((float(l.split("(+")[1].split(" s")[0]) for l in rec if l.startswith(f"--- {name} ")), None)
+
+
+def checks(name, e, limit=2.5):
+    """Expected behaviour of the endpoint-name cases (and that literal cases stay as upstream)."""
+    o = e["ours"]["setup"]
+    rec, up = o["recorded"], e.get("upstream", {}).get("setup")
+    p1, p2, p4, p5 = K["p1"][1], K["p2"][1], K["p4"][1], K["p5"][1]
+    c = []
+    # what netifd compares on "network reload": a switched-off interface has to count as changed
+    c.append(("handler declares enabled", any('[ "enabled", 7 ]' in l for l in e["ours"]["dump"]["stdout"])))
+    if name in ("two-peers", "ipv6", "nohostroute", "disabled-and-keyless-peers"):
+        c.append(("IP literals: identical to upstream", e.get("identical_to_upstream", True)))
+    if name in ("name-resolvable", "one-peer-route-0"):
+        c.append(("netifd sees the same as with upstream", netifd_view(e["ours"]) == netifd_view(e["upstream"]) if up else True))
+        c.append(("host dependency on the resolved address", host_deps(rec) == ["203.0.113.5"]))
+        c.append(("no background retry", not any("retry.pid" in l for l in rec)))
+    if name == "name-resolvable":
+        c.append(("endpoint and keepalive in one wg set", any(l.startswith(f"wg set wg0 peer {p1} endpoint vpn.example.net:51820 "
+                                                                          "persistent-keepalive 25 [retries=0]") for l in rec)))
+    if name.startswith("name-") and name != "name-resolvable" or name == "names-mixed":
+        c.append(("setup succeeds", o["handler_rc"] == 0))
+        # against the case whose name resolves at once, so that the host's speed under qemu doesn't count
+        c.append((f"setup quick (one 1 s lookup per name, in parallel: < {limit:.1f} s here)", o["elapsed"] < limit))
+        c.append(("interface sent up (proto_send_update)", any("notify_proto" in l and '"action": 0' in l for l in rec)))
+        c.append(("no name resolved with wg's default retries",
+                  not any(re.search(r"endpoint [a-z].*\[retries=default\]", l) or re.match(r"  \| Endpoint=[a-z]", l) for l in rec)))
+    if name == "name-unresolvable":
+        st = state(rec)
+        c.append(("peer present without endpoint, keepalive applied", f"wg {p1} - 25" in st))
+        c.append(("other peer unaffected", f"wg {p2} - -" in st))
+        c.append(("pending lists the peer", f"wg0.pending: {p1} vpn.example.net:51820 25" in st))
+        c.append(("background retry running", "retry running" in st))
+        c.append(("no host dependency", host_deps(rec) == []))
+        if up:
+            c.append(("upstream: setup fails", up["handler_rc"] != 0))
+            c.append(("upstream: setconf waits with default retries (stall)", up["elapsed"] >= 4 + 5))
+    if name == "name-resolves-later":
+        st0, st1 = state(rec, 0), state(rec, -1)
+        t = mark_time(rec, "done") - mark_time(rec, "resolvable")
+        c.append(("before: no endpoint", f"wg {p1} - 25" in st0))
+        c.append(("probe sets endpoint with keepalive 0, then keepalive 25",
+                  any(l.startswith(f"wg set wg0 peer {p1} endpoint vpn.example.net:51820 persistent-keepalive 0 [retries=0]") for l in rec)
+                  and any(l.startswith(f"wg set wg0 peer {p1} persistent-keepalive 25") for l in rec)))
+        c.append(("then the interface is set up again (ubus down, up)",
+                  [l.split()[3] for l in rec if re.match(r"ubus call network.interface (down|up) ", l)] == ["down", "up"]))
+        c.append((f"resolved by the first retry (~5 s; took {t:.1f} s)", 3 <= t <= 8))
+        c.append(("retry exited and cleaned up", "retry running" not in st1 and not any("pending" in l or "retry.pid" in l for l in st1)))
+    if name == "name-resolves-later-nohostroute":
+        st = state(rec)
+        c.append(("endpoint set, keepalive restored", f"wg {p1} 203.0.113.5:51820 25" in st))
+        c.append(("no interface restart", not any(re.match(r"ubus call network.interface (down|up) ", l) for l in rec)))
+        c.append(("retry exited and cleaned up", "retry running" not in st and not any("pending" in l for l in st)))
+    if name == "name-hotplug-wake":
+        t = mark_time(rec, "done") - mark_time(rec, "hotplug-wan")
+        c.append((f"wan ifup wakes the retry at once (< 3 s, before the 5 s timer; took {t:.1f} s)", t < 3))
+        before = rec[:next(i for i, l in enumerate(rec) if l.startswith("--- hotplug-wan"))]
+        c.append(("ifup of wg0 itself and ifdown of wan don't wake it", not any(l.startswith("wg set") and "[retries=0]" in l
+                                                                               for l in before[next(i for i, l in enumerate(before) if l.startswith("--- resolvable")):])))
+    if name == "name-link-replaced":
+        st = state(rec)
+        c.append(("a retry whose link was replaced exits without touching the newer files",
+                  "wg0.pending: other pending" in st and any(x.startswith("wg0.retry.pid: ") for x in st)
+                  and "retry running" not in st and "--- old retry still running" not in rec
+                  and not any(l.startswith("wg set") and "persistent-keepalive 0" in l for l in rec)))
+    if name == "name-teardown-stops-retry":
+        st = state(rec)
+        c.append(("teardown: retry stopped, files and link gone", st == []))
+    if name == "names-mixed":
+        st0, st1 = state(rec, 0), state(rec, -1)
+        c.append(("literals and resolvable v6 name applied; dial-in peer kept",
+                  all(x in st0 for x in (f"wg {K['p1'][1]} 198.51.100.91:51820 25", f"wg {p2} [2001:db8::91]:51821 -",
+                                         f"wg {K['p3'][1]} [2001:db8::7]:51820 15", f"wg {K['p6'][1]} - 25"))))
+        c.append(("both unresolvable peers present without endpoints", f"wg {p4} - 25" in st0 and f"wg {p5} - -" in st0))
+        c.append(("host dependencies for the literals and the resolved name",
+                  host_deps(rec[:next(i for i, l in enumerate(rec) if l.startswith("--- "))]) == sorted(["198.51.100.91", "2001:db8::91", "2001:db8::7"])))
+        c.append(("pending lists the two", sum(1 for x in st0 if x.startswith("wg0.pending: ")) == 2))
+        c.append(("one resolves later: endpoint set, the other stays pending, interface set up again",
+                  f"wg {p5} 198.51.100.9:51820 -" in st1 and any(l.startswith("ubus call network.interface up") for l in rec)))
+        if up:
+            c.append(("upstream: whole interface fails", up["handler_rc"] != 0))
+    return c
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("--rootfs", required=True)
+    a.add_argument("--handler", required=True)
+    a.add_argument("--upstream")
+    a.add_argument("--out", required=True)
+    a.add_argument("--only")
+    a.add_argument("--hook", help="the iface hotplug hook (default: next to the handler in the package root)")
+    o = a.parse_args()
+    global HOOK
+    HOOK = o.hook or os.path.join(os.path.dirname(os.path.realpath(o.handler)), "../../../etc/hotplug.d/iface/90-wireguard-endpoints")
+    rootfs = os.path.realpath(o.rootfs)
+    for need in ("bin/busybox", "sbin/uci", "lib/netifd/netifd-proto.sh", "usr/bin/jshn"):
+        if not os.path.exists(os.path.join(rootfs, need)):
+            sys.exit(f"{rootfs} lacks {need}")
+    os.makedirs(o.out, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="wgproto-")
+    usrbin = os.path.join(work, "usrbin")
+    shutil.copytree(os.path.join(rootfs, "usr/bin"), usrbin, symlinks=True)
+    for n in ("wg", "logger"):
+        p = os.path.join(usrbin, n)
+        if os.path.lexists(p):
+            os.remove(p)
+        open(p, "w").write(STUBS[n])
+        os.chmod(p, 0o755)
+    results, report = {}, []
+    for case in CASES:
+        name, _, comparable, _ = case
+        if o.only and name != o.only:
+            continue
+        ours = run_handler(rootfs, o.handler, usrbin, case, os.path.join(work, name + "-ours"))
+        entry = {"ours": ours}
+        report.append(f"# {name}")
+        report += flat(ours)
+        if o.upstream and comparable:
+            up = run_handler(rootfs, o.upstream, usrbin, case, os.path.join(work, name + "-upstream"))
+            entry["upstream"] = up
+            mine = [l.replace(', [ "enabled", 7 ]', "") for l in flat(ours)]   # declared on purpose, see checks()
+            diff = list(difflib.unified_diff(flat(up), mine, "upstream", "ours", lineterm="", n=1))
+            entry["identical_to_upstream"] = not diff
+            report.append(f"## diff upstream -> ours: {'identical' if not diff else str(len(diff)) + ' lines'}")
+            report += ["  " + l for l in diff]
+        results[name] = entry
+        report.append("")
+    json.dump(results, open(os.path.join(o.out, "results.json"), "w"), indent=1)
+    open(os.path.join(o.out, "report.txt"), "w").write("\n".join(report) + "\n")
+    shutil.rmtree(work)
+    fails = total = 0
+    limit = results["name-resolvable"]["ours"]["setup"]["elapsed"] + 1.6 if "name-resolvable" in results else 2.5
+    for n, e in results.items():
+        s = e["ours"]["setup"]
+        print(f"{n:32} setup rc={s['handler_rc']} {s['elapsed']:5.2f} s link={s['link_present_after']} "
+              f"cfg_left={s['leftover_wg_cfg']} teardown_link={e['ours']['teardown']['link_present_after']}"
+              + (f" upstream_identical={e['identical_to_upstream']} (upstream rc={e['upstream']['setup']['handler_rc']}"
+                 f" {e['upstream']['setup']['elapsed']:.2f} s)" if "identical_to_upstream" in e else ""))
+        for desc, good in checks(n, e, limit):
+            total += 1
+            fails += not good
+            print(f"  {'ok  ' if good else 'FAIL'} {desc}")
+    print(f"{total - fails}/{total} checks passed")
+    sys.exit(min(fails, 100))
+
+
+if __name__ == "__main__":
+    main()

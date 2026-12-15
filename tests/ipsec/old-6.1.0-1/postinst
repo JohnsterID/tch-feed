@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A new install is enabled and started, as OpenWrt's packages are (tch-gui-unhide's IPsec extra only ever runs
+# /etc/init.d/ipsec restart). With the default /etc/ipsec.conf, charon has no connection to offer. An upgrade keeps
+# the service's state; a running charon goes on with the old binaries until /etc/init.d/ipsec restart.
+# /etc/ipsec.d is created here, not shipped: tch-gui-unhide's extra replaces /etc/ipsec.d/cacerts with a symlink
+# to /etc/ssl/certs, and certificates and keys the user adds there must survive removal. opkg --force-reinstall is a
+# removal and a new install (stopped, disabled, enabled and started again), as for OpenWrt's packages.
+for d in aacerts acerts cacerts certs crls ocspcerts private reqs; do
+  [ -e "$IPKG_INSTROOT/etc/ipsec.d/$d" ] || [ -L "$IPKG_INSTROOT/etc/ipsec.d/$d" ] || mkdir -p "$IPKG_INSTROOT/etc/ipsec.d/$d"
+done
+[ -L "$IPKG_INSTROOT/etc/ipsec.d/private" ] || chmod 700 "$IPKG_INSTROOT/etc/ipsec.d/private"
+chmod 600 "$IPKG_INSTROOT/etc/ipsec.secrets"
+if [ -n "$IPKG_INSTROOT" ]; then
+  mkdir -p "$IPKG_INSTROOT/etc/rc.d"
+  ln -sf ../init.d/ipsec "$IPKG_INSTROOT/etc/rc.d/S90ipsec"
+  ln -sf ../init.d/ipsec "$IPKG_INSTROOT/etc/rc.d/K10ipsec"
+  exit 0
+fi
+if [ "${PKG_UPGRADE:-0}" = 1 ]; then
+  pidof charon > /dev/null &&
+    echo "strongswan-static: charon is still the previous version; /etc/init.d/ipsec restart (drops the SAs) uses the new one."
+  exit 0
+fi
+/etc/init.d/ipsec enable
+/etc/init.d/ipsec start
+exit 0

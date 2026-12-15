@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Enable the S00 hook; nothing is bound now (consumers would mix pairs). A new version gets a fresh try; a revert by
+# hand stays (the stock pair until `apply`).
+[ -n "$IPKG_INSTROOT" ] && exit 0
+/etc/init.d/libopenssl1.1-upgrade enable
+/etc/init.d/libopenssl1.1-upgrade reset >/dev/null
+if [ -e /etc/libopenssl1.1-upgrade/reverted ]; then
+	echo "libopenssl1.1-upgrade: kept the stock pair (reverted by hand); '/etc/init.d/libopenssl1.1-upgrade apply' binds OpenSSL 1.1.1zj-jz3 at the next reboot"
+elif grep -q ' /usr/lib/libcrypto.so.1.1 ' "${OSSLU_PROC:-/proc}/mounts" 2>/dev/null; then
+	echo "libopenssl1.1-upgrade: the running consumers keep the previous pair; this version binds at the next reboot"
+else
+	echo "libopenssl1.1-upgrade: installed; OpenSSL 1.1.1zj-jz3 binds at the next reboot (state: /etc/init.d/libopenssl1.1-upgrade state)"
+fi
+exit 0

@@ -1,0 +1,22 @@
+Package: wifimngr-tch
+Version: 2026.12.12-1
+Architecture: arm_cortex-a9
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: packages/wifimngr-tch (scripts/build-easymesh.py; libubox and ubus as pinned there)
+SourceDateEpoch: 1795132800
+License: GPL-3.0-or-later AND ISC AND BSD-3-Clause AND BSD-2-Clause AND LGPL-2.1-only AND MIT
+Section: net
+Priority: optional
+Description: IOPSYS wifimngr ubus API subset over the stock hostapd ubus API (20.3.c MR21.1 and MR22.1; EXPERIMENTAL).
+ For easymesh-agent: serves wifi.radio.<radio> and wifi.ap.<ifname> with the methods IOPSYS map-agent uses
+ (status, stats, stations, assoclist, scanresults, channels_info, opclass_preferences, disconnect, block_sta,
+ request_btm, request_neighbor, send_action, scan_ex, start_cac/stop_cac with the DFS rules of the dongle
+ firmware, set_qos_map, mbo_disallow_assoc, the radio AKM/cipher capabilities and vendor_id), wifi.bsta.<if>
+ over a wpa_supplicant control socket, and turns the stock station, BTM and beacon-report events into wifi.sta
+ events. With a dongle event tee it also reports association frames, BTM Responses, the EasyMesh R2 tunnelled
+ frames, probe requests and DPP action frames; without one these are not available. block_sta uses its own
+ runtime list on hostapd's dynamic ACL (never the user's wireless ACL); its entries and the MBO attribute it set
+ are released at exit, at the next start after a crash and by prerm. Methods not mapped answer "not supported".
+ The install gate refuses a board other than the DJA0231 or DJA0230, a hostapd other than the MR21.1 and
+ MR22.1 builds and unknown dongle firmware. The init script (system bus) is installed disabled; easymesh-agent runs its own
+ instance on a private bus.

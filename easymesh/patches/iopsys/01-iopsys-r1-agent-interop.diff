@@ -1,0 +1,100 @@
+--- a/map-controller/src/cntlr_cmdu.c
++++ b/map-controller/src/cntlr_cmdu.c
+@@ -567,9 +567,18 @@
+ 	if (ret)
+ 		goto out;
+ 
+-	ret = cntlr_gen_map_profile(c, resp, c->cfg.map_profile);
+-	if (ret)
+-		goto out;
++	/* tch-feed patch (tch mesh round 4): a Profile-1 agent whose Search carried no Multi-AP Profile TLV gets an R1
++	 * Response (SupportedRole, SupportedFreqBand, SupportedService only). The stock Technicolor R1 agent
++	 * rejects any other TLV in the Response ("UNEXPECTED TLV INSIDE CMDU") and never sends M1. */
++	{
++		struct node *rn = cntlr_find_node(c, dest);
++
++		if (!rn || rn->map_profile >= MULTIAP_PROFILE_2) {
++			ret = cntlr_gen_map_profile(c, resp, c->cfg.map_profile);
++			if (ret)
++				goto out;
++		}
++	}
+ 
+ #if (EASYMESH_VERSION > 2)
+ 	if (c->cfg.map_profile > MULTIAP_PROFILE_2) {
+@@ -646,6 +655,30 @@
+ 
+ 	e_auth = buf_get_be16((uint8_t *) &e_auth);
+ 
++	/* tch-feed patch (tch mesh round 4): the stock Technicolor R1 agent sends RF Bands 0x00 in M1. Take the band from
++	 * the operating classes in the M1's AP Radio Basic Capabilities TLV instead (81-84: 2.4 GHz, 115-130: 5 GHz). */
++	if (e_band == 0) {
++		struct tlv *bc = cmdu_peek_tlv(rx_cmdu, MAP_TLV_AP_RADIO_BASIC_CAPABILITIES);
++
++		if (bc && tlv_length(bc) >= 8) {
++			uint8_t *d = bc->data, nop = d[7];
++			int k, pos = 8;
++
++			for (k = 0; k < nop && pos + 3 <= tlv_length(bc); k++) {
++				uint8_t oc = d[pos], nn = d[pos + 2];
++
++				if (oc >= 81 && oc <= 84)
++					e_band |= WPS_RF_24GHZ;
++				else if (oc >= 115 && oc <= 130)
++					e_band |= WPS_RF_50GHZ;
++				pos += 3 + nn;
++			}
++			if (e_band == (WPS_RF_24GHZ | WPS_RF_50GHZ))
++				e_band = 0;
++			warn("M1 RF Bands 0: band %u from AP Radio Basic Capabilities\n", e_band);
++		}
++	}
++
+ 	if (c->cfg.enable_ts) {
+ 		ret = cntlr_gen_8021q_settings(c, resp);
+ 		if (ret)
+--- a/ieee1905/src/extensions/map/cmduchecker.c
++++ b/ieee1905/src/extensions/map/cmduchecker.c
+@@ -52,7 +52,10 @@
+ #define trace(fmt, args...)
+ #endif
+ 
+-#define tlv_validate(t, d)	validate_ ## t((d)->data, tlv_length(d))
++/* tch-feed patch (tch mesh round 4): an optional TLV that is absent (NULL) is valid. Presence is enforced by the
++ * per-profile CMDU policy before this checker runs; without this, an R1 agent's M1 (no Profile-2 AP Capability
++ * TLV) crashed mapcontroller in tlv_length(NULL). */
++#define tlv_validate(t, d)	((d) ? validate_ ## t((d)->data, tlv_length(d)) : 0)
+ 
+ #define tlv_validate_multi(iter, t, d)				\
+ ({								\
+--- a/ieee1905/src/i1905_wsc.c
++++ b/ieee1905/src/i1905_wsc.c
+@@ -356,8 +356,10 @@
+ 		p += attr_len;
+ 	}
+ 
+-	if (!m1_pubkey_present || !m1_nonce_present || !m1_macaddr_present ||
+-	    !m1_rf_band) {
++	/* tch-feed patch (tch mesh round 4): the stock Technicolor R1 agent sends RF Bands 0x00 in M1; the band
++	 * isn't used to build M2 (the caller picks credentials), so don't require it. */
++	(void)m1_rf_band;
++	if (!m1_pubkey_present || !m1_nonce_present || !m1_macaddr_present) {
+ 
+ 		fprintf(stderr, "Required attrs in M1 not present!\n");
+ 		return -1;
+--- a/map-controller/src/cntlr_map.c
++++ b/map-controller/src/cntlr_map.c
+@@ -827,8 +827,11 @@
+ 		case CMDU_COMBINED_INFRA_METRICS:
+ 			return CMDU_1905_ACK;
+ 		case CMDU_CLIENT_STEERING_REQUEST:
+-			// FIX THIS: we need ACK ?
+-			return CMDU_CLIENT_STEERING_BTM_REPORT;
++			/* tch-feed patch (tch mesh round 6): the agent answers a Client Steering Request with a 1905 ACK of the
++			 * same MID (Multi-AP spec: within 1 s). The Client Steering BTM Report is a separate message with
++			 * the agent's own MID (stock R1 agent and IOPSYS map-agent alike), so waiting for it never matched
++			 * and every request was resent resend_num times, 1 s apart. */
++			return CMDU_1905_ACK;
+ 		case CMDU_CLIENT_ASSOC_CONTROL_REQUEST:
+ 			return CMDU_1905_ACK;
+ 		case CMDU_STEERING_COMPLETED:

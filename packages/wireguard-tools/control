@@ -1,0 +1,13 @@
+Package: wireguard-tools
+Version: 1.0.20260223-tch6
+Architecture: arm_cortex-a9
+Conflicts: wireguard-go
+Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
+Source: https://git.zx2c4.com/wireguard-tools (v1.0.20260223)
+SourceDateEpoch: 1797206400
+License: GPL-2.0-only AND MIT AND GPL-3.0-or-later
+Section: net
+Priority: optional
+Description: wg(8), the WireGuard configuration tool, built static (musl) for 20.3.c.
+ Use with kmod-wireguard and netifd-proto-wireguard. wg-quick is not included (it needs bash).
+ Conflicts with openwrt-wireguard-go, which ships its own /usr/bin/wg.

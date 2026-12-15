@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A new install starts nothing (easymesh_agent.main.enabled is 0). An upgrade (opkg sets PKG_UPGRADE 1) keeps the boot
+# link as the user left it and starts the stack again if it was running.
+[ -n "$IPKG_INSTROOT" ] && exit 0
+if [ "${PKG_UPGRADE:-0}" = 1 ]; then
+	if [ -e /var/run/easymesh-agent.restart ]; then
+		rm -f /var/run/easymesh-agent.restart
+		/etc/init.d/easymesh-agent start
+	fi
+	exit 0
+fi
+/etc/init.d/easymesh-agent enable
+echo "easymesh-agent: turn the stock EasyMesh off (GUI), set easymesh_agent.main.enabled=1, then /etc/init.d/easymesh-agent start"
+exit 0

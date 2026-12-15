@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 JohnsterID
+# netifd-proto-wireguard: when an interface comes up (WAN, and with it DNS), wake the background endpoint
+# retries of wireguard interfaces whose peer endpoint names didn't resolve at setup (see wireguard.sh).
+[ "$ACTION" = ifup ] || exit 0
+for pidfile in /tmp/wireguard/*.retry.pid; do
+	[ -f "$pidfile" ] || continue
+	wgif=${pidfile##*/}
+	[ "${wgif%.retry.pid}" = "$INTERFACE" ] && continue
+	read -r pid < "$pidfile"
+	[ -n "$pid" ] && grep -q wireguard.sh "/proc/$pid/cmdline" 2>/dev/null && kill -USR1 "$pid" 2>/dev/null
+done
+exit 0

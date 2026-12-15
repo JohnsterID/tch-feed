@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 JohnsterID (changes to Linux 4.1.52 headers from Broadcom BSP 5.02L.07p1, which are GPL-2.0-only)
+# Padded-header overlay for out-of-tree modules on the stock 20.3.c kernel (DJA0230/DJA0231, 4.1.52).
+# The stock kernel's struct sk_buff has 4 more bytes before inner_transport_header (offset 250, not 246) and
+# struct net_device 32 more bytes before queues_kset (592, not 560) than the public BSP tree; stock code locates
+# both at those offsets. Their members are unknown, so they are padding. Applied by scripts/build-kmod.py (patch -p1 in the
+# overlay directory, which holds copies of include/linux/skbuff.h and netdevice.h).
+--- a/linux/skbuff.h
++++ b/linux/skbuff.h
+@@ -972,6 +972,7 @@
+ #endif
+ #if defined(CONFIG_BCM_KF_NBUFF)
+ 	__u32		reserved_tailroom;
++	__u32		tch_stock_pad;	/* stock 20.3.c: 4 bytes of unknown use; inner_transport_header is at 250, not 246 */
+ #else
+ 	union {
+ 		__u32		mark;
+--- a/linux/netdevice.h
++++ b/linux/netdevice.h
+@@ -1700,6 +1700,7 @@
+ 	struct netdev_hw_addr_list	uc;
+ 	struct netdev_hw_addr_list	mc;
+ 	struct netdev_hw_addr_list	dev_addrs;
++	unsigned char		tch_stock_pad[32];	/* stock 20.3.c: 32 bytes of unknown use; queues_kset is at 592, not 560 */
+ 
+ #ifdef CONFIG_SYSFS
+ 	struct kset		*queues_kset;
