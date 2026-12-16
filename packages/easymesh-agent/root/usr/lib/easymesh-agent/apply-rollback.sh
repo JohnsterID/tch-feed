@@ -406,13 +406,17 @@ sw_vlan_fix() {
 
 run_reload() {
 	_why="$1"
+	_rbad=0
 	while IFS= read -r _line || [ -n "$_line" ]; do
 		[ -n "$_line" ] || continue
 		log "reload($_why): $_line"
 		# shellcheck disable=SC2086
 		timeout "$RELOAD_T" /bin/sh -c "$_line" </dev/null >>"$DIR/log" 2>&1
-		log "reload($_why): rc=$?"
+		_rr=$?
+		log "reload($_why): rc=$_rr"
+		[ "$_rr" -eq 0 ] || _rbad=1
 	done <"$DIR/reload"
+	[ "$_rbad" -eq 0 ]
 }
 
 # route_check -> 0 when `ip route get CLIENT` leaves via RDEV (and src RSRC).
@@ -861,7 +865,11 @@ do_rollback() {
 	# Keep the boot guard if the restore did not verify: the next boot retries.
 	[ "$_bad" -eq 0 ] && remove_guard
 	[ "$_swnet" -eq 1 ] && sw_vlan_fix "$DIR/sw-new" "$CONF"
-	run_reload rollback
+	# a reload line that failed leaves the running state unknown, though the files are restored: not rolled_back
+	if ! run_reload rollback; then
+		log "rollback: a reload line failed; the files are restored, the running state may not be"
+		_bad=1
+	fi
 	if [ "$_bad" -eq 0 ]; then set_state rolled_back; else set_state rollback_failed; fi
 	[ -n "$USBD" ] && { cp "$DIR/log" "$USBD/log.final" 2>/dev/null; sync; }
 	release_lock

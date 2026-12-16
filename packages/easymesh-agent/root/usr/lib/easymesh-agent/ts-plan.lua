@@ -82,7 +82,8 @@ local batch_out, reload_out = arg[3], arg[4]
 -- wanted state
 local want = { vids = {}, vidset = {}, aps = {}, aporder = {} }
 do
-  local f = io.open(sdir .. "/want")
+  -- ts.sh passes the copy it took (TS_PLAN_WANT), so the batch and the isolation rules come from the same layout
+  local f = io.open(os.getenv("TS_PLAN_WANT") or (sdir .. "/want"))
   if f then
     for l in f:lines() do
       local k, a, b, c = l:match("^(%S+)%s*(%S*)%s*(%S*)%s*(%S*)$")

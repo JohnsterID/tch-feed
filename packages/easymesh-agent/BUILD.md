@@ -14,14 +14,23 @@ and 10 s after.
 2026.12.13-2 changes comments in two scripts only.
 2026.12.15-1: `apply-rollback.sh` keeps its transactions in `/tmp/apply-rollback` only when that is root's own
 directory (mode 0700, transactions 0700); anything else there is moved into a new directory of a random name and
-logged. Its batch check refuses a `rename` to a value that looks like a password or key, as it already did for `set`,
-and to anything but a plain name; a batch that would change a password or key option through its section (deleting,
-re-creating or renaming it) fails its dry run. A traffic separation change installs its isolation rules before its
-bridges come up, beside the applied layout's, and starts only when all of them are in. Both rule sets stay until
-apply-rollback is done with the change: confirmed, the new layout's alone; rolled back (also after a failed confirm,
-a failed check or, with `ts_confirm manual`, the deadline), the applied layout's alone. Meanwhile further changes
-wait for it and a teardown is refused. The isolation chain changes by difference, new rules first, and records the
-rules it holds, so a rule ebtables refuses leaves the others in place.
+logged. Its batch check refuses a `rename` to a value that looks like a password or key, as it already did for
+`set`, and to anything but a plain name; a batch that would change a password or key option through its section
+(deleting, re-creating or renaming it) fails its dry run. A traffic separation change installs its isolation rules
+before its bridges come up, beside the applied layout's, and starts only when all of them are in. Both rule sets
+stay until apply-rollback is done with the change: confirmed, the new layout's alone; rolled back (also after a
+failed confirm, a failed check or, with `ts_confirm manual`, the deadline), the applied layout's alone. Meanwhile
+further changes wait for it, a request made while the state is being read or confirmed is applied afterwards, and a
+teardown is refused. A start that fails after apply-rollback committed the change (it gave up waiting, or a check
+failed) leaves the change pending until apply-rollback has undone it. The pending layout is also kept with the state
+in `/etc`, so a service restart loses only the confirm token: the rules stay and later changes wait for
+apply-rollback. A rollback whose reload fails ends `rollback_failed`, which keeps both rule sets. The planner works
+from the same copy of the wanted layout as the isolation rules, and a `keep none` that waited for a pending change
+is applied after it. The isolation chain's policy is RETURN, so frames it does not drop meet the FORWARD rules after
+its jump (a new ebtables chain's policy is ACCEPT). It changes by difference, new rules first, and records the rules
+it holds, so a rule ebtables refuses leaves the others in place; without the record (after a service restart) the
+rules go in again before the listed ones are deleted, and the chain is never flushed. Putting back a lost jump to it
+flushes the Flow Cache flows of every interface it names.
 
 ## Build
 

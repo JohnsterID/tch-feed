@@ -123,8 +123,9 @@ d=/tmp/w/eb; mkdir -p $d; echo "$*" >> /tmp/w/eb.log
 [ "$1" = -t ] && shift 2
 op=$1; ch=$2; shift 2; f=$d/$ch
 case $op in
--N) [ -f $f ] && { echo "Chain $ch already exists." >&2; exit 255; }; : > $f ;;
--X) [ -f $f ] || exit 255; grep -q -- "-j $ch\$" $d/* && { echo "chain $ch is referenced" >&2; exit 255; }; rm $f ;;
+-N) [ -f $f ] && { echo "Chain $ch already exists." >&2; exit 255; }; : > $f; echo ACCEPT > $f.policy ;;
+-P) [ -f $f ] || exit 255; case "$1" in ACCEPT|DROP|RETURN) echo "$1" > $f.policy ;; *) exit 255 ;; esac ;;
+-X) [ -f $f ] || exit 255; grep -q -- "-j $ch\$" $d/* && { echo "chain $ch is referenced" >&2; exit 255; }; rm -f "/tmp/w/eb/$ch" "/tmp/w/eb/$ch.policy" ;;
 -F) [ -f $f ] || exit 255; : > $f ;;
 -L) [ -f $f ] || exit 255; cat $f ;;
 -A) [ -f $f ] || exit 255; [ -f /tmp/w/eb-fail ] && exit 255; echo "$*" >> $f ;;
@@ -162,6 +163,10 @@ start)
 	while getopts i:p:b:r:t:c:I: o; do case $o in i) id=$OPTARG ;; p) pk=$OPTARG ;; b) b=$OPTARG ;; r) r=$OPTARG ;;
 		t) t=$OPTARG ;; c) c=$OPTARG ;; I) I=$OPTARG ;; esac; done
 	echo "start pkgs=[$pk] t=$t c=$c I=$I" >> $A/calls
+	# /tmp/w/ar-busy: refused while another transaction holds apply-rollback, as the real one does
+	if [ -f /tmp/w/ar-busy ]; then for st in $A/*/state; do case "$(cat $st)" in
+		staged|committing|armed|reloading|reloaded|rolling_back) echo "state=refused_busy"; echo busy >> $A/calls; exit 3 ;;
+	esac; done; fi
 	out=$($REAL check "$b" "$r" $pk 2>&1) || { echo "$out"; echo "state=invalid"; echo "check-failed $out" >> $A/calls; exit 2; }
 	mkdir -p $A/$id; cp $b $A/$id/batch; cp $r $A/$id/reload; echo "$pk" > $A/$id/pkgs; cat $b >> $A/batches
 	for p in $pk; do cp /etc/config/$p $A/$id/$p.bak; done
@@ -172,12 +177,20 @@ start)
 	cp /tmp/w/eb/EM_TS $A/$id/eb.at-reload 2>/dev/null   # the isolation rules when the new bridges come up
 	while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $r
 	if [ -f /tmp/w/ar-fail ]; then
-		for p in $pk; do cp $A/$id/$p.bak /etc/config/$p; done
-		while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $r
-		echo failed_route_check > $A/$id/state; echo rolled_back > $A/$id/then   # the timer rolls back next
+		echo failed_route_check > $A/$id/state; echo _restore > $A/$id/then   # the timer rolls back next
 	else echo reloaded > $A/$id/state; fi
+	if [ -f /tmp/w/ar-start-late ]; then echo "id=$id"; echo "state=created"; exit 5; fi
 	echo "id=$id"; echo "state=armed"; echo "token=tok-$id"; exit 0 ;;
-status) echo "id=$2"; echo "state=$(cat $A/$2/state 2>/dev/null)"; [ -f $A/$2/then ] && mv $A/$2/then $A/$2/state ;;
+status) [ -f /tmp/w/ar-slow ] && sleep 6
+	[ -d "/tmp/w/ar/$2" ] || { echo "unknown id $2" >&2; exit 2; }
+	[ -f /tmp/w/ar-status-err ] && { echo "not a directory of our own" >&2; exit 5; }
+	echo "id=$2"; echo "state=$(cat $A/$2/state 2>/dev/null)"
+	if [ -f $A/$2/then ] && [ "$(cat $A/$2/then)" = _restore ]; then	# the timer's rollback after failed_route_check
+		cp /tmp/w/eb/EM_TS $A/$2/eb.at-fail 2>/dev/null
+		for p in $(cat $A/$2/pkgs); do cp $A/$2/$p.bak /etc/config/$p; done
+		while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $A/$2/reload
+		echo rolled_back > $A/$2/state; rm -f "/tmp/w/ar/$2/then"
+	elif [ -f $A/$2/then ]; then mv $A/$2/then $A/$2/state; fi ;;
 cancel) [ "$3" = "tok-$2" ] || exit 2; [ -f /tmp/w/ar-cancel-fail ] && { echo "state=$(cat $A/$2/state)"; exit 4; }
 	echo confirmed > $A/$2/state; echo "cancel" >> $A/calls; echo "state=confirmed" ;;
 _finish)	# completes a rollback-now made while /tmp/w/ar-async existed
@@ -285,7 +298,10 @@ def _run(p, pkg, rep, gui_helper):
     subprocess.run(["cp", "-a", os.path.join(pkg, "root") + "/.", p.root], check=True)
     bindir = os.path.join(p.work, "bin")
     os.makedirs(bindir)
-    for name, text, mode in (("logger", FAKE_LOGGER, 0o755), ("ebtables", FAKE_EBTABLES, 0o755), ("fake-ar", FAKE_AR, 0o755),
+    LUA_SHIM = ("#!/bin/sh\n# with /tmp/w/race, the wanted layout changes between ts.sh's copy and the planner\n"
+                "if [ -f /tmp/w/race ] && [ \"$2\" = plan ]; then rm -f /tmp/w/race; "
+                "printf 'ap wl0_1 20 2\\niso wl0_1\\n' >> /etc/easymesh-agent/ts/want; fi\nexec /usr/bin/lua \"$@\"\n")
+    for name, text, mode in (("lua", LUA_SHIM, 0o755), ("logger", FAKE_LOGGER, 0o755), ("ebtables", FAKE_EBTABLES, 0o755), ("fake-ar", FAKE_AR, 0o755),
                              ("fcctl", FAKE_FCCTL, 0o755),
                              ("iptables", FAKE_IPT, 0o755), ("ip6tables", FAKE_IPT, 0o755)):
         open(os.path.join(bindir, name), "w").write(text)
@@ -738,13 +754,14 @@ network.ts_20.force_link='1'"""
     # the new layout is live, so its rules stay in (here wl0_1's; the bridge is removed to fail the check)
     rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
                "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; rmdir /sys/class/net/br-lan; touch /tmp/w/ar-async; "
-               "(sleep 8; for d in /tmp/w/ar/ts-*; do [ \"$(cat $d/state)\" = rolling_back ] && "
-               "cp /tmp/w/eb/EM_TS /tmp/w/eb.during && /tmp/w/bin/fake-ar _finish ${d##*/}; done) & "
+               "(n=0; while [ $n -lt 120 ]; do for d in /tmp/w/ar/ts-*; do [ \"$(cat $d/state)\" = rolling_back ] && "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.during && /tmp/w/bin/fake-ar _finish ${d##*/} && exit 0; done; sleep 1; "
+               "n=$((n + 1)); done; echo NO-ROLLING-BACK) & "
                + M + "isolate_ap add 1 20 2 wl0_1; wait; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
                "rm -f /tmp/w/ar-async; mkdir /sys/class/net/br-lan; " + TS + "teardown")
     before, during, after = (rd("eb." + n).splitlines() for n in ("before", "during", "after"))
     rep.check("ts: failed check, rollback still running: the new layout's rules stay in; once rolled back, the old alone",
-              any(l.startswith("-i wl0_1 ") for l in during) and before and sorted(after) == sorted(before)
+              "NO-ROLLING-BACK" not in o and any(l.startswith("-i wl0_1 ") for l in during) and before and sorted(after) == sorted(before)
               and "check after reload; rolled back" in o, o + "\nduring:\n" + "\n".join(during) + "\nafter:\n" + "\n".join(after))
     # --- the deadline check finds the apply lock taken: it tries again
     rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
@@ -806,6 +823,137 @@ network.ts_20.force_link='1'"""
                "cat /tmp/w/eb.log; echo ===; cat /tmp/w/eb/FORWARD; " + TS + "teardown")
     rep.check("ts: a lost FORWARD jump is put back by the next sync, the chain kept", "-I FORWARD 1 -j EM_TS" in o
               and "-F EM_TS" not in o and "-j EM_TS" in o.partition("===")[2], o)
+
+    # --- review round 2 (each case reproduced on the code before the fix)
+    import shutil
+
+    def fresh():
+        for c in PKGS4:
+            open(p.path("etc/config/" + c), "wb").write(pre[c])
+        shutil.rmtree(p.path("etc/easymesh-agent/ts"), ignore_errors=True)
+        shutil.rmtree(w("eb"), ignore_errors=True)
+        shutil.rmtree(w("ar"), ignore_errors=True)   # earlier transactions (one left mid-rollback would match a glob)
+        os.makedirs(w("eb"))
+        open(w("eb/FORWARD"), "w").write("-p 0x888e -j DROP\n")
+        for n in ("ar/calls", "ar-start-late", "race", "ar-fail", "ar-async", "eb-fail", "ar-cancel-fail", "ar-status-err",
+                  "ar-slow", "ar-busy"):
+            if os.path.exists(w(n)):
+                os.remove(w(n))
+        cfg(["ts_confirm=auto"])
+        reset_logs()
+    SETUP = (M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+             "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; ")
+    MAN = "uci set easymesh_agent.main.ts_confirm=manual; uci commit easymesh_agent; "
+    STARTS = "echo starts=$(cat /tmp/w/ar/calls 2>/dev/null | grep -c ^start); "
+
+    def eb(n):
+        return sorted(rd("eb." + n).splitlines())
+    # failed route check: the new layout stays live until the timer's rollback, and so do its rules
+    fresh()
+    rc, o = sh(SETUP + "touch /tmp/w/ar-fail; " + M + "isolate_ap add 1 20 2 wl0_1; rm /tmp/w/ar-fail; "
+               "cp /tmp/w/ar/ts-*/eb.at-fail /tmp/w/eb.atfail 2>/dev/null; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
+               + TS + "status; " + TS + "teardown")
+    rep.check("ts: failed route check: until the timer's rollback both layouts' rules (wl0_1's too), then the old alone",
+              any(l.startswith("-i wl0_1 ") for l in eb("atfail")) and all(l in eb("atfail") for l in eb("before"))
+              and eb("after") == eb("before") and eb("before"), o + "\natfail %s\nafter %s" % (eb("atfail"), eb("after")))
+    # A: keep none while a manual change is pending, then the confirm: TS state stays until the keep none is applied
+    fresh()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; " + STARTS + M + "keep none; " + TS + "confirm; "
+               "ls -d /etc/easymesh-agent/ts/pre; cat /etc/easymesh-agent/ts/last; " + STARTS + TS + "confirm; "
+               "uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; ls /etc/easymesh-agent/ts 2>&1; "
+               + TS + "teardown")
+    st = re.findall(r"starts=(\d+)", o)
+    rep.check("ts manual confirm, keep none while pending: the confirm keeps the TS state; the keep none is then applied "
+              "as its own transaction and removes TS",
+              "/etc/easymesh-agent/ts/pre" in o and len(st) == 2 and int(st[1]) == int(st[0]) + 1
+              and "No such file" in o and "finish: TS removed" in rd("log"), o + rd("log")[-1500:])
+    # B: a request while 'status' holds the apply lock is applied when status lets go
+    fresh()
+    rc, o = sh(SETUP + "rm -f /tmp/w/ar/calls; echo 'armed ts-x-1 (manual)' > /etc/easymesh-agent/ts/last; "
+               "touch /tmp/w/ar-slow; (" + TS + "status >/dev/null) & sleep 2; ls -d /var/run/easymesh-agent/ts/lock && "
+               "echo LOCK-HELD; rm -f /tmp/w/ar-slow; " + M + "isolate_ap add 1 20 2 wl0_1; wait; " + STARTS
+               + "grep -c 'iso wl0_1' /etc/easymesh-agent/ts/applied; " + TS + "teardown")
+    rep.check("ts: a request that came while status held the apply lock is applied afterwards",
+              "LOCK-HELD" in o and "starts=1" in o, o + rd("log")[-1200:])
+    # C: a status that fails without an answer (not 'unknown id') is not taken as the end of the transaction
+    fresh()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; touch /tmp/w/ar-status-err; " + TS + "status; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.err; rm /tmp/w/ar-status-err; " + TS + "confirm; "
+               "uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; " + TS + "teardown")
+    rep.check("ts: apply-rollback's status failing (not an unknown id): the transaction stays pending with both rule sets",
+              "pending=ts-" in o and any(l.startswith("-i wl0_1 ") for l in eb("err")) and "state=confirmed" in o,
+              o + "\nerr %s" % eb("err"))
+    # E: the wanted layout changes between ts.sh's copy and the planner: the batch comes from the copy too
+    fresh()
+    rc, o = sh(SETUP + "touch /tmp/w/race; " + M + "isolate_ap add 1 20 5 wl1_1; ls /tmp/w/race 2>&1; "
+               "echo net=$(uci -q get wireless.wl0_1.network); cp /tmp/w/eb/EM_TS /tmp/w/eb.after; " + TS + "teardown")
+    rep.check("ts: the planner reads the layout ts.sh copied: no BSS moved into a VID without its rules",
+              "No such file" in o and ("net=ts_20" not in o or any(l.startswith("-i wl0_1 ") for l in eb("after"))),
+              o + "\n%s" % eb("after"))
+    # F: start gives up while its worker reloads anyway: pending (no token), both rule sets until it rolls back
+    fresh()
+    rc, o = sh(SETUP + "touch /tmp/w/ar-start-late; " + M + "isolate_ap add 1 20 2 wl0_1; rm /tmp/w/ar-start-late; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.late; " + TS + "status; for d in /tmp/w/ar/ts-*; do i=${d##*/}; done; "
+               "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
+               + TS + "teardown")
+    rep.check("ts: start failed but its worker reloaded: pending with both layouts' rules, then rolled back to the old",
+              "still on it" in o and "pending=ts-" in o and any(l.startswith("-i wl0_1 ") for l in eb("late"))
+              and eb("after") == eb("before") and eb("before"), o + "\nlate %s\nafter %s" % (eb("late"), eb("after")))
+    # the chain's policy: RETURN, so frames it doesn't drop go on through FORWARD (the stock EAPOL drops after the jump);
+    # a chain left with ACCEPT by an older version is mended at the next sync
+    fresh()
+    rc, o = sh(SETUP + "echo policy=$(cat /tmp/w/eb/EM_TS.policy); echo ACCEPT > /tmp/w/eb/EM_TS.policy; " + TS + "links >/dev/null; "
+               "echo mended=$(cat /tmp/w/eb/EM_TS.policy); " + TS + "teardown")
+    rep.check("ts: EM_TS's policy is RETURN (a new ebtables chain's is ACCEPT, which skips the FORWARD rules after the jump)",
+              "policy=RETURN" in o and "mended=RETURN" in o, o)
+    # M: no rule record (a service restart lost it) and a stale rule in the chain: no flush, every wanted rule in once,
+    # the stale one gone
+    fresh()
+    rc, o = sh(SETUP + "rm -f /var/run/easymesh-agent/ts/eb.rules; /tmp/w/bin/ebtables -t filter -A EM_TS -i wl9 -o wl8 -j DROP; "
+               ": > /tmp/w/eb.log; " + M + "isolate_ap add 1 20 2 wl0_1; cat /tmp/w/eb.log; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
+               + TS + "teardown")
+    aft = eb("after")
+    rep.check("ts: without a rule record the chain is mended by adding and deleting (no flush, no duplicate, stale rule gone)",
+              "-F EM_TS" not in o and "-i wl9 -o wl8 -j DROP" not in aft and len(aft) == len(set(aft))
+              and any(l.startswith("-i wl0_1 ") for l in aft) and all(l in aft for l in eb("before")), o + "\n%s" % aft)
+    # N: a service restart while a manual change is armed (the init script empties /var/run/easymesh-agent): its rules
+    # stay, a later bridge change (apply-rollback, still holding the armed one, would refuse it as busy) waits, and after
+    # the rollback the applied layout's rules, then that change
+    fresh()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "rm -rf /var/run/easymesh-agent; touch /tmp/w/ar-busy; " + M + "create 30; " + M + "keep 1 20 30; " + M + "reload; "
+               "rm /tmp/w/ar-busy; cp /tmp/w/eb/EM_TS /tmp/w/eb.r2; "
+               + TS + "status; uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; "
+               "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; " + TS + "status >/dev/null; cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied && "
+               "echo APPLIED-WAITING; ls /etc/easymesh-agent/ts/armed.id 2>&1; "
+               "uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; " + TS + "teardown")
+    rep.check("ts: a restart while a manual change is armed: its rules stay, a later change waits; after the rollback "
+              "the applied layout's rules, then the waiting change",
+              any(l.startswith("-i wl0_1 ") for l in eb("r2")) and "token lost" in o and "is not settled yet" in rd("log")
+              and re.search(r"EM_TS holds 2 isolation rule\(s\)\napply: rolled_back ts-", rd("log"))
+              and "APPLIED-WAITING" in o and "No such file" in o, o + "\nr2 %s\n" % eb("r2") + rd("log")[-1500:])
+    # G: FORWARD's jump put back: every rule's netdev is flushed from Flow Cache
+    fresh()
+    rc, o = sh(SETUP + "/tmp/w/bin/ebtables -t filter -D FORWARD -j EM_TS; : > /tmp/w/fc.log; " + TS + "links >/dev/null; "
+               "cat /tmp/w/fc.log; " + TS + "teardown")
+    rep.check("ts: putting back a lost FORWARD jump flushes the rules' netdevs from Flow Cache", "flush --if wl1_1" in o, o)
+    # D: the real apply-rollback: a rollback whose reload fails is rollback_failed, not rolled_back
+    fresh()
+    open(p.path("etc/init.d/tsfake"), "w").write("#!/bin/sh\n[ -f /tmp/w/rb-fail ] && exit 3\nexit 0\n")
+    os.chmod(p.path("etc/init.d/tsfake"), 0o755)
+    open(w("d.batch"), "w").write("set network.lan.tsx='1'\n")
+    open(w("d.reload"), "w").write("/etc/init.d/tsfake reload\n")
+    D_RUN = ("export AR_USB_GLOB=/nonexistent/*; " + REAL_AR + " start -i {i} -p network -b /tmp/w/d.batch -r /tmp/w/d.reload "
+             "-t 60 >/dev/null; n=0; while [ $n -lt 60 ]; do " + REAL_AR + " status {i} | grep -q '^state=reloaded' && break; "
+             "sleep 1; n=$((n+1)); done; {pre}" + REAL_AR + " rollback-now {i} >/dev/null; n=0; while [ $n -lt 90 ]; do "
+             "s=$(" + REAL_AR + " status {i} | sed -n 's/^state=//p'); case $s in rolled_back|rollback_failed) break ;; esac; "
+             "sleep 1; n=$((n+1)); done; echo {i}=$s; rm -f /tmp/w/rb-fail; ")
+    rc, o = sh(D_RUN.format(i="ts-dok", pre="") + D_RUN.format(i="ts-dfail", pre="touch /tmp/w/rb-fail; ")
+               + "uci -q get network.lan.tsx || echo tsx-gone", timeout=280)
+    rep.check("apply-rollback: a rollback whose reload line fails ends rollback_failed (files restored), else rolled_back",
+              "ts-dok=rolled_back" in o and "ts-dfail=rollback_failed" in o and "tsx-gone" in o, o)
+    os.remove(p.path("etc/init.d/tsfake"))
+    fresh()
 
     # --- GUI edits of the stock options TS holds (11 Nov 2026): tch-gui-unhide's
     # Wi-Fi Networks tab writes wireless.<ssid>.network (and the old/new interfaces' ifname)
