@@ -2,20 +2,23 @@
 
 The IOPSYS EasyMesh agent stack on a 20.3.c router, over the stock wireless: `ieee1905d` (with its map extension),
 `mapagent` and, optionally, `mapcontroller`, EasyMesh version 6 with DPP (libdpp), on a private `ubusd`, with
-`wifimngr-tch` serving the `wifi.*` API from the stock hostapd. EXPERIMENTAL. Run on a DJA0231 (MR21.1 and MR22.1) from these
-ipks: install over an older build, onboarding with and without a tee (the DPP onboarding bit set and cleared on the
-wire), the boot path, a backhaul BSS named by the agent (`wl1.1`), and removal. Also run on a DJA0230 (MR21.1)
-from these ipks (13 December 2026): both radios onboarded, the M2 applied with no change, a client steered from 5 GHz
-to 2.4 GHz and back, and removal; and as the controller of a second router, a DJA0231 agent on its LAN, whose M2 apply ran
-in its report-only mode.
+`wifimngr-tch` serving the `wifi.*` API from the stock hostapd. EXPERIMENTAL.
+
 2026.12.12-1 carries fixes from IOPSYS upstream (`easymesh/patches/iopsys/25`-`29`): the controller asks a client's own
 agent for its capabilities (checked on a DJA0231 with a scripted second agent on the LAN), compares whole SSIDs, and
 the 1905 daemon drops the link of a backhaul station that left.
 2026.12.13-1 fixes a delay found on the first two-router run (`easymesh/patches/iopsys/30`): an agent that was already
 running when the controller started took the controller's interface address and its AL MAC for two controllers and
-refused its configuration for 80 s. From the controller's start to the applied M2: 89, 89 and 90 s before, 9, 10 and 10 s
-after.
+refused its configuration for 80 s. From the controller's start to the applied M2: 89, 89 and 90 s before, 9, 10
+and 10 s after.
 2026.12.13-2 changes comments in two scripts only.
+2026.12.15-1: `apply-rollback.sh` keeps its transactions in `/tmp/apply-rollback` only when that is root's own
+directory (mode 0700, transactions 0700); anything else there is moved into a new directory of a random name and
+logged. Its batch check refuses a `rename` to a value that looks like a password or key, as it already did for `set`,
+and to anything but a plain name; a batch that would change a password or key option through its section (deleting,
+re-creating or renaming it) fails its dry run. A traffic separation change installs its isolation rules before its
+bridges come up, beside the rules of the layout before; those come back alone if the change fails or is rolled back
+(with `ts_confirm manual`, checked after the deadline).
 
 ## Build
 
@@ -55,7 +58,7 @@ tee with the DPP GAS filter, and as `0` otherwise. It decides at each start and 
 - `postinst` enables the init script; the service starts only once `easymesh_agent.main.enabled` is 1. Turn the
   stock EasyMesh (multiap) off first.
 - `prerm` stops and disables it; `postrm` removes the run directory. On an upgrade the boot link stays as it was
-  and `postinst` starts the stack again if it was running (run on a DJA0230, 13 December 2026).
+  and `postinst` starts the stack again if it was running.
 
 ## Licences
 

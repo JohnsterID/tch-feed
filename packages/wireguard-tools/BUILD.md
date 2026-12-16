@@ -40,9 +40,9 @@
   it (tch1 and tch2 had no maintainer scripts). `License:` is now `GPL-2.0-only AND MIT AND GPL-3.0-or-later`.
 - `1.0.20260223-tch5` ships the same files; the control file gained `Maintainer` with an address, `Source` and
   `SourceDateEpoch`.
-- `1.0.20260223-tch6` ships the same files and adds a `prerm` that refuses a removal while a WireGuard interface exists, as
-  `kmod-wireguard` and `netifd-proto-wireguard` do. tch-gui-unhide's Packages page removes with `--force-depends`, which
-  took `wg` away from a running tunnel.
+- `1.0.20260223-tch6` ships the same files and adds a `prerm` that refuses a removal while a WireGuard interface exists,
+  as `kmod-wireguard` and `netifd-proto-wireguard` do. tch-gui-unhide's Packages page removes with `--force-depends`,
+  which took `wg` away from a running tunnel.
 - `wg-quick` is not packaged: it is a bash script (stock 20.3.c has no bash), and it expects `resolvconf`, `ip rule
   … suppress_prefixlength` policy routing and its own firewall rules, which would bypass netifd and the stock
   firewall. Configure tunnels with `netifd-proto-wireguard` (`proto 'wireguard'`), as OpenWrt does; OpenWrt's

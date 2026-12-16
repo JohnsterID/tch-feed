@@ -8,10 +8,9 @@ configuration. All refuse any firmware other than 20.3.c MR21.1 (DJA0230, DJA023
 the stock package version (`dnsmasq-full 2.83-1`, `odhcpd 2020-03-14-6594c6b1-3`, `dropbear 2019.78-4`,
 `libopenssl1.1 1.1.1g-2`) and the stock files' sha256.
 
-**What has been run.** All four on a DJA0231 and on a DJA0230 with MR21.1: installed, rebooted, in use together, and
-removed or, for odhcpd and dropbear on the DJA0230, left in use (14 December 2026). On a DJA0231 with MR22.1:
-dnsmasq-upgrade and libopenssl1.1-upgrade (12 December 2026); **odhcpd-upgrade and dropbear-upgrade were only tested
-offline against MR22.1's files**, so have another way into the router there when you install dropbear-upgrade.
+**Before you start.** The [keyring](../README.md#the-keyring-once). On a DJA0231 with MR22.1, **`odhcpd-upgrade` and
+`dropbear-upgrade` have been tested offline only**, against MR22.1's files: have another way into the router there
+when you install `dropbear-upgrade`.
 
 **dnsmasq-upgrade** (dnsmasq 2.93):
 
@@ -61,35 +60,35 @@ procd starts it again), with the stock versions as well.
   and RSA keys with SHA-2 signatures work now.
   - **An SSH window left alone closes after 10 minutes.** The firmware's configuration has always asked for this
     (`option IdleTimeout '600'`), but with the stock dropbear the client's automatic replies to keep-alives counted as
-    activity, so an open shell never timed out. The new version follows the setting.
-    Keep-alives of the client don't count. To keep one window open, run this in it (it ends with the window):
+    activity, so an open shell never timed out. The new version follows the setting. Keep-alives of the client don't
+    count. To keep one window open, run this in it (it ends with the window):
     `while sleep 300 && printf '\0'; do :; done &`. `IdleTimeout=0` would switch the limit off for every login, so
     that a forgotten window stays logged in as root.
-  - SHA-1 is gone, so clients from before about 2018 can't connect. Check yours with the second login. If it fails, run
-    `tch-opkg remove dropbear-upgrade` in the session that is still open.
+  - SHA-1 is gone, so clients from before about 2018 can't connect. Check yours with the second login. If it fails,
+    run `tch-opkg remove dropbear-upgrade` in the session that is still open.
   - Logins are written to the system log (`logread`), where the stock version writes nothing. A line "Failed loading
     /etc/dropbear/dropbear_ed25519_host_key" at each login means only that this key type doesn't exist. To add it:
     `dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key`.
-  - **Make a new ECDSA host key afterwards.** Signatures of the stock version leak the old one bit by bit to whoever can
-    open many connections (CVE-2026-146431), and the switch keeps the key: `rm
+  - **Make a new ECDSA host key afterwards.** Signatures of the stock version leak the old one bit by bit to whoever
+    can open many connections (CVE-2026-146431), and the switch keeps the key: `rm
     /etc/dropbear/dropbear_ecdsa_host_key; /etc/init.d/dropbear restart` makes a new one. SSH clients then warn once
     that the router's key changed. The stock version reads the new key too.
 
 **libopenssl1.1-upgrade** (OpenSSL 1.1.1zj-jz3, from the openssl-1.1.1-continued release):
 
-- `tch-opkg install libopenssl1.1-upgrade`, then reboot. If you have just installed `dnsmasq-upgrade`, first wait until
-  `/etc/init.d/dnsmasq-upgrade state` says `pending=no` (about two minutes): a reboot before that counts as a failed
-  attempt, and the stock dnsmasq then stays until `/etc/init.d/dnsmasq-upgrade reset` and `apply`. At S00, before any
-  consumer starts, it binds the new `libcrypto.so.1.1` and `libssl.so.1.1` over the stock pair; nginx (the GUI), Transformer, hostapd, cwmpd, curl and the
-  other stock consumers then use it unchanged (same SONAMEs, version nodes and exports). Nothing is bound at install
-  time, so no process mixes the two pairs.
+- `tch-opkg install libopenssl1.1-upgrade`, then reboot. If you have just installed `dnsmasq-upgrade`, first wait
+  until `/etc/init.d/dnsmasq-upgrade state` says `pending=no` (about two minutes): a reboot before that counts as a
+  failed attempt, and the stock dnsmasq then stays until `/etc/init.d/dnsmasq-upgrade reset` and `apply`. At S00, before
+  any consumer starts, it binds the new `libcrypto.so.1.1` and `libssl.so.1.1` over the stock pair; nginx (the GUI),
+  Transformer, hostapd, cwmpd, curl and the other stock consumers then use it unchanged (same SONAMEs, version nodes and
+  exports). Nothing is bound at install time, so no process mixes the two pairs.
 - `/etc/init.d/libopenssl1.1-upgrade state` shows the binds and how many processes map the new pair. A boot is
-  confirmed after 300 s once nginx maps the new libssl and completes a TLS handshake on 127.0.0.1:443; otherwise nginx is
-  restarted on the stock pair, and a boot that ends before the check counts as failed. A reboot the firmware records
+  confirmed after 300 s once nginx maps the new libssl and completes a TLS handshake on 127.0.0.1:443; otherwise nginx
+  is restarted on the stock pair, and a boot that ends before the check counts as failed. A reboot the firmware records
   as a crash or watchdog reboot within an hour of the bind (`soak`) also counts, whichever process crashed (a crashing
-  consumer such as hostapd reboots the router); only a boot that stays healthy that long clears the count, and a crash loop slower than that isn't seen. After one,
-  the stock pair stays until `/etc/init.d/libopenssl1.1-upgrade reset`. A boot that can't write the fail-safe's
-  marks (a full overlay) doesn't bind.
+  consumer such as hostapd reboots the router); only a boot that stays healthy that long clears the count, and a crash
+  loop slower than that isn't seen. After one, the stock pair stays until `/etc/init.d/libopenssl1.1-upgrade reset`. A
+  boot that can't write the fail-safe's marks (a full overlay) doesn't bind.
 - **Roll back:** `tch-opkg remove libopenssl1.1-upgrade` unbinds now and restarts nginx; other running consumers keep
   the 1.1.1zj-jz3 copy until they restart, so reboot to finish. Or `/etc/init.d/libopenssl1.1-upgrade revert`: the
   same, but the package stays installed and the stock pair stays, across reboots and upgrades of the package, until

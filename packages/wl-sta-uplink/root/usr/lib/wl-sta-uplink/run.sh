@@ -78,6 +78,9 @@ UPTIME=${WLSU_UPTIME:-/proc/uptime}
 MODDIR=${WLSU_MODDIR:-/lib/modules/4.1.52}
 EXPECTED=${WLSU_EXPECTED:-/usr/share/wl-sta/wl-sta.expected-sha256}
 KMSG=${WLSU_KMSG:-/dev/kmsg}
+# our own effective uid, as sup_pids reads a process's (the real /proc, no applet needed)
+MYUID=
+while read -r k r e x; do [ "$k" = Uid: ] && { MYUID=$e; break; }; done 2>/dev/null < /proc/$$/status
 HRUN=${WLSU_HOSTAPD_RUN:-/var/run}
 FCCTL=${WLSU_FCCTL:-/usr/bin/fcctl}
 IPV6=${WLSU_IPV6:-/proc/sys/net/ipv6/conf}
@@ -143,11 +146,16 @@ since_mark() {
 }
 
 # supplicants on wlsta0 started from this package's binary, by command line (the comm first, with the shell's own
-# read: no process per pid)
+# read: no process per pid). Only processes of our own user (root) count: another user's process can take the name
+# and the arguments (the stock nginx and dnsmasq run as non-root users), and it must neither stop the start nor be
+# signalled. The effective uid of status, not the owner of /proc/PID (a non-dumpable process shows as root there).
 sup_pids() {
 	for p in "$PROC"/[0-9]*; do
 		read -r n 2>/dev/null < "$p/comm" || continue
 		[ "$n" = wpa_supplicant ] || continue
+		u=
+		while read -r k r e x; do [ "$k" = Uid: ] && { u=$e; break; }; done 2>/dev/null < "$p/status"
+		[ -n "$u" ] && [ "$u" = "$MYUID" ] || continue
 		c=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline") || continue
 		case " $c" in *" $BIN/wpa_supplicant "*"-i $DEV "*) echo "${p##*/}" ;; esac
 	done

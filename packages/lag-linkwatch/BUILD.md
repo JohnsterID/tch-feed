@@ -26,13 +26,12 @@ as soon as the PHY shows it. User documentation: `docs/link-aggregation.md`, ste
 - **Crash safety.** The stock `/sbin/core-handler` reboots the router after a core dump of any binary not in
   `system.@coredump[0].reboot_exceptions`. The helper makes itself non-dumpable first (`PR_SET_DUMPABLE 0`), so a
   crash ends the helper alone. On a DJA0231 a non-dumpable SIGSEGV reached no handler; a dumpable one did.
-- **Service.** `/etc/init.d/lag-linkwatch` is a procd service with no boot link (`respawn 3600 5 5`,
-  `term_timeout 6`, `stderr 1`). `alive` finds the helper by `/proc/PID/exe`: `pidof` would also match a shell
-  running the init script, and rc.common's own `running` is procd's view, gone as soon as the stop is sent.
-  `restart` is `stop_wait` and then `start`. `/etc/init.d/lag` starts it at the end of a successful start and runs `stop_wait` (stop, then
-  wait up to 8 s for the exit) before it releases any member. `postinst` starts it when `bond0` is already up;
-  `prerm` runs `stop_wait`, on an upgrade too. `Depends: lag (>= 2026.11.20-3)`: older `lag`
-  versions have no hooks.
+- **Service.** `/etc/init.d/lag-linkwatch` is a procd service with no boot link (`respawn 3600 5 5`, `term_timeout 6`,
+  `stderr 1`). `alive` finds the helper by `/proc/PID/exe`: `pidof` would also match a shell running the init script,
+  and rc.common's own `running` is procd's view, gone as soon as the stop is sent. `restart` is `stop_wait` and then
+  `start`. `/etc/init.d/lag` starts it at the end of a successful start and runs `stop_wait` (stop, then wait up to 8 s
+  for the exit) before it releases any member. `postinst` starts it when `bond0` is already up; `prerm` runs
+  `stop_wait`, on an upgrade too. `Depends: lag (>= 2026.11.20-3)`: older `lag` versions have no hooks.
 - **Logging.** To the kernel log, prefix `linkwatch:`: a burst of 20 lines, then one a second.
 - **Layouts.** Stock `bcm_enet.ko` `a32522fc…` (DJA0230 and DJA0231 MR21.1) and `25956f1f…` (MR22.1, the same
   code; both run on a DJA0231):

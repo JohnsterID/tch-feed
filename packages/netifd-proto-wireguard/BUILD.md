@@ -7,9 +7,9 @@
   (`postinst`, `prerm`, the iface hotplug hook) are GPL-3.0-or-later.
 - Not based on `openwrt-25.12`: that version uses `wg syncconf` from stdin, `renew_handler` and `peer_detect`,
   which netifd 2020-03-26 (stock 20.3.c) doesn't have.
-- Target (stock 20.3.c MR21.1, VBNT-V and VCNT-A imports): netifd `2020-03-26-a250e254-1`, BusyBox 1.31.1,
-  `ip-full` 5.5.0 (`/sbin/ip`), `uci` 2020-01-27-e8d83732, `kmodloader` as `modprobe`/`insmod`, `/lib/netifd/netifd-proto.sh` sha256
-  `4a24e374…` (identical in both imports). The stock `uci` has no `-t`, so upstream's `private_key generate`
+- Target (stock 20.3.c MR21.1, VBNT-V and VCNT-A imports): netifd `2020-03-26-a250e254-1`, BusyBox 1.31.1, `ip-full`
+  5.5.0 (`/sbin/ip`), `uci` 2020-01-27-e8d83732, `kmodloader` as `modprobe`/`insmod`, `/lib/netifd/netifd-proto.sh`
+  sha256 `4a24e374…` (identical in both imports). The stock `uci` has no `-t`, so upstream's `private_key generate`
   fails there; this version commits the generated key only when no other network changes are staged.
 - Endpoint names (2026.10.11-2): upstream passes `Endpoint=<name>:<port>` to `wg setconf`, and wg retries a name
   that doesn't resolve 15 times with back-off (`WG_ENDPOINT_RESOLUTION_RETRIES`), about 155 s when DNS doesn't
@@ -33,9 +33,17 @@
   with scripted name resolution, `ubus`, `modprobe`, `logger`; compares with upstream's handler) and
   `tests/wireguard-tools/run.sh --handler` (the handler with the real ARM `wg` against wireguard-go, names through
   wg's own resolver).
-- `2026.12.12-1` ships the same files as `2026.10.11-3`; the control file gained `Maintainer` with an address, `Source` and
-  `SourceDateEpoch`.
-- `2026.12.14-1`: the handler declares `enabled` to netifd. netifd compares only declared options on a `network reload`, so
-  `option enabled '0'` had no effect on a running tunnel: peers that were connected stayed connected until the next
-  `ifdown` or boot (found with tch-gui-unhide's page, whose "enabled" switch does just that). OpenWrt's handler has no such
-  option.
+- `2026.12.12-1` ships the same files as `2026.10.11-3`; the control file gained `Maintainer` with an address, `Source`
+  and `SourceDateEpoch`.
+- `2026.12.14-1`: the handler declares `enabled` to netifd. netifd compares only declared options on a `network reload`,
+  so `option enabled '0'` had no effect on a running tunnel: peers that were connected stayed connected until the next
+  `ifdown` or boot (found with tch-gui-unhide's page, whose "enabled" switch does just that). OpenWrt's handler has no
+  such option.
+- `2026.12.15-1`: the handler's runtime files (the `wg setconf` file with the keys, the retry PID and endpoint lists)
+  are in `/var/run/wireguard-netifd`, a directory that must be root's own with mode 0700 (anything else there is
+  moved aside and logged), instead of `/tmp/wireguard`, which another account could create first. The background
+  endpoint retry is a new shell with only the interface name, its ifindex and `nohostroute` as arguments (as a
+  subshell of the handler it kept netifd's arguments, the interface configuration with `private_key`, in a command
+  line any account can read); it is signalled or stopped only when its command line is that interface's retry. A
+  generated private key reaches `uci` on standard input, not on a command line. `postinst` stops a retry that the
+  previous handler started and sets its interface up again.

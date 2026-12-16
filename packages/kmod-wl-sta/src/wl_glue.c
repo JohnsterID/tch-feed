@@ -50,6 +50,8 @@
 #include <linux/delay.h>
 #include <linux/rtnetlink.h>
 #include <linux/sockios.h>
+#include <linux/capability.h>
+#include <net/net_namespace.h>
 
 #include <linux/atomic.h>
 #include <linux/bottom_half.h>
@@ -83,7 +85,7 @@
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("JohnsterID");
 MODULE_DESCRIPTION("STA MLME shim for AP-only wl.ko (resolve + self-check by default; arm=/sim= gated)");
-MODULE_VERSION("2026.12.12-1");
+MODULE_VERSION("2026.12.15-1");
 
 static int arm;
 module_param(arm, int, 0444);
@@ -248,7 +250,7 @@ module_param(sim, int, 0444);
 MODULE_PARM_DESC(sim, "radio-free tests, no wl.ko: 1 = join and loopback against a built-in test AP, then stay inert; 2 = wlsta0 and /dev/wl_sta_event so a real wpa_supplicant can join the built-in test AP (see sim_akm). Not with arm=1.");
 
 static char *sim_psk = "sim-lab-secret";
-module_param(sim_psk, charp, 0444);
+module_param(sim_psk, charp, 0400);	/* a passphrase: root only in sysfs */
 MODULE_PARM_DESC(sim_psk, "sim=2: the built-in test AP's passphrase, also its SAE password (8..63 characters)");
 
 static char *sim_akm = "psk";
@@ -1915,9 +1917,14 @@ static int wlsta_ndo_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 	u8 raw[24];
 	int rc, ret = 0;
 
-	(void)dev;
 	if (cmd != SIOCDEVPRIVATE)
 		return -EOPNOTSUPP;
+	/* dev_ioctl passes SIOCDEVPRIVATE on without the CAP_NET_ADMIN check
+	 * it makes for SIOCSIF* (Linux 4.1), and these commands join, install
+	 * keys and disconnect: for the network administrator only (the
+	 * supplicant and wl-sta-uplink run as root), reads included. */
+	if (!ns_capable(dev_net(dev)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
 	if (!ifr->ifr_data || !G)
 		return -EINVAL;
 

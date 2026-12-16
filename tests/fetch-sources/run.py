@@ -119,6 +119,24 @@ def main():
         plain = tmp / "plain.tar.gz"
         plain.write_bytes(bundle("."))
         check("git_tree_id equals git write-tree", bk.git_tree_id(plain) == tid)
+        # members that GNU tar would extract over the checked tree while the tree id stays the pinned one
+        for what, kind, name in (("an unknown member type (GNU tar: a file)", b"Z", "./kernel.c"),
+                                 ("a fifo", tarfile.FIFOTYPE, "./kernel.c"),
+                                 ("a second ./kernel.c", tarfile.REGTYPE, "./kernel/../kernel.c"),
+                                 ("a member below a symlink", tarfile.REGTYPE, "./link/x")):
+            raw = io.BytesIO()
+            with tarfile.open(fileobj=raw, mode="w:gz") as tf:
+                tf.add(bdir, arcname=".")
+                ti = tarfile.TarInfo(name)
+                ti.type, ti.size = kind, 1 if kind != tarfile.FIFOTYPE else 0
+                tf.addfile(ti, io.BytesIO(b"x") if ti.size else None)
+            (tmp / "odd.tar.gz").write_bytes(raw.getvalue())
+            try:
+                bk.git_tree_id(tmp / "odd.tar.gz")
+                refused = False
+            except bk.BuildError:
+                refused = True
+            check(f"git_tree_id refuses {what}", refused)
         vault, asked = www / f"swh/api/1/vault/flat/swh:1:dir:{tid}", []
         (vault / "raw").mkdir(parents=True)
         (vault / "raw/index.html").write_bytes(bundle(f"swh:1:dir:{tid}"))

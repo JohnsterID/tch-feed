@@ -1,13 +1,12 @@
 # dnsmasq-upgrade build
 
 - Source: dnsmasq 2.93 (released 2026-06-04; GPG-signed by Simon Kelley, `D6EACBD6…E19135A2`), built by the tch-static
-  recipe `scripts/dnsmasq` at [JohnsterID/tch-static `011ce74`](https://github.com/JohnsterID/tch-static/commit/011ce74113a70be1f6c85e22c5b472b7ddc3a929)
-  ("dnsmasq: carry the prpl fix for losing ubusd"; recipe sha256 `19ae9325…`). The recipe pins every tarball by
-  sha256: dnsmasq 2.93, libmnl 1.0.5, libnfnetlink 1.0.2, libnetfilter_conntrack 1.1.1, and libubox `7da66430` / ubus
-  `d35df8ad` (the stock OpenWrt commits). It carries the prpl Foundation fix `b2749951` (Petr Štetiar), backported to
-  2.93: when ubusd goes away, 2.93 and the stock 2.83 free the ubus context in the disconnect callback, read it again
-  and can free it twice (a crash; on these routers a crash reboots unless the program is in the coredump
-  `reboot_exceptions`).
+  recipe `scripts/dnsmasq` at [JohnsterID/tch-static `011ce74`][recipe] ("dnsmasq: carry the prpl fix for losing ubusd";
+  recipe sha256 `19ae9325…`). The recipe pins every tarball by sha256: dnsmasq 2.93, libmnl 1.0.5, libnfnetlink 1.0.2,
+  libnetfilter_conntrack 1.1.1, and libubox `7da66430` / ubus `d35df8ad` (the stock OpenWrt commits). It carries the
+  prpl Foundation fix `b2749951` (Petr Štetiar), backported to 2.93: when ubusd goes away, 2.93 and the stock 2.83 free
+  the ubus context in the disconnect callback, read it again and can free it twice (a crash; on these routers a crash
+  reboots unless the program is in the coredump `reboot_exceptions`).
 - `patches/` (2.93-9): eleven fixes from dnsmasq's master branch, the upstream commits cherry-picked onto 2.93 with
   their ids kept, applied in date order after the recipe's own patch. 2.94 will contain them; drop the directory
   then. The recipe's ubus-loss fix is not upstream (prpl's branch is unmerged; OpenWrt carries its own version as
@@ -63,7 +62,8 @@
 - Reproducible build:
 
   ```sh
-  wget https://raw.githubusercontent.com/JohnsterID/tch-static/011ce74113a70be1f6c85e22c5b472b7ddc3a929/scripts/dnsmasq -O recipe
+  wget -O recipe \
+    https://raw.githubusercontent.com/JohnsterID/tch-static/011ce74113a70be1f6c85e22c5b472b7ddc3a929/scripts/dnsmasq
   scripts/build-dnsmasq.py dnsmasq --work /tmp/dnsmasq-build --toolchain /tmp/tc --recipe recipe --dl /tmp/dl --install
   ```
 
@@ -91,7 +91,8 @@
   dnsmasq's packet buffer (on UDP the bytes past a query are zeroed), so the test guards the reordered checks, not the
   reads.
 - DHCP host name test: `tests/dnsmasq-upgrade/wpad.py [--binary FILE]` (qemu-arm, a private network namespace, a veth
-  pair): the firmware's two rules against nine client names. 9/9 on `2.93-9`, 5/9 on `2.93-8` (four names tell the two apart).
+  pair): the firmware's two rules against nine client names. 9/9 on `2.93-9`, 5/9 on `2.93-8` (four names tell the two
+  apart).
 
 ## Design
 
@@ -111,7 +112,7 @@
   (every instance running, the ubus object present, DNS on 127.0.0.1) or unbinds and restarts the stock dnsmasq at
   the end of a 300 s window. A reboot before the check counts as a failed attempt; after one (`max_failed`), the
   stock dnsmasq stays until `/etc/init.d/dnsmasq-upgrade reset`.
-- **2.93-5** (same binary, scripts only; the 22 Nov 2026 review's D1-D8 and X1):
+- **2.93-5** (same binary, scripts only):
   - every instance but the ubus owner runs without `enable-ubus`, also one the wrapper keeps on the stock 2.83 (a
     guest on 2.83 could otherwise take the object before main's 2.93, which then exits at every start); the owner
     and the health check use the real section names (`uci -X`), so an anonymous `config dnsmasq` section works;
@@ -121,21 +122,23 @@
     redirection of that special built-in would end the script);
   - after the confirmation the check keeps running: every 30 s it asks procd (`ubus call service list`) for instances
     that it still has but no longer runs (procd stops respawning after repeated exits), and after two such checks it
-    unbinds, restarts the stock dnsmasq and counts a failed attempt. This covers repeated 2.93 crashes at any uptime, once procd gives up: every
-    stock 20.3.c image lists dnsmasq in `system.@coredump[0].reboot_exceptions`, so its crash doesn't reboot the
-    router (review M1);
-  - a soak (`soak`, an hour after the bind): a bound boot that the firmware records as ended by a crash or the
-    watchdog within it counts as failed, also after its confirmation, and only a boot that stays healthy that long
-    clears the count (a confirmation, by the check or by hand, doesn't: with any `max_failed` a crash loop adds up); the window closes at `soak` either way, and an unhealthy bind then keeps its count. `reset` while bound keeps this boot's marks. With `max_failed` 2 or more, a failure that always comes after the soak (a watch revert) never reaches the limit, because each soak clears the count first.
-    `bound-boot` is written with the pending mark and removed at the end of the soak; the next boot reads the reason
-    S11warmboot leaves in `/var/state` (`system.warmboot.reboot`: 1 CRASH, set by core-handler before a coredump
-    reboot; 13 WATCHDOG), or `/proc/prozone/reboot` with the panic record copied first (the proc file reports no
-    size). Any process's crash in the soak counts, not only dnsmasq's; after it, none (an unrelated crash weeks later
-    doesn't drop the package back to the stock dnsmasq; a crash loop slower than an hour isn't seen). Not counted:
-    reboots recorded as CLI, GUI, PWR and the others, including a `watchdog-tch` reboot after Transformer died without
-    a core (its `reboot` goes through warmboot's stop, which records CLI). The watch counts only instances the
-    wrapper started on 2.93, parses procd's reply with jshn, and needs two samples in a row; slow respawn loops that
-    procd never gives up on, and hangs, aren't seen;
+    unbinds, restarts the stock dnsmasq and counts a failed attempt. This covers repeated 2.93 crashes at any uptime,
+    once procd gives up: every stock 20.3.c image lists dnsmasq in `system.@coredump[0].reboot_exceptions`, so its crash
+    doesn't reboot the router;
+  - a soak (`soak`, an hour after the bind): a bound boot that the firmware records as ended by a crash or the watchdog
+    within it counts as failed, also after its confirmation, and only a boot that stays healthy that long clears the
+    count (a confirmation, by the check or by hand, doesn't: with any `max_failed` a crash loop adds up); the window
+    closes at `soak` either way, and an unhealthy bind then keeps its count. `reset` while bound keeps this boot's
+    marks. With `max_failed` 2 or more, a failure that always comes after the soak (a watch revert) never reaches the
+    limit, because each soak clears the count first. `bound-boot` is written with the pending mark and removed at the
+    end of the soak; the next boot reads the reason S11warmboot leaves in `/var/state` (`system.warmboot.reboot`: 1
+    CRASH, set by core-handler before a coredump reboot; 13 WATCHDOG), or `/proc/prozone/reboot` with the panic record
+    copied first (the proc file reports no size). Any process's crash in the soak counts, not only dnsmasq's; after it,
+    none (an unrelated crash weeks later doesn't drop the package back to the stock dnsmasq; a crash loop slower than an
+    hour isn't seen). Not counted: reboots recorded as CLI, GUI, PWR and the others, including a `watchdog-tch` reboot
+    after Transformer died without a core (its `reboot` goes through warmboot's stop, which records CLI). The watch
+    counts only instances the wrapper started on 2.93, parses procd's reply with jshn, and needs two samples in a row;
+    slow respawn loops that procd never gives up on, and hangs, aren't seen;
   - a stale `check.pid` is signalled only when its command line is the check; a failed count that can't be written
     keeps a pending mark for the next boot; a non-owner whose configuration copy can't be written
     runs the stock dnsmasq recorded as `stock-ubus`, which the health check reverts;
@@ -148,3 +151,5 @@
 - **2.93-8** (binary only): patch 0009 (`1f203d2`); the scripts are those of 2.93-5 with the new binary's pin.
 - **2.93-9** (binary only): patches 0010 and 0011 (`4f4c6e2`, `dba2f52`); the scripts are those of 2.93-5 with the new
   binary's pin.
+
+[recipe]: https://github.com/JohnsterID/tch-static/commit/011ce74113a70be1f6c85e22c5b472b7ddc3a929

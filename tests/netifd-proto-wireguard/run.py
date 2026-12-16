@@ -153,13 +153,16 @@ DRIVER = r'''
 mark() { echo "--- $* (+$(awk -v t0="$T0" '{ printf "%.1f", $1 - t0 }' /proc/uptime) s)" >> /tmp/rec.log; }
 snap() {
 	{ echo "--- state:"; sed 's/^/  wg /' /tmp/.wgstate-wg0 2>/dev/null
-	  for f in /tmp/wireguard/wg0.pending /tmp/wireguard/wg0.retry.pid; do [ -e "$f" ] && sed "s|^|  ${f##*/}: |" "$f"; done
-	  p=$(cat /tmp/wireguard/wg0.retry.pid 2>/dev/null); [ -n "$p" ] && [ -d "/proc/$p" ] && echo "  retry running"
+	  for f in /var/run/wireguard-netifd/wg0.pending /var/run/wireguard-netifd/wg0.retry.pid; do [ -e "$f" ] && sed "s|^|  ${f##*/}: |" "$f"; done
+	  p=$(cat /var/run/wireguard-netifd/wg0.retry.pid 2>/dev/null); [ -n "$p" ] && [ -d "/proc/$p" ] && echo "  retry running" &&
+	  case "$(tr '\0' ' ' < /proc/$p/cmdline)" in *private_key*) echo "  retry argv: has the interface config" ;;
+	    *" wireguard-endpoint-retry wg0 "*) echo "  retry argv: name, ifindex, nohostroute" ;; esac
 	  [ -d /sys/class/net/wg0 ] && echo "  link ifindex $(cat /sys/class/net/wg0/ifindex)"; } >> /tmp/rec.log
 }
 waitfor() { local n=$1; shift; while [ $n -gt 0 ]; do eval "$*" && return 0; sleep 1; n=$((n - 1)); done
 	echo "--- waitfor timed out: $*" >> /tmp/rec.log; return 1; }
 T0=$(cut -d' ' -f1 /proc/uptime)
+BEFORE
 ./wireguard.sh wireguard setup wg0 "$1" wg0
 rc=$?
 awk -v t0="$T0" -v rc=$rc '{ printf "%d %.2f\n", rc, $1 - t0 }' /proc/uptime > /tmp/.setup-time
@@ -225,15 +228,15 @@ CASES = [
                       "waitfor 12 'grep -q \"network.interface up\" /tmp/rec.log'; snap; mark done"}),
     ("name-resolves-later-nohostroute", [LAN, wg0(addresses=["10.99.0.1/24"], nohostroute="1"), NAMEPEER],
      False, {"after": "mark resolvable; echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; "
-                      "waitfor 12 '! [ -e /tmp/wireguard/wg0.retry.pid ]'; snap; mark done"}),
+                      "waitfor 12 '! [ -e /var/run/wireguard-netifd/wg0.retry.pid ]'; snap; mark done"}),
     ("name-hotplug-wake", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
      False, {"after": "mark resolvable; echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; "
                       "ACTION=ifup INTERFACE=wg0 sh /tmp/hook; ACTION=ifdown INTERFACE=wan sh /tmp/hook; sleep 1; "
                       "mark hotplug-wan; ACTION=ifup INTERFACE=wan sh /tmp/hook; "
                       "waitfor 12 'grep -q \"network.interface up\" /tmp/rec.log'; mark done"}),
     ("name-link-replaced", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
-     False, {"after": "p=$(cat /tmp/wireguard/wg0.retry.pid); echo 99 > /sys/class/net/wg0/ifindex; "
-                      "echo 'other pending' > /tmp/wireguard/wg0.pending; "
+     False, {"after": "p=$(cat /var/run/wireguard-netifd/wg0.retry.pid); echo 99 > /sys/class/net/wg0/ifindex; "
+                      "echo 'other pending' > /var/run/wireguard-netifd/wg0.pending; "
                       "echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; kill -USR1 $p; sleep 2; snap; "
                       "[ -d /proc/$p ] && echo '--- old retry still running' >> /tmp/rec.log"}),
     ("name-teardown-stops-retry", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
@@ -253,6 +256,24 @@ CASES = [
             "after": "sleep 1; snap; mark resolvable; echo 'bad2.example.net 198.51.100.9' >> /tmp/.resolve; "
                      "ACTION=ifup INTERFACE=wan sh /tmp/hook; waitfor 12 'grep -q \"network.interface up\" /tmp/rec.log'; "
                      "snap; mark done"}),
+    # Another local user's plants (the stock nginx and dnsmasq run as non-root users). A link in place of the runtime
+    # directory (at both the old /tmp/wireguard and /var/run/wireguard-netifd) to a directory holding a 0666 file under the
+    # key file's name, kept open: the handler moves the link aside, writes the keys only into a directory of its own,
+    # and nothing can be read through the open file.
+    ("rundir-link-planted", [LAN, wg0(addresses=["10.99.0.1/24"]), peer("p", public_key=K["p1"][1],
+                                                                        preshared_key=PSK, allowed_ips=["10.99.0.2/32"])],
+     False, {"before": "mkdir -p /tmp/evil && chmod 0777 /tmp/evil && : > /tmp/evil/wg0 && chmod 0666 /tmp/evil/wg0 && "
+                       "ln -s /tmp/evil /var/run/wireguard-netifd && ln -s /tmp/evil /tmp/wireguard && exec 9< /tmp/evil/wg0",
+             "after": "{ echo \"--- leaked: $(grep -c 'PrivateKey\\|PresharedKey' <&9)\"; "
+                      "echo \"--- rundir: $([ -L /var/run/wireguard-netifd ] && echo link || echo dir) $(ls -ldn /var/run/wireguard-netifd | cut -c1-10)\"; "
+                      "ls -d /var/run/wireguard-netifd.unsafe.* >/dev/null 2>&1 && echo '--- moved aside'; } >> /tmp/rec.log"}),
+    # A retry PID file naming another interface's retry: the setup of wg0 leaves that process alone.
+    ("retry-pid-other-interface", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
+     False, {"before": "sh -c 'sleep 30; :' wireguard-endpoint-retry wg1 7 0 /lib/netifd/proto/wireguard.sh "
+                       "</dev/null >/dev/null 2>&1 & echo $! > /tmp/.other; "
+                       "for d in /var/run/wireguard-netifd /tmp/wireguard; do mkdir -m 0700 $d; cp /tmp/.other $d/wg0.retry.pid; done",
+             "after": "o=$(cat /tmp/.other); [ -n \"$o\" ] && [ -d /proc/$o ] && echo '--- other handler alive' >> /tmp/rec.log; "
+                      "kill $o 2>/dev/null; snap"}),
 ]
 
 
@@ -261,6 +282,7 @@ def run_handler(rootfs, handler, usrbin, case, workdir):
     tmp, sysd, etc, netifd = (os.path.join(workdir, d) for d in ("tmp", "sys", "etc-config", "netifd"))
     for d in (tmp, sysd, etc):
         os.makedirs(d)
+    os.makedirs(os.path.join(tmp, "run"))  # /var/run (/var -> tmp in the stock root), made at boot on the router
     if flags.get("module", True):
         os.makedirs(os.path.join(sysd, "module", "wireguard"))
     if flags.get("fail_modprobe"):
@@ -298,7 +320,7 @@ def run_handler(rootfs, handler, usrbin, case, workdir):
             "--setenv", "PATH", "/usr/sbin:/usr/bin:/sbin:/bin", "--"]
     steps = {}
     log = os.path.join(tmp, "rec.log")
-    driver = DRIVER + flags.get("after", "") + "\nexit $rc\n"
+    driver = DRIVER.replace("BEFORE", flags.get("before", "")) + flags.get("after", "") + "\nexit $rc\n"
     for step, argv in (("dump", ["./wireguard.sh", "", "dump"]),
                        ("setup", ["/bin/sh", "-c", driver, "sh", data]),
                        ("teardown", ["./wireguard.sh", "wireguard", "teardown", "wg0", data, "wg0"])):
@@ -311,7 +333,9 @@ def run_handler(rootfs, handler, usrbin, case, workdir):
         if step == "setup":
             rc_t = open(os.path.join(tmp, ".setup-time")).read().split()
             steps[step]["handler_rc"], steps[step]["elapsed"] = int(rc_t[0]), float(rc_t[1])
-            steps[step]["leftover_wg_cfg"] = os.path.exists(os.path.join(tmp, "wireguard", "wg0"))
+            # the setconf file: upstream's /tmp/wireguard/wg0, this handler's /var/run/wireguard-netifd/wg0
+            steps[step]["leftover_wg_cfg"] = any(os.path.exists(os.path.join(tmp, *p, "wg0"))
+                                                 for p in (("wireguard",), ("run", "wireguard-netifd")))
             steps[step]["link_present_after"] = os.path.exists(os.path.join(tmp, ".link-wg0"))
     steps["teardown"]["link_present_after"] = os.path.exists(os.path.join(tmp, ".link-wg0"))
     steps["network_after"] = open(os.path.join(etc, "network")).read().splitlines()
@@ -325,7 +349,8 @@ def flat(steps):
         lines.append(f"## {s} rc={st['rc']}")
         lines += ["  stdout: " + l for l in st["stdout"]]
         lines += ["  stderr: " + l for l in st["stderr"]]
-        lines += st["recorded"]
+        # upstream keeps its runtime files in /tmp/wireguard, this handler in /var/run/wireguard-netifd
+        lines += [l.replace("/var/run/wireguard-netifd", "/tmp/wireguard") for l in st["recorded"]]
         for k in ("leftover_wg_cfg", "link_present_after"):
             if k in st:
                 lines.append(f"  {k}={st[k]}")
@@ -395,6 +420,8 @@ def checks(name, e, limit=2.5):
         c.append(("other peer unaffected", f"wg {p2} - -" in st))
         c.append(("pending lists the peer", f"wg0.pending: {p1} vpn.example.net:51820 25" in st))
         c.append(("background retry running", "retry running" in st))
+        c.append(("the retry's command line has no interface config (private_key), only its own arguments",
+                  "retry argv: name, ifindex, nohostroute" in st))
         c.append(("no host dependency", host_deps(rec) == []))
         if up:
             c.append(("upstream: setup fails", up["handler_rc"] != 0))
@@ -443,6 +470,17 @@ def checks(name, e, limit=2.5):
                   f"wg {p5} 198.51.100.9:51820 -" in st1 and any(l.startswith("ubus call network.interface up") for l in rec)))
         if up:
             c.append(("upstream: whole interface fails", up["handler_rc"] != 0))
+    if name == "rundir-link-planted":
+        c.append(("setup succeeds", o["handler_rc"] == 0))
+        c.append(("setconf read a file in the handler's own directory, mode 0600",
+                  any(l.startswith("wg setconf wg0 /var/run/wireguard-netifd/wg0 ") for l in rec) and "  mode -rw-------" in rec))
+        c.append(("nothing readable through the planted file", "--- leaked: 0" in rec))
+        c.append(("the link was moved aside, the directory is root's own 0700",
+                  "--- moved aside" in rec and "--- rundir: dir drwx------" in rec))
+        c.append(("the key file is gone after setconf", not o["leftover_wg_cfg"]))
+    if name == "retry-pid-other-interface":
+        c.append(("setup succeeds", o["handler_rc"] == 0))
+        c.append(("another interface's retry named by the PID file is left running", "--- other handler alive" in rec))
     return c
 
 

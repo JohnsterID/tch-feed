@@ -17,7 +17,7 @@ macoers Homeware-18 feed (5.6, OpenWrt 18.06's split packages), which now answer
   which reboots the router unless the program is in `reboot_exceptions`. A charon SIGSEGV on a DJA0231 left no core
   and no reboot, and starter restarted charon.
 - Reproducible: three builds in different work directories gave the same outputs (`OUTPUTS` in the script, `etc.tar`
-  included); the DJA0231 ran them.
+  included); a DJA0231 ran them.
 - `/etc` is upstream's default configuration (`etc.tar`), without `iptfs.conf` (IP-TFS needs Linux 6.14), and with
   this package's `strongswan.d/charon/dhcp.conf`: `interface = br-lan`. Unset, the dhcp plugin's broadcast for
   `rightsourceip = %dhcp` goes wherever 255.255.255.255 routes, which is the WAN. On 20.3.c the router does not
@@ -33,7 +33,7 @@ macoers Homeware-18 feed (5.6, OpenWrt 18.06's split packages), which now answer
 - procd runs `/usr/lib/strongswan-static/run-starter`, which execs starter in the foreground (`--nofork`) with
   respawn and `term_timeout 15`. starter supervises only a charon it started itself: after starter dies or is killed,
   its charon kept running and every later starter skipped it ("charon is already running"), so no restart replaced
-  it (found on the DJA0231). A starter started outside procd (`ipsec start`, or `ipsec restart` racing procd's
+  it (found on a DJA0231). A starter started outside procd (`ipsec start`, or `ipsec restart` racing procd's
   respawn) made procd's own starter exit at once. `run-starter`, at every start and respawn and from
   `service_stopped` (`run-starter reap`), waits up to 15 s for a stopping starter, ends one still there, then ends a
   charon that no starter supervises, so `stop` returns once both have exited. Use `/etc/init.d/ipsec`, not
@@ -63,7 +63,7 @@ macoers Homeware-18 feed (5.6, OpenWrt 18.06's split packages), which now answer
 - IKE on IPv4 only (no IPv6 WAN, DMZ or NAT chains); since 6.1.0-5 the accept chains and the guard cover IPv6
   too. Not `iptables -w`: the stock includes call `iptables` the same way while fw3 runs them.
 - `/etc/init.d/ipsec reload` runs `ipsec reload` and `ipsec rereadsecrets` (6.1.0-1 ran only the first, so a key
-  written after the start was not used until a restart; found on the DJA0231 by following the README).
+  written after the start was not used until a restart; found on a DJA0231 by following the README).
 
 6.1.0-3: a pool guard. `strongswan_pool` rejects traffic to each client pool (`rightsourceip` in `/etc/ipsec.conf`:
 addresses, CIDRs, ranges through `iprange`; quoted values and CRLF files too; `%config`, `%dhcp` and named pools
@@ -79,54 +79,51 @@ rename). Measured on a DJA0231:
 - with the untagged guard: 0 plaintext through 15 reloads each for a UDP flow and established TCP, and the SA
   again at once after a reconnect.
 
-6.1.0-4: the guard also takes each site-to-site `rightsubnet`. `pools()` is now an awk parser per conn: IPv4
-addresses, CIDRs and ranges from conns that aren't passthrough, drop, reject or transport. It skips (with a
-message) a network wider than /8 (`0.0.0.0/0`, its `/1` splits, a full range), one overlapping an address of the
-router (`ip -4 -o addr`: its own LAN, WAN or guest network on the wrong side of a conn, or a LAN shunt), and one
-containing a literal `left`/`right` address (the peer). `strongswan_pool` starts with RETURN for ESP and UDP
-500/4500, and rejects with `icmp-host-unreachable` (a soft error, so TCP retries). (`also=`, `include` and
-`conn %default` are followed since 6.1.0-6.) These safety rules came from an independent review of a first 6.1.0-4 that took
-every `rightsubnet`: a shared net-to-net file or a passthrough shunt for the LAN would have rejected the router's
-replies to its own LAN. On the same DJA0231, a `conn s2s` with `rightsubnet 10.77.0.0/24` showed the
-same leak with 6.1.0-3: 14,753 plaintext packets in 15 s after the SA was back, none through it, until
-`fcctl flush`. With 6.1.0-4: 0 plaintext while the SA was down, through 10 firewall reloads, and the SA again at
-once after it came back.
+6.1.0-4: the guard also takes each site-to-site `rightsubnet`. `pools()` is now an awk parser per conn: IPv4 addresses,
+CIDRs and ranges from conns that aren't passthrough, drop, reject or transport. It skips (with a message) a network
+wider than /8 (`0.0.0.0/0`, its `/1` splits, a full range), one overlapping an address of the router (`ip -4 -o addr`:
+its own LAN, WAN or guest network on the wrong side of a conn, or a LAN shunt), and one containing a literal
+`left`/`right` address (the peer). `strongswan_pool` starts with RETURN for ESP and UDP 500/4500, and rejects with
+`icmp-host-unreachable` (a soft error, so TCP retries). (`also=`, `include` and `conn %default` are followed since
+6.1.0-6.) Without these safety rules (a first 6.1.0-4 took every `rightsubnet`), a shared net-to-net file or a
+passthrough shunt for the LAN would have rejected the router's replies to its own LAN. Measured on a DJA0231, a
+site-to-site conn leaked the same way with 6.1.0-3 (in plaintext after the SA was back, until `fcctl flush`) and not
+with 6.1.0-4.
 
-6.1.0-5: IPv6. `pools 6` takes IPv6 addresses, CIDRs and ranges from the same conns with the same safety rules
-(wider than /32, overlapping a network of the router from `ip -6 -o addr` or a directly connected route in
-`ip -6 route`, overlapping multicast/link-local/loopback/unspecified, containing a literal IPv6 peer);
-addresses are expanded to 32 hex digits and compared as 128-bit strings, since awk has no 128-bit numbers. The IPv6
-guard is ip6tables' own `strongswan_pool` (behind untagged jumps at the top of FORWARD and OUTPUT, rejecting with
-`icmp6-addr-unreachable`), and `strongswan_in`/`_fwd`/`_out` exist in ip6tables too, so a remote site can open
-connections to the LAN over IPv6 (before, the WAN zone's forward policy refused them). IPv6's `strongswan_fwd` has
-only the inbound rule: the IPv4 "leaves through an SA" accept would let any WAN host open connections to clients
-with a routable IPv6 pool (the stock zones forward LAN and guests to the WAN anyway). Both families now take a
-prefix length only in plain decimal (libxtables reads `/064` as octal 52, wider than what was checked), and skip
-multicast, link-local, loopback and unspecified ranges (an `ff02::/16` would reject neighbour discovery). These came
-from an independent review, as did two notes: a guarded public IPv6 `rightsubnet` is reachable only through the SA
-(from the `leftsubnet` hosts), and a downgrade to 6.1.0-4 leaves the IPv6 guard in place until a reboot, because
-6.1.0-4's `stop` knows no ip6tables (run `/usr/lib/strongswan-static/firewall.include stop` before downgrading). On a DJA0231 with IPv6 on its
-LAN (odhcpd relay mode), a site-to-site conn with IPv6 selectors over IPv4 IKE leaked with 6.1.0-4 as IPv4 did:
-9,134 plaintext packets while the SA was down and 10,650 after it was back, none through it. With 6.1.0-5: 0
-plaintext while it was down, through 5 firewall reloads, and the SA used again at once. The kernel drops forwarded
-IPv6 from 2001:db8::/32 and 2001:10::/28 (`CONFIG_BCM_KF_IP`), so the test's remote site used 3fff:77::/64.
+6.1.0-5: IPv6. `pools 6` takes IPv6 addresses, CIDRs and ranges from the same conns with the same safety rules (wider
+than /32, overlapping a network of the router from `ip -6 -o addr` or a directly connected route in `ip -6 route`,
+overlapping multicast/link-local/loopback/unspecified, containing a literal IPv6 peer); addresses are expanded to 32 hex
+digits and compared as 128-bit strings, since awk has no 128-bit numbers. The IPv6 guard is ip6tables' own
+`strongswan_pool` (behind untagged jumps at the top of FORWARD and OUTPUT, rejecting with `icmp6-addr-unreachable`), and
+`strongswan_in`/`_fwd`/`_out` exist in ip6tables too, so a remote site can open connections to the LAN over IPv6
+(before, the WAN zone's forward policy refused them). IPv6's `strongswan_fwd` has only the inbound rule: the IPv4
+"leaves through an SA" accept would let any WAN host open connections to clients with a routable IPv6 pool (the stock
+zones forward LAN and guests to the WAN anyway). Both families now take a prefix length only in plain decimal
+(libxtables reads `/064` as octal 52, wider than what was checked), and skip multicast, link-local, loopback and
+unspecified ranges (an `ff02::/16` would reject neighbour discovery). Two notes: a guarded public IPv6 `rightsubnet` is
+reachable only through the SA (from the `leftsubnet` hosts), and a downgrade to 6.1.0-4 leaves the IPv6 guard in place
+until a reboot, because 6.1.0-4's `stop` knows no ip6tables (run `/usr/lib/strongswan-static/firewall.include stop`
+before downgrading). Measured on a DJA0231, a site-to-site conn with IPv6 selectors over IPv4 IKE leaked with 6.1.0-4 as
+IPv4 did, and not with 6.1.0-5. The kernel drops forwarded IPv6 from 2001:db8::/32 and 2001:10::/28
+(`CONFIG_BCM_KF_IP`), so a test's remote site needs another prefix (3fff:77::/64 was used).
 
-6.1.0-6: the guard reads what starter reads. Before, a remote network set through `include`, `also=` or
-`conn %default` wasn't guarded (with the SA down, its traffic left in plaintext: 8,397 packets on a DJA0231 with
-the site-to-site conn split that way), and a value that a later same-named section overrides still was. Now: each
-`include` line (a line whose first word is `include`; one shell pattern, relative to the including file's directory
-unless absolute; nested; limits starter doesn't have: 8 levels and 64 files in all, so a pattern that includes
-itself can't stall a firewall reload) is replaced by the files it names; a double-quoted value continued with a
-trailing backslash is joined; each conn's `type`, `auto`, `leftsourceip`, `rightsourceip` and `rightsubnet`
-(`rightsubnetwithin` is the same keyword) are its own if it sets them (an empty value counts, as it clears an
-inherited one), else its parents' in starter's order (`resolve_also_single` in `conf_parser.c`: for each `also=`,
-the last one first, the section and its parents; `%default` when there are none; only each section's last
-occurrence kept); same-named conns are merged, the later value winning. Only conns starter loads count (`auto` add,
-route or start: the tch-gui-unhide IPsec extra's disabled profiles and `also=` templates with `auto=ignore` are no
-longer guarded), and a conn with a source IP (its own or inherited) is tunnel mode whatever its `type`, as in
-starter. An `also=` loop or unknown name, which makes starter reject the whole file, is left out. Not handled: file
-names or conn names with spaces. The safety rules are unchanged. From an independent review (650 random
-configurations through a model of starter's resolution: the same result on 17.2 and 20.3.c BusyBox).
+6.1.0-6: the guard reads what starter reads. Before, a remote network set through `include`, `also=` or `conn %default`
+wasn't guarded (with the SA down, its traffic left in plaintext, seen on a DJA0231 with the site-to-site conn split that
+way), and a value that a later same-named section overrides still was. Now: each `include` line (a line whose first word
+is `include`; one shell pattern, relative to the including file's directory unless absolute; nested; limits starter
+doesn't have: 8 levels and 64 files in all, so a pattern that includes itself can't stall a firewall reload) is replaced
+by the files it names; a double-quoted value continued with a trailing backslash is joined; each conn's `type`, `auto`,
+`leftsourceip`, `rightsourceip` and `rightsubnet` (`rightsubnetwithin` is the same keyword) are its own if it sets them
+(an empty value counts, as it clears an inherited one), else its parents' in starter's order (`resolve_also_single` in
+`conf_parser.c`: for each `also=`, the last one first, the section and its parents; `%default` when there are none; only
+each section's last occurrence kept); same-named conns are merged, the later value winning. Only conns starter loads
+count (`auto` add, route or start: the tch-gui-unhide IPsec extra's disabled profiles and `also=` templates with
+`auto=ignore` are no longer guarded), and a conn with a source IP (its own or inherited) is tunnel mode whatever its
+`type`, as in starter. An `also=` loop or unknown name, which makes starter reject the whole file, is left out. Not
+handled: file names or conn names with spaces. The safety rules are unchanged. Checked against a model of starter's
+resolution with 650 random configurations: the same result on 17.2 and 20.3.c BusyBox.
+
+## Versions 6.1.0-7 and 6.2.0-1
 
 6.1.0-7: security fixes. That build applied strongSwan's own patches of 7 Dec 2026 for 6.1.0, unchanged (6.2.0
 contains them):
@@ -138,21 +135,20 @@ contains them):
 | 2026-132811 (an EAP client answers a server that has not authenticated) | yes, as a client |
 | 2026-132820 (an unknown certificate extension read as a known one) | yes, with certificates |
 | 2026-132812 (an old CRL sent by the peer hides a newer one) | yes, with certificates and CRLs |
-| 2026-132815 (hash-and-URL certificates), 2026-132818 (very large RSA keys) | no: no fetcher plugin, and OpenSSL limits the keys; applied so that the source equals upstream's fixed 6.1.0 |
+| 2026-132815 (hash-and-URL certificates), 2026-132818 (very large RSA keys) | no (below) |
 
-Not applied: 2026-132813 and 2026-132819 (PT-TLS and the ha plugin, not built). One default changes: CRLs that a
-peer sends are ignored unless `charon.accept_crls = yes`. `_updown`, `ipsec` and the other defaults are as before. OpenSSL
-moves from 1.1.1zj-jz1 to 1.1.1zj-jz3, which changes no byte (its fixes are in code strongSwan doesn't link). 6.2.0
-itself also drops 3DES and SHA-1 from the default proposals, so moving to it is a separate change.
-Checked: upstream's unit and exchange tests on the patched source (all suites, with the new `informational` one), two
-identical builds, `tests/ipsec/run.py` on three 20.3.c images, and a DJA0231 (MR21.1): upgrade from 6.1.0-6 with the
-configuration and the include kept, IKEv2 PSK, IKEv2 EAP-MSCHAPv2 and IKEv1 PSK+XAuth from an unpatched 6.1.0 client
-behind NAT, the same throughput, restart, reload, stop, start and removal.
+2026-132815 and 2026-132818 don't reach this build (no fetcher plugin, and OpenSSL limits the keys); their patches are
+applied so that the source equals upstream's fixed 6.1.0. Not applied: 2026-132813 and 2026-132819 (PT-TLS and the ha
+plugin, not built). One default changes: CRLs that a peer sends are ignored unless `charon.accept_crls = yes`.
+`_updown`, `ipsec` and the other defaults are as before. OpenSSL moves from 1.1.1zj-jz1 to 1.1.1zj-jz3, which changes no
+byte (its fixes are in code strongSwan doesn't link). 6.2.0 itself also drops 3DES and SHA-1 from the default proposals,
+so moving to it is a separate change. Checked: upstream's unit and exchange tests on the patched source (all suites,
+with the new `informational` one), two identical builds and `tests/ipsec/run.py` on three 20.3.c images.
 
 6.2.0-1: strongSwan 6.2.0, without patches: all eight are in the release. The plugin list, `_updown`, `ipsec` and the
 active lines of every default configuration file are the same; charon is 14 kB larger. **What changes for clients:**
-6.2.0 took SHA-1 and 3DES out of the default IKE and ESP proposals, which `ike`/`esp` lines without `!` append. Run on
-a DJA0231 (MR21.1), the server's conn as in the README (AES-GCM), a client behind NAT that offers only:
+6.2.0 took SHA-1 and 3DES out of the default IKE and ESP proposals, which `ike`/`esp` lines without `!` append. Tested
+on a DJA0231 (MR21.1) with the server's conn as in the README (AES-GCM) and a client behind NAT:
 
 | The client offers only | 6.1.0-7 | 6.2.0-1 | 6.2.0-1 with the README's line for older clients |
 |---|---|---|---|
@@ -163,11 +159,8 @@ a DJA0231 (MR21.1), the server's conn as in the README (AES-GCM), a client behin
 | ESP 3DES with SHA-1 | NO_PROPOSAL_CHOSEN | NO_PROPOSAL_CHOSEN | NO_PROPOSAL_CHOSEN |
 | IKE modp1024 | NO_PROPOSAL_CHOSEN | NO_PROPOSAL_CHOSEN | NO_PROPOSAL_CHOSEN |
 
-The first two rows with a 6.1.0 client, the first with a 6.2.0 client too. The same throughput (one stream, client to
-LAN / LAN to client, Mbit/s): AES-GCM 27.9/26.1 (6.1.0-7: 27.8/26.7), AES-CBC with SHA-256 30.0/28.7 (30.0/28.5).
-Also checked: upstream's own tests (66 suites), `tests/ipsec/run.py` on three images, the upgrade from 6.1.0-7 with a
-configuration in place and a tunnel up (it stayed up until the restart), an IKE and a CHILD rekey with no ping lost,
-restart, reload, stop, start, charon and starter killed, and the removal (state as before).
+The first two rows with a 6.1.0 client, the first with a 6.2.0 client too. Throughput is the same as 6.1.0-7's. Also
+checked: upstream's own tests (66 suites) and `tests/ipsec/run.py` on three images.
 
 ## Names and conflicts
 

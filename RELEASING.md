@@ -32,8 +32,9 @@ GitHub Pages. The signing key stays on the maintainer's computer: nothing on Git
    "Signature check passed".
 
 **To go back**, run the workflow again with the earlier tag. If the keyring differs between the two, put the earlier
-file name and sha256 back into `README.md` on `main` as well: users read that one. **To withdraw a package**, make a release without it
-(`pack-feed.py --only …` for the others, `check-release.py --partial`) and run the workflow with `-f partial=true`.
+file name and sha256 back into `README.md` on `main` as well: users read that one. **To withdraw a package**, make a
+release without it (`pack-feed.py --only …` for the others, `check-release.py --partial`) and run the workflow with
+`-f partial=true`.
 
 **Once, for a new repository:** Settings, Pages, source "GitHub Actions"; Settings, Security, private vulnerability
 reporting on (`SECURITY.md` relies on it).

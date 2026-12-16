@@ -178,6 +178,7 @@ reconcile_pending() {
 	case "$_pst" in
 	rolled_back* | failed_* | rollback_failed)
 		rm -f "$R/pending"
+		eb_restore "$_pid"
 		setlast "$_pst $_pid (not confirmed in time)" ;;
 	esac
 }
@@ -208,6 +209,9 @@ apply_once() {
 		_br=$(uci -q get easymesh_agent.main.al_bridge) || _br=br-lan
 		[ -n "$_br" ] || _br=br-lan
 		log "apply $_id: $_n change(s) in [$_pk] through apply-rollback (-t $_t)"
+		# the new layout's isolation rules go in before its bridges come up (ebtables matches netdev names), beside
+		# the ones installed now; those come back alone if the transaction fails or is rolled back
+		eb_hold "$_id"
 		if [ -n "$_ci" ]; then
 			_so=$("$AR" start -i "$_id" -p "$_pk" -b "$R/batch" -r "$R/reload" -t "$_t" -c "$_ci" -I "$_br" 2>&1); _arc=$?
 		else
@@ -215,6 +219,7 @@ apply_once() {
 		fi
 		_tok=$(printf '%s\n' "$_so" | sed -n 's/^token=//p')
 		if [ "$_arc" -ne 0 ] || [ -z "$_tok" ]; then
+			eb_restore "$_id"
 			setlast "failed $_id start rc=$_arc state=$(printf '%s\n' "$_so" | sed -n 's/^state=//p')"
 			return 1
 		fi
@@ -226,17 +231,22 @@ apply_once() {
 			sleep 1; _i=$((_i + 1))
 		done
 		if [ "$_st" != reloaded ]; then
-			setlast "failed $_id state=$_st"
 			rm -f "$R/pending"
+			eb_restore "$_id"
+			setlast "failed $_id state=$_st"
 			return 1
 		fi
 		if ! verify "$_br" "$_ci"; then
 			"$AR" rollback-now "$_id" >/dev/null 2>&1
+			eb_restore "$_id"
 			setlast "failed $_id check after reload; rolled back"
 			rm -f "$R/pending"
 			return 1
 		fi
 		if [ "$(opt ts_confirm auto)" = manual ]; then
+			# both layouts' rules stay (eb_hold) until the confirm; if apply-rollback's timer restores the files
+			# instead, a check after the deadline puts back the rules of the restored layout alone
+			( sleep "$((_t + 15))"; exec "$D/ts.sh" _settle ) </dev/null >/dev/null 2>&1 &
 			setlast "armed $_id (ts_confirm manual: '$D/ts.sh confirm' before the deadline, or it rolls back)"
 			return 0
 		fi
@@ -252,6 +262,7 @@ apply_once() {
 	fi
 	cp "$S/want" "$S/applied" 2>/dev/null
 	cp "$R/foreign" "$S/foreign" 2>/dev/null   # HEADFIX: the foreign options this plan holds
+	rm -f "$R/eb.prev"
 	eb_sync
 	fw_gc
 	finish
@@ -347,6 +358,29 @@ eb_sync() {
 		done
 	done
 	wifi_on && _rules="$_rules$(eb_wifi_rules "$_bh" "$_up")"
+	# keep: the rules installed now stay as well, after the new ones (all of them DROP)
+	[ "${1:-}" = keep ] && _rules="$_rules
+$(cat "$R/eb.rules" 2>/dev/null)"
+	eb_install "$_rules"
+}
+
+# eb_hold ID: remembers the rules installed now for transaction ID, then installs them with the wanted layout's
+eb_hold() {
+	{ printf '%s\n' "$1"; cat "$R/eb.rules" 2>/dev/null; } >"$R/eb.prev"
+	eb_sync keep
+}
+
+# eb_restore ID: transaction ID didn't stay: the rules installed before it, alone again
+eb_restore() {
+	[ -f "$R/eb.prev" ] && [ "$(head -n 1 "$R/eb.prev")" = "$1" ] || return 0
+	eb_install "$(sed 1d "$R/eb.prev")"
+	rm -f "$R/eb.prev"
+	log "ebtables: $1 not kept; the rules from before it are back"
+}
+
+# eb_install RULES: EM_TS holds exactly RULES (one per line); none: the chain and its jump go
+eb_install() {
+	_rules=$(printf '%s\n' "$1" | awk 'NF && !s[$0]++')
 	if [ -z "$_rules" ]; then
 		eb_remove
 		return 0
@@ -360,6 +394,7 @@ eb_sync() {
 		# shellcheck disable=SC2086
 		"$EB" -t filter -A "$CHAIN" $_r || log "ebtables: rule refused: $_r"
 	done
+	printf '%s\n' "$_rules" >"$R/eb.rules"
 	log "ebtables: $CHAIN holds $(printf '%s\n' "$_rules" | grep -c . ) isolation rule(s)"
 	# Flow Cache flows learned before the rules bypass the bridge netfilter for as long as they stay busy (DJA0231,
 	# 26 Oct 2026: a TCP stream ran on for 30 s with no rule hit, and stopped at once after a per-interface flush)
@@ -415,6 +450,7 @@ eb_wifi_rules() {
 }
 
 eb_remove() {
+	rm -f "$R/eb.rules" "$R/eb.prev"
 	"$EB" -t filter -L "$CHAIN" >/dev/null 2>&1 || return 0
 	while "$EB" -t filter -D FORWARD -j "$CHAIN" >/dev/null 2>&1; do :; done
 	"$EB" -t filter -F "$CHAIN"
@@ -670,10 +706,17 @@ confirm)
 	setlast "confirmed $_id (by hand)"
 	cp "$S/want" "$S/applied" 2>/dev/null
 	cp "$R/foreign" "$S/foreign" 2>/dev/null   # HEADFIX: the foreign options this plan holds
+	rm -f "$R/eb.prev"
 	eb_sync
 	fw_gc
 	finish
 	links_sync
+	;;
+_settle)
+	# after a manual-confirm deadline: a rollback by apply-rollback's timer is recorded and its rules put back
+	mkdir "$R/lock" 2>/dev/null || exit 0	# an apply running now reconciles itself
+	reconcile_pending
+	rmdir "$R/lock"
 	;;
 teardown)
 	[ -f "$S/want" ] && want_put '/^iso /d;/^ap /d;/^vid /d;/^wap /d;/^wmp$/d;/^wx$/d'

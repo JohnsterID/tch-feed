@@ -3,6 +3,27 @@
 # netifd reads its protocol handlers, with the options each one declares, only when it starts; it runs the script by path
 # afterwards. After an earlier handler (wireguard-go's, or this package before 2026.12.14) it doesn't know "enabled".
 [ -n "$IPKG_INSTROOT" ] && exit 0
+# A background endpoint retry of a handler before 2026.12.15-1 keeps the interface's configuration (private_key
+# included) on its command line, and its files in /tmp/wireguard: stop it and set its interface up again under this
+# handler, as the retry itself does once the name resolves.
+d=/tmp/wireguard
+if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
+  for f in "$d"/*.retry.pid; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    i=${f##*/}; i=${i%.retry.pid}
+    read -r pid < "$f"
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
+      *"wireguard.sh wireguard setup $i "*)
+        kill "$pid" 2>/dev/null || continue
+        echo "wireguard: restarting $i, whose peer endpoint the previous handler was still retrying"
+        ubus call network.interface down "{ \"interface\": \"$i\" }"
+        ubus call network.interface up "{ \"interface\": \"$i\" }" ;;
+    esac
+  done
+  rm -f "$d"/*.retry.pid "$d"/*.pending "$d"/*.pending.new
+  rmdir "$d" 2>/dev/null
+fi
 P=$(ubus call network get_proto_handlers 2>/dev/null)
 if [ -z "$(echo "$P" | jsonfilter -e '@.wireguard' 2>/dev/null)" ]; then
   echo "netifd doesn't know proto 'wireguard' yet: run '/etc/init.d/network restart' or reboot before using it."

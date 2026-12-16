@@ -31,7 +31,7 @@ Usage:
   build-wireguard-tools.py wg --work WORK --toolchain TOOLCHAIN --source wireguard-tools-1.0.20260223.tar.xz
                               [--signature wireguard-tools-1.0.20260223.tar.asc --signer-key zx2c4.asc] [--install]
 """
-import argparse, gzip, hashlib, json, lzma, os, re, shutil, subprocess, sys, tempfile
+import argparse, gzip, hashlib, importlib.util, json, lzma, os, re, shutil, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -165,8 +165,22 @@ def tree_digest(root):
     return hashlib.sha256("".join(lines).encode()).hexdigest()
 
 
+def extract_tree(tarball, dest, top):
+    """Extract directory TOP of TARBALL as DEST and nothing else, with build-kmod.py's tar_tree and extract: members
+    outside TOP, unsafe or repeated names, a member below a non-directory and other member types are refused (GNU tar
+    would extract them beside the tree or as files where tree_digest doesn't look)."""
+    spec = importlib.util.spec_from_file_location("build_kmod", REPO / "scripts/build-kmod.py")
+    bk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bk)
+    with tarfile.open(tarball) as tf:
+        try:
+            bk.extract(tf, bk.tar_tree(tf, top, tarball)[1], dest)
+        except bk.BuildError as error:
+            raise BuildError(str(error))
+
+
 def run(cmd, log, cwd=None, env=None):
-    with open(log, "a") as handle:
+    with open(log, "a", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o666)) as handle:
         handle.write("$ " + " ".join(str(c) for c in cmd) + "\n")
         handle.flush()
         result = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, stdout=handle, stderr=subprocess.STDOUT)
@@ -220,8 +234,8 @@ def toolchain(work, out, mcm, sources, jobs):
     log.write_text("")
     src = work / "src"
     src.mkdir()
-    run(["tar", "-xzf", Path(mcm).resolve(), "-C", src], log)
     tree = src / MCM["top"]
+    extract_tree(mcm, tree, MCM["top"])
     digest = tree_digest(tree)
     if digest != MCM["tree"]:
         raise BuildError(f"musl-cross-make tree digest {digest} != pinned {MCM['tree']} (commit {MCM['commit']})")

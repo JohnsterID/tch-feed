@@ -170,6 +170,13 @@ sensitive() {
 	return 1
 }
 
+# secrets_of EXPORT -> the password/key-like options of a `uci export`, each with its section line, sorted. A
+# batch must leave them as they are, also through a section it deletes, re-creates or renames.
+secrets_of() {
+	awk '/^config / { sec = $0; next }
+	/^[ \t]+(option|list) / { if (tolower($2) ~ /pass|psk|key|secret|srp|salt|verifier|token|wep|cert/) print sec "\t" $0 }' "$1" | sort
+}
+
 # check_batch FILE OUT PKG... -> writes the normalised batch to OUT; prints the
 # first problem and returns 1 if any line is not allowed.
 check_batch() {
@@ -200,6 +207,17 @@ check_batch() {
 			_val=${_rest#*=}
 			_v=$(printf '%s' "$_val" | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
 			[ -n "$_v" ] || { say "batch_error=line $_n: empty value (uci would delete the section/option)"; return 1; }
+			# rename's value is the new name: a plain uci name (no quoting or escapes that uci would undo),
+			# and a password or key option can't be made out of another one
+			if [ "$_cmd" = rename ]; then
+				case "$_v" in
+				*[!A-Za-z0-9_]*) say "batch_error=line $_n: rename needs a plain name (A-Z a-z 0-9 _)"; return 1 ;;
+				esac
+				if sensitive "$_v"; then
+					say "batch_error=line $_n: rename to '$_v' looks like a password or key; refused"
+					return 1
+				fi
+			fi
 			;;
 		delete)
 			case "$_rest" in
@@ -315,6 +333,22 @@ release_lock() {
 		rm -rf "${ROOT:?}/lock"
 		log "lock released"
 	fi
+}
+
+# The transaction root holds the helper copy that the worker and timer run, the backups (Wi-Fi keys
+# included) and the lock. It sits in the world-writable /tmp (the stock nginx and dnsmasq run as non-root
+# users), so it has to be our own directory (not a link, nobody else's, mode 0700) before anything in it is
+# used; one that isn't is moved aside (root may) into a new directory of a random name, or removed, and made
+# again.
+own_root() {
+	mkdir -m 0700 "$ROOT" 2>/dev/null
+	if [ -L "$ROOT" ] || [ ! -d "$ROOT" ] || [ ! -O "$ROOT" ]; then
+		logger -t apply-rollback "$ROOT is not a directory of our own; moved aside" 2>/dev/null
+		_aside=$(mktemp -d "$ROOT.unsafe.XXXXXX" 2>/dev/null) && mv -f "$ROOT" "$_aside/" 2>/dev/null || rm -rf "${ROOT:?}"
+		mkdir -m 0700 "$ROOT" 2>/dev/null
+		[ ! -L "$ROOT" ] && [ -d "$ROOT" ] && [ -O "$ROOT" ] || return 1
+	fi
+	chmod 0700 "$ROOT"
 }
 
 load_dir() {
@@ -562,9 +596,9 @@ cmd_start() {
 	fi
 	[ -n "$_b" ] && [ -n "$_r" ] || die 2 "missing -b BATCH or -r RELOAD"
 
-	mkdir -p "$ROOT" || die 5 "cannot create $ROOT"
+	own_root || die 5 "$ROOT is not a directory of our own"
 	# An ID is used once. A re-run never re-applies; it reports.
-	if ! mkdir "$ROOT/$ID" 2>/dev/null; then
+	if ! mkdir -m 0700 "$ROOT/$ID" 2>/dev/null; then
 		say "id=$ID"
 		say "state=$(get_state "$ROOT/$ID")"
 		die 3 "id already used"
@@ -700,6 +734,10 @@ cmd_worker() {
 		uci -c "$DIR/scratch/conf" -P "$DIR/scratch/delta" export "$_p" >"$DIR/expected/$_p.uci" 2>>"$DIR/log" \
 			|| worker_fail failed_batch 4
 		cmp -s "$DIR/expected/$_p.uci" "$DIR/backup/$_p.uci" || _changed=1
+		if [ "$(secrets_of "$DIR/expected/$_p.uci")" != "$(secrets_of "$DIR/backup/$_p.uci")" ]; then
+			log "batch_error=the batch changes a password or key option in $_p (through its section)"
+			worker_fail failed_batch 4
+		fi
 	done
 	[ "$_changed" -eq 1 ] || { log "batch_error=batch changes nothing"; worker_fail failed_batch 4; }
 
@@ -869,6 +907,7 @@ cmd_timer() {
 open_id() {
 	valid_id "${1:-}" || die 2 "bad ID"
 	ID=$1
+	own_root || die 5 "$ROOT is not a directory of our own"
 	[ -d "$ROOT/$ID" ] || die 2 "unknown id $ID"
 	load_dir "$ROOT/$ID"
 }

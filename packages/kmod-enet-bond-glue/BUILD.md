@@ -23,30 +23,28 @@ description are `src/enet_bond_glue.c` (ours, GPL-2.0-only).
   for it (below) is already satisfied when a member joins.
 - **v2.6, flow cache flush (`flush=1`, the default):** a learnt flow, and its Runner entry, keeps the egress member
   bonding chose when the flow was learnt, and the flow cache flushes only on device, ARP and bridge-FDB events. In an
-  LACP outage carrier stays up, so the flows of a member that stopped distributing stayed on it and the partner,
-  no longer collecting there, discarded them: on a DJA0231 at 940 Mbit/s (18 Nov 2026) the TCP flows on that
-  member stopped for the whole outage (10 s) and took about 17 s more to get their share back. When a member
-  returned, flows that had moved off it stayed where they were. After each change of a bond's SF2 map, v2.6 flushes
-  the flows through that bond, so each flow re-learns on its next packet through bonding's current choice of member.
-  Each flush waits until bonding's own transmit array (rebuilt by deferred work after the state change the glue
-  reads) agrees with the map, or flows would re-learn onto the old choice; after an 802.3ad member joins, it also
-  waits until the partner reports Collecting on it; at most 3 s, then the flush is made anyway (logged). The
-  Collecting wait matters because Linux 802.3ad starts distributing once the partner reports Sync and ignores its
-  Collecting bit, so for a fraction of a second the partner can still discard there; a flush in that window moved a
-  recovered TCP flow back onto the member, it lost a whole burst and stalled about 19 s more (DJA0231, 18 Nov 2026).
-  Members that join the map at once (balance-xor) and a member removed from a bond that stays are flushed too. The
-  flush holds `blog_lock` (bottom halves off) for one walk of the flow table; the read-only parameter
-  `flush_max_us` reports the longest hold.
+  LACP outage carrier stays up, so the flows of a member that stopped distributing stayed on it and the partner, no
+  longer collecting there, discarded them: measured on a DJA0231 at 940 Mbit/s, the TCP flows on that member stopped for
+  the whole outage (10 s) and took about 17 s more to get their share back. When a member returned, flows that had moved
+  off it stayed where they were. After each change of a bond's SF2 map, v2.6 flushes the flows through that bond, so
+  each flow re-learns on its next packet through bonding's current choice of member. Each flush waits until bonding's
+  own transmit array (rebuilt by deferred work after the state change the glue reads) agrees with the map, or flows
+  would re-learn onto the old choice; after an 802.3ad member joins, it also waits until the partner reports Collecting
+  on it; at most 3 s, then the flush is made anyway (logged). The Collecting wait matters because Linux 802.3ad starts
+  distributing once the partner reports Sync and ignores its Collecting bit, so for a fraction of a second the partner
+  can still discard there; a flush in that window moved a recovered TCP flow back onto the member, it lost a whole burst
+  and stalled about 19 s more (measured on a DJA0231). Members that join the map at once (balance-xor) and a member
+  removed from a bond that stays are flushed too. The flush holds `blog_lock` (bottom halves off) for one walk of the
+  flow table; the read-only parameter `flush_max_us` reports the longest hold.
   The flush is the flow cache's own per-device flush (`fc_npe_flush_dev`, exported by the stock `pktflow.ko`, taken
   by name at run time with `blog_lock` held, as the flow cache's synchronous device-down path does); without
   `pktflow.ko` the glue logs one line and carries on without it. `flush=0` restores v2.5 behaviour.
 - **Which `bcm_enet.ko`:** the offsets the glue uses were read from the stock module's machine code. They hold for
   two builds, keyed by sha256:
-
-  | `bcm_enet.ko` sha256 | Firmware | Checked |
-  |---|---|---|
-  | `a32522fc7b45763cbc6c9a83b81c6467dbadcfa2f1709f858d572e50206dff7d` | 20.3.c MR21.1, the same file on the DJA0230 and the DJA0231 | run on a DJA0231 and on a DJA0230 (one and two connected members) |
-  | `25956f1f6c0ed6198689ab03c27acd2e9ef0f795d27bce78ff71a9c00cbb44c1` | DJA0231 20.3.c MR22.1 | the same code rebuilt: all 504 functions identical at the same addresses, six build-path strings differ; run on a DJA0231 (12 December 2026) |
+  - `a32522fc7b45763cbc6c9a83b81c6467dbadcfa2f1709f858d572e50206dff7d`: 20.3.c MR21.1, the same file on the DJA0230
+    and the DJA0231;
+  - `25956f1f6c0ed6198689ab03c27acd2e9ef0f795d27bce78ff71a9c00cbb44c1`: DJA0231 20.3.c MR22.1, the same code rebuilt
+    (all 504 functions identical at the same addresses, six build-path strings differ).
 
   `preinst` refuses any other `bcm_enet.ko`, `/etc/init.d/lag` checks the hash again before every load, and the
   module's own gates refuse a layout that doesn't look like these.
@@ -58,12 +56,13 @@ description are `src/enet_bond_glue.c` (ours, GPL-2.0-only).
   tch-feed's IPsec tests, 21 Nov 2026). In an offline root (`-o`) opkg 2020 runs `preinst` only with
   `--force-postinstall`, and it does not set `IPKG_INSTROOT` itself; an image build that runs the scripts sets it
   (OpenWrt's does), and the check then reads the image's status file (observed 21 Nov 2026).
-- `2026.11.20-2` is v2.6.1; `2026.11.20-1` (module `c7e0e4b6…`, for the development build of `kmod-bonding-bcm`
-  of that version) is not in the feed. `2026.11.18-4` (module `965d15dd…`) is v2.6. `2026.11.18-1` (v2.5, module `5e91650f…`, no flush) was the first version built here.
-  `2026.11.18-2` (module `ce077639…`, flush without the waits) and `2026.11.18-3` (`3dad1e6b…`, the Collecting wait
-  only) were development builds and are not in the feed. `2026.11.17-1` (other module bytes) and `2026.11.17-2` (no GPL-3 text for the maintainer scripts) were development builds
-  and are not in the feed.
+- `2026.11.20-2` is v2.6.1; `2026.11.20-1` (module `c7e0e4b6…`, for the development build of `kmod-bonding-bcm` of that
+  version) is not in the feed. `2026.11.18-4` (module `965d15dd…`) is v2.6. `2026.11.18-1` (v2.5, module `5e91650f…`, no
+  flush) was the first version built here. `2026.11.18-2` (module `ce077639…`, flush without the waits) and
+  `2026.11.18-3` (`3dad1e6b…`, the Collecting wait only) were development builds and are not in the feed. `2026.11.17-1`
+  (other module bytes) and `2026.11.17-2` (no GPL-3 text for the maintainer scripts) were development builds and are not
+  in the feed.
 - Test: `tests/lag/run.py --rootfs ROOTFS`.
 
-`2026.12.14-1` ships the same module as `2026.11.21-1`; `preinst` and `postinst` now keep the kernel from running `modprobe` while opkg unpacks
-([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).
+`2026.12.14-1` ships the same module as `2026.11.21-1`; `preinst` and `postinst` now keep the kernel from running
+`modprobe` while opkg unpacks ([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).

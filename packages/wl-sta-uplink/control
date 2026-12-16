@@ -1,10 +1,10 @@
 Package: wl-sta-uplink
-Version: 2026.12.12-3
+Version: 2026.12.15-1
 Architecture: arm_cortex-a9
 Depends: kmod-wl-sta (>= 2026.12.08-2), wpa-supplicant-wl (>= 2.11-4)
 Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
 Source: packages/wl-sta-uplink/root
-SourceDateEpoch: 1797033600
+SourceDateEpoch: 1797292800
 License: GPL-3.0-or-later
 Section: net
 Priority: optional

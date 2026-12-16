@@ -64,8 +64,8 @@ def build(work, toolchain_dir, dl, install=False):
         if bwt.sha256(dl / name) != want:
             raise BuildError(f"{name}: sha256 differs from the pin")
         bwt.run(["tar", "-xJf", dl / name, "-C", work], log)
-    bwt.run(["tar", "-xzf", dl / (ODHCPD["top"] + ".tar.gz"), "-C", work], log)
     src = work / ODHCPD["top"]
+    bwt.extract_tree(dl / (ODHCPD["top"] + ".tar.gz"), src, ODHCPD["top"])  # only its tree, beside the libraries
     digest = bwt.tree_digest(src)
     if digest != ODHCPD["tree"]:
         raise BuildError(f"odhcpd tree digest {digest} != pinned {ODHCPD['tree']}")

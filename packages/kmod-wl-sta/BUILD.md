@@ -14,9 +14,10 @@ scripts/licence-notices.py write --dl DL --package kmod-wl-sta
 
 - A composite module from the eleven `.c` files and `Kbuild` in `src/`, against the stock kernel configuration with
   the padded headers first (`wl_glue.c` reads `struct sk_buff` and `struct net_device`), like the other kmods. The BSP's
-  `shared/opensource/include/bcm963xx` is needed too, for a header that the BSP's `linux/nbuff.h` includes. Nothing is stripped.
-- Module sha256: `f44169a79741c240ba4a9676eafaae3632396f7b5c8ea5367c18c913d345e6d9` (`srcversion`
-  `D77F19C13F420779B67B28A`, vermagic `4.1.52 SMP preempt mod_unload ARMv7`, no module dependencies). `--install`
+  `shared/opensource/include/bcm963xx` is needed too, for a header that the BSP's `linux/nbuff.h` includes. Nothing
+  is stripped.
+- Module sha256: `4ee660e213bddff93b1e54baca73c1982ffbebc08759c454d733c87ead40e3b5` (`srcversion`
+  `2709942EBB8ECA2FB9FBF62`, vermagic `4.1.52 SMP preempt mod_unload ARMv7`, no module dependencies). `--install`
   refuses any other bytes.
 - `modpost` puts a checksum of the sources, the `srcversion`, into the module. It covers `//` comments and everything
   inside quotes, but not `/* */` comments or white space. `BUILD_BUG_ON` puts line numbers into symbol names. So a
@@ -53,17 +54,16 @@ scripts/licence-notices.py write --dl DL --package kmod-wl-sta
 - Never loaded at install or at boot: no `/etc/modules.d` entry. `prerm` refuses the removal while `wl_sta` is loaded.
   An upgrade replaces the file only; the loaded module stays until `wl-sta-uplink` restarts.
 
-## What has run
+## Limits
 
-- A DJA0230 (20.3.c MR21.1) ran earlier builds. The last of them, `b3188205…`, has the same `.text` as this one and ran
-  joins with WPA2-PSK + PMF, uploads with `tx_rate`, and loss and return of the access point. The holds of hours ran on
-  `aabb2424…` and WPA3-SAE on `2301ceb0…`, two older builds with different code.
-- This build, `f44169a7…`, ran on a DJA0230 on 12 December 2026 (about half an hour, two joins with WPA2-PSK, three with WPA3-SAE,
-  no kernel error, unloaded without a trace). Compared with `b3188205…` the parameter descriptions, the version string
-  and the self-test's network name differ. On a DJA0231 it was loaded in its inert and self-test modes only.
+- Join mode is for the DJA0230's 2.4 GHz `wl.ko` only; on a DJA0231 the module loads in its inert and self-test
+  modes only.
 - An access point without protected management frames (PMF off) has not been tried.
 
 Test: `tests/kmod-wl-sta/run.py --rootfs ROOTFS`.
 
-`2026.12.14-1` ships the same module as `2026.12.12-2`; `preinst` and `postinst` now keep the kernel from running `modprobe` while opkg unpacks
-([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).
+`2026.12.14-1` ships the same module as `2026.12.12-2`; `preinst` and `postinst` now keep the kernel from running
+`modprobe` while opkg unpacks ([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).
+
+`2026.12.15-1`: `wlsta0`'s private ioctl needs `CAP_NET_ADMIN`, and the `sim_psk` parameter is readable by root only
+(module `4ee660e2…`, `modinfo` version `2026.12.15-1`; the rest of the module is unchanged).

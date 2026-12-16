@@ -24,7 +24,7 @@ import pkgroot
 PKGS = os.path.join(pkgroot.REPO, "packages")
 NAME = "wl-sta-uplink"
 PKG = os.path.join(PKGS, NAME)
-VERSION = "2026.12.12-3"
+VERSION = "2026.12.15-1"
 CONF = "etc/config/wl-sta-uplink"
 FILES = {"etc/init.d/wl-sta-uplink": 0o755, CONF: 0o644,
          "usr/lib/wl-sta-uplink/run.sh": 0o755, "usr/lib/wl-sta-uplink/uplink.sh": 0o755,

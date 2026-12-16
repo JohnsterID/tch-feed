@@ -13,10 +13,10 @@ OpenWrt's name for this set is the same (there split into kmod-crypto-gf128/-gha
   `ghash-generic`'s dependency on `gf128mul`). The files include neither padded header, so the overlay check
   accepts that (every object is still compiled with the overlay first). Hashes pinned as for kmod-ipsec-modes.
 - Depends on the stock `kmod-crypto-seqiv`: 4.1's rfc4106 uses the `seqiv` IV generator.
-- Generic C only: `ctr(aes-generic)` and `ghash-generic` (the Cortex-A9 has no crypto extensions, and the stock
-  kernel has VFP/NEON off). Measured on a DJA0231, 21 Nov 2026 (one flow, NAT-T, forwarded): 28/27 Mbit/s with the
-  stock settings. `packet-steering` (RPS), `kmod-crypto-arm-asm` and `kmod-crypto-pcrypt` make it faster.
+- Generic C only: `ctr(aes-generic)` and `ghash-generic` (the Cortex-A9 has no crypto extensions, and the stock kernel
+  has VFP/NEON off). Measured on a DJA0231 (one flow, NAT-T, forwarded): 28/27 Mbit/s with the stock settings.
+  `packet-steering` (RPS), `kmod-crypto-arm-asm` and `kmod-crypto-pcrypt` make it faster.
 - Install, removal, `preinst` kernel check and tests: as kmod-ipsec-modes (`/etc/modules.d/09-crypto-gcm`).
 
-`2026.12.14-1` ships the same modules as `2026.11.21-1`; `preinst` and `postinst` now keep the kernel from running `modprobe` while opkg unpacks
-([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).
+`2026.12.14-1` ships the same modules as `2026.11.21-1`; `preinst` and `postinst` now keep the kernel from running
+`modprobe` while opkg unpacks ([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).

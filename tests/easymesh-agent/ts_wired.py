@@ -18,7 +18,7 @@ The GUI comparison needs tch-gui-unhide's src/common/lan/www/lua/ethernet-vlan_h
 TGU_VLAN_HELPER in the environment); without it that one check is skipped with a note.
 Usage: ts_wired.py --rootfs ROOTFS [--pkg packages/easymesh-agent] [--gui-helper FILE]   (run.py calls run())
 """
-import argparse, os, subprocess, sys
+import argparse, os, re, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import pkgroot
 
@@ -169,6 +169,7 @@ start)
 	if [ -s $A/$id/uci.err ]; then for p in $pk; do uci revert $p; done; echo failed_batch > $A/$id/state
 		echo "state=failed_batch"; echo "uci-error $(cat $A/$id/uci.err)" >> $A/calls; exit 4; fi
 	for p in $pk; do uci commit $p; done
+	cp /tmp/w/eb/EM_TS $A/$id/eb.at-reload 2>/dev/null   # the isolation rules when the new bridges come up
 	while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $r
 	if [ -f /tmp/w/ar-fail ]; then
 		for p in $pk; do cp $A/$id/$p.bak /etc/config/$p; done
@@ -309,6 +310,7 @@ def _run(p, pkg, rep, gui_helper):
            "EASYMESH_TS_IPTABLES=/tmp/w/bin/iptables EASYMESH_TS_IP6TABLES=/tmp/w/bin/ip6tables PRIMARY_VID=1; ")
     M = "/lib/wifi/multiap ts "
     TS = "/usr/lib/easymesh-agent/ts.sh "
+    REAL_AR = "/usr/lib/easymesh-agent/apply-rollback.sh"
 
     def sh(script, extra=SYS, env=ENV, timeout=300):
         return p.sh(env + script, extra=extra, timeout=timeout)
@@ -633,6 +635,8 @@ network.ts_20.force_link='1'"""
     rc, o = sh(BURST + "; " + TS + "status")
     rep.check("ts: apply-rollback reports failed_route_check: 'failed', the four configs restored by the rollback",
               "failed ts-" in o and "state=failed_route_check" in o and not files_equal_pre(), o)
+    rep.check("ts: after the failed transaction the rules from before it (none) are back: no EM_TS chain",
+              not os.path.exists(w("eb/EM_TS")), rd("eb/EM_TS") if os.path.exists(w("eb/EM_TS")) else "")
     os.remove(w("ar-fail"))
     rc, o = sh(TS + "teardown")
     rc, o = sh(BURST + "; " + TS + "status", extra=["--tmpfs", "/sys"])
@@ -662,6 +666,40 @@ network.ts_20.force_link='1'"""
               "unconfirmable ts-" in o1 and "rolled_back ts-" in o2 and "token lost before a confirm" in o2
               and not files_equal_pre(), o)
     cfg(["ts_confirm=auto"])
+
+    # --- ts_confirm manual, a change that isolates another BSS: while the confirm is pending the chain already holds
+    # the new BSS's isolation rules (the reloaded bridges are live) and keeps every rule it had; one sandbox call,
+    # since /var/run (the installed rule list) doesn't outlive it
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; uci set easymesh_agent.main.ts_confirm=manual; uci commit easymesh_agent; "
+               + M + "isolate_ap add 1 20 2 wl0_1; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.pending; echo ===; "
+               + TS + "confirm; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.confirmed; "
+               "uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; " + TS + "teardown")
+    o1, _, o2 = o.partition("===")
+    before, pending, confirmed = (rd("eb." + n).splitlines() for n in ("before", "pending", "confirmed"))
+    rep.check("ts manual confirm, wl0_1 isolated too: armed; while pending EM_TS has wl0_1's rules and all it had before",
+              "armed ts-" in o1 and any(l.startswith("-i wl0_1 ") for l in pending) and before
+              and all(l in pending for l in before), o1 + "\nbefore:\n" + "\n".join(before) + "\npending:\n" + "\n".join(pending))
+    rep.check("ts manual confirm, wl0_1: after the confirm the new layout's rules (wl0_1's and wl1_1's)",
+              "confirmed ts-" in o2 and any(l.startswith("-i wl0_1 ") for l in confirmed)
+              and any(l.startswith("-i wl1_1 ") for l in confirmed), o2 + "\n".join(confirmed))
+    rep.check("ts manual confirm, wl0_1: teardown leaves the pre-TS files", not files_equal_pre(), str(files_equal_pre()))
+    # --- the same change, but the deadline passes: apply-rollback's timer restores the files, and the check after the
+    # deadline (ts.sh _settle) puts back the rules of the restored layout alone; the new rules were in before the reload
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; uci set easymesh_agent.main.ts_confirm=manual; uci commit easymesh_agent; "
+               + M + "isolate_ap add 1 20 2 wl0_1; read -r i t < /var/run/easymesh-agent/ts/pending; "
+               "cp /tmp/w/ar/$i/eb.at-reload /tmp/w/eb.atreload; /tmp/w/bin/fake-ar rollback-now $i >/dev/null; "
+               + TS + "_settle; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
+               "ls /var/run/easymesh-agent/ts/eb.prev 2>&1; "
+               "uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; " + TS + "teardown")
+    before, atreload, after = (rd("eb." + n).splitlines() for n in ("before", "atreload", "after"))
+    rep.check("ts: the new layout's isolation rules are in EM_TS (with the old ones) before its bridges come up",
+              any(l.startswith("-i wl0_1 ") for l in atreload) and before and all(l in atreload for l in before),
+              "\n".join(atreload))
+    rep.check("ts manual confirm, wl0_1, deadline passed: rolled back, and EM_TS holds the rules from before it alone",
+              "rolled_back ts-" in o and sorted(after) == sorted(before) and "No such file" in o,
+              o + "\nbefore:\n" + "\n".join(before) + "\nafter:\n" + "\n".join(after))
 
     # --- GUI edits of the stock options TS holds (11 Nov 2026): tch-gui-unhide's
     # Wi-Fi Networks tab writes wireless.<ssid>.network (and the old/new interfaces' ifname)
@@ -735,7 +773,11 @@ network.ts_20.force_link='1'"""
     reset_logs()
     rc, o = sh("export EASYMESH_TS_AR=/usr/lib/easymesh-agent/apply-rollback.sh AR_USB_GLOB=/nonexistent/*; "
                "uci set easymesh_agent.main.ts_timeout=60; uci commit easymesh_agent; " + BURST + "; " + TS + "status; "
+               "for d in /tmp/apply-rollback /tmp/apply-rollback/ts-*; do echo \"mode: $(ls -ldn $d | cut -c1-10)\"; done; "
                "ls /etc/uci-defaults/99-apply-rollback 2>&1; uci changes | wc -l", timeout=280)
+    modes = re.findall(r"^mode: (\S+)$", o, re.M)
+    rep.check("apply-rollback: /tmp/apply-rollback and each transaction in it are drwx------ (backups hold Wi-Fi keys)",
+              len(modes) >= 3 and set(modes) == {"drwx------"}, o)
     rep.check("ts with the real apply-rollback.sh: two transactions confirmed, no boot guard left, no pending changes",
               "confirmed ts-" in o and "No such file" in o and o.strip().endswith("0")
               and open(p.path("etc/config/network"), "rb").read() == gw_files["network"]
@@ -745,6 +787,30 @@ network.ts_20.force_link='1'"""
     rep.check("ts with the real apply-rollback.sh: keep none gives the pre-TS files byte for byte, unit 1 out of VLAN mode",
               not files_equal_pre() and "No such file" in o and "1 disable" in rd("sw.state"),
               str(files_equal_pre()) + o + rd("sw.log"))
+    # a link (or another user's directory) in the root's place in /tmp (the worker runs the helper copy from there) is
+    # moved aside and the root made again
+    rc, o = sh("mkdir -p /tmp/evil; ln -s /tmp/evil /tmp/arl; AR_ROOT=/tmp/arl " + REAL_AR + " status ts-x; echo rc=$?; "
+               "echo \"root=$([ -L /tmp/arl ] && echo link || echo dir) $(ls -ldn /tmp/arl | cut -c1-10)\"; "
+               "echo \"moved=$(ls -d /tmp/arl.unsafe.* | wc -l) evil=$(ls -A /tmp/evil | wc -l)\"; "
+               "for d in /tmp/arl.unsafe.*; do [ -L $d/arl ] && echo \"aside=$(ls -ldn $d | cut -c1-10) ${d#/tmp/arl.unsafe.}\"; done")
+    rep.check("apply-rollback: a link planted as the root is moved aside (into a new 0700 directory of a random name, "
+              "not a name another user can take first), a 0700 directory made, nothing put in the target",
+              "rc=2" in o and "root=dir drwx------" in o and "moved=1 evil=0" in o
+              and re.search(r"aside=drwx------ [A-Za-z0-9]{6}$", o, re.M), o)
+    open(w("rn.batch"), "w").write("rename wireless.wl1_1.ssid=wpa_psk_key\n")
+    open(w("ok.batch"), "w").write("rename network.lan.foo=bar\n")
+    open(w("q.batch"), "w").write("rename wireless.wl1_1.ssid='wpa_''psk'\n")
+    open(w("e.batch"), "w").write("rename wireless.wl1_1.ssid=wpa_k\\ey\n")
+    open(w("rn.reload"), "w").write("ubus call network reload\n")
+    rc, o = sh(REAL_AR + " check /tmp/w/rn.batch /tmp/w/rn.reload wireless; echo rc=$?; "
+               + REAL_AR + " check /tmp/w/q.batch /tmp/w/rn.reload wireless; echo rc=$?; "
+               + REAL_AR + " check /tmp/w/e.batch /tmp/w/rn.reload wireless; echo rc=$?; "
+               + REAL_AR + " check /tmp/w/ok.batch /tmp/w/rn.reload network; echo rc=$?")
+    rep.check("apply-rollback check: rename to a key-like option name refused (rc 2), also through uci quoting or an "
+              "escape; an ordinary rename accepted",
+              "rename to 'wpa_psk_key' looks like a password or key; refused" in o
+              and o.count("rename needs a plain name") == 2 and o.count("rc=2") == 3
+              and "check=ok" in o and o.strip().endswith("rc=0"), o)
     rc, o = sh("uci set easymesh_agent.main.ts_timeout=300; uci set easymesh_agent.main.ts_wired=0; uci commit easymesh_agent")
 
 
