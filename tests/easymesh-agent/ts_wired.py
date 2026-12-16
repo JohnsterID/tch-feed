@@ -127,7 +127,7 @@ case $op in
 -X) [ -f $f ] || exit 255; grep -q -- "-j $ch\$" $d/* && { echo "chain $ch is referenced" >&2; exit 255; }; rm $f ;;
 -F) [ -f $f ] || exit 255; : > $f ;;
 -L) [ -f $f ] || exit 255; cat $f ;;
--A) [ -f $f ] || exit 255; echo "$*" >> $f ;;
+-A) [ -f $f ] || exit 255; [ -f /tmp/w/eb-fail ] && exit 255; echo "$*" >> $f ;;
 -I) [ -f $f ] || exit 255; case "$1" in [0-9]*) shift ;; esac; { echo "$*"; cat $f; } > $f.n; mv $f.n $f ;;
 -D) [ -f $f ] || exit 255; n=$(grep -n -x -F -- "$*" $f | head -1 | cut -d: -f1); [ -n "$n" ] || exit 255; sed -i "${n}d" $f ;;
 esac
@@ -174,12 +174,18 @@ start)
 	if [ -f /tmp/w/ar-fail ]; then
 		for p in $pk; do cp $A/$id/$p.bak /etc/config/$p; done
 		while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $r
-		echo failed_route_check > $A/$id/state
+		echo failed_route_check > $A/$id/state; echo rolled_back > $A/$id/then   # the timer rolls back next
 	else echo reloaded > $A/$id/state; fi
 	echo "id=$id"; echo "state=armed"; echo "token=tok-$id"; exit 0 ;;
-status) echo "id=$2"; echo "state=$(cat $A/$2/state)" ;;
-cancel) [ "$3" = "tok-$2" ] || exit 2; echo confirmed > $A/$2/state; echo "cancel" >> $A/calls; echo "state=confirmed" ;;
+status) echo "id=$2"; echo "state=$(cat $A/$2/state 2>/dev/null)"; [ -f $A/$2/then ] && mv $A/$2/then $A/$2/state ;;
+cancel) [ "$3" = "tok-$2" ] || exit 2; [ -f /tmp/w/ar-cancel-fail ] && { echo "state=$(cat $A/$2/state)"; exit 4; }
+	echo confirmed > $A/$2/state; echo "cancel" >> $A/calls; echo "state=confirmed" ;;
+_finish)	# completes a rollback-now made while /tmp/w/ar-async existed
+	for p in $(cat $A/$2/pkgs); do cp $A/$2/$p.bak /etc/config/$p; done
+	echo rolled_back > $A/$2/state ;;
 rollback-now)
+	# the real one only flags its timer; with /tmp/w/ar-async the rollback stays 'rolling_back' until _finish
+	if [ -f /tmp/w/ar-async ]; then echo rolling_back > $A/$2/state; echo "rollback-now" >> $A/calls; echo "state=rolling_back"; exit 0; fi
 	for p in $(cat $A/$2/pkgs); do cp $A/$2/$p.bak /etc/config/$p; done
 	while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $A/$2/reload
 	echo rolled_back > $A/$2/state; echo "rollback-now" >> $A/calls; echo "state=rolled_back" ;;
@@ -685,21 +691,121 @@ network.ts_20.force_link='1'"""
               and any(l.startswith("-i wl1_1 ") for l in confirmed), o2 + "\n".join(confirmed))
     rep.check("ts manual confirm, wl0_1: teardown leaves the pre-TS files", not files_equal_pre(), str(files_equal_pre()))
     # --- the same change, but the deadline passes: apply-rollback's timer restores the files, and the check after the
-    # deadline (ts.sh _settle) puts back the rules of the restored layout alone; the new rules were in before the reload
-    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
-               "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; uci set easymesh_agent.main.ts_confirm=manual; uci commit easymesh_agent; "
-               + M + "isolate_ap add 1 20 2 wl0_1; read -r i t < /var/run/easymesh-agent/ts/pending; "
+    # deadline (ts.sh _settle) puts back the rules of the restored layout alone; the new rules were in before the reload.
+    # Meanwhile a further change waits for the transaction (no second start, the pending layout's rules stay), an
+    # unchanged apply doesn't drop them, and a teardown is refused.
+    PRE = (M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+           "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; uci set easymesh_agent.main.ts_confirm=manual; uci commit easymesh_agent; "
+           + M + "isolate_ap add 1 20 2 wl0_1; read -r i t < /var/run/easymesh-agent/ts/pending; cp /tmp/w/eb/EM_TS /tmp/w/eb.pending; ")
+    POST = TS + "confirm >/dev/null 2>&1; uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; " + TS + "teardown"
+    rc, o = sh("rm -f /tmp/w/ar/calls; " + PRE + "n0=$(grep -c ^start /tmp/w/ar/calls); "
+               + M + "reload; cp /tmp/w/eb/EM_TS /tmp/w/eb.unchanged; "
+               + M + "isolate_ap del 1 20 5 wl1_1; cp /tmp/w/eb/EM_TS /tmp/w/eb.deferred; echo starts=$n0/$(grep -c ^start /tmp/w/ar/calls); "
+               + TS + "teardown; echo teardown=$?; ls /var/run/easymesh-agent/ts/deferred; "
                "cp /tmp/w/ar/$i/eb.at-reload /tmp/w/eb.atreload; /tmp/w/bin/fake-ar rollback-now $i >/dev/null; "
                + TS + "_settle; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
-               "ls /var/run/easymesh-agent/ts/eb.prev 2>&1; "
-               "uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; " + TS + "teardown")
-    before, atreload, after = (rd("eb." + n).splitlines() for n in ("before", "atreload", "after"))
+               "echo starts=$(grep -c ^start /tmp/w/ar/calls); ls /var/run/easymesh-agent/ts/; cat /tmp/w/ar/ts-*/batch | tail -n 20; " + POST)
+    before, pending, atreload, unchanged, deferred, after = (rd("eb." + n).splitlines() for n in
+                                                            ("before", "pending", "atreload", "unchanged", "deferred", "after"))
     rep.check("ts: the new layout's isolation rules are in EM_TS (with the old ones) before its bridges come up",
               any(l.startswith("-i wl0_1 ") for l in atreload) and before and all(l in atreload for l in before),
               "\n".join(atreload))
-    rep.check("ts manual confirm, wl0_1, deadline passed: rolled back, and EM_TS holds the rules from before it alone",
-              "rolled_back ts-" in o and sorted(after) == sorted(before) and "No such file" in o,
+    rep.check("ts manual confirm pending: an unchanged apply and a further change keep both layouts' rules; the change "
+              "waits (no second start), a teardown is refused",
+              sorted(unchanged) == sorted(pending) == sorted(deferred) and re.search(r"starts=(\d+)/\1\b", o)
+              and "teardown=1" in o
+              and "is pending: " in rd("log"), o + "\npending:\n" + "\n".join(pending) + "\ndeferred:\n" + "\n".join(deferred))
+    rep.check("ts manual confirm, wl0_1, deadline passed: rolled back and recorded; the change that waited (wl1_1 no "
+              "longer isolated) then starts a new transaction, armed with the applied layout's rules and wl0_1's",
+              "rolled_back ts-" in rd("log") and re.search(r"starts=(\d+)/\1\b", o)
+              and "starts=%d\n" % (int(re.search(r"starts=(\d+)/", o).group(1)) + 1) in o and all(l in after for l in before)
+              and any(l.startswith("-i wl0_1 ") for l in after) and "armed ts-" in o and "deferred" not in o.split("starts=")[-1],
               o + "\nbefore:\n" + "\n".join(before) + "\nafter:\n" + "\n".join(after))
+    # the deadline rollback alone, nothing waiting: exactly the rules from before
+    rc, o = sh(PRE + "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; " + TS + "_settle; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
+               + TS + "status; ls /var/run/easymesh-agent/ts/; " + POST)
+    before, after = rd("eb.before").splitlines(), rd("eb.after").splitlines()
+    rep.check("ts manual confirm, deadline passed, nothing waiting: EM_TS holds exactly the rules from before it",
+              sorted(after) == sorted(before) and "rolled_back ts-" in o and "pending.want" not in o, o + "\n".join(after))
+    # the token lost while armed (a service restart clears /var/run): the rollback puts the applied layout's rules back
+    rc, o = sh(PRE + "rm -rf /var/run/easymesh-agent/ts; /tmp/w/bin/fake-ar rollback-now $i >/dev/null; " + TS + "status; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.after; " + POST)
+    before, after = rd("eb.before").splitlines(), rd("eb.after").splitlines()
+    rep.check("ts manual confirm, token and rule record lost, then rolled back: EM_TS holds exactly the rules from before",
+              sorted(after) == sorted(before) and "token lost before a confirm" in o, o + "\n".join(after))
+
+    # --- a failed check after the reload: rollback-now only flags apply-rollback's timer; until the rollback is done
+    # the new layout is live, so its rules stay in (here wl0_1's; the bridge is removed to fail the check)
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; rmdir /sys/class/net/br-lan; touch /tmp/w/ar-async; "
+               "(sleep 8; for d in /tmp/w/ar/ts-*; do [ \"$(cat $d/state)\" = rolling_back ] && "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.during && /tmp/w/bin/fake-ar _finish ${d##*/}; done) & "
+               + M + "isolate_ap add 1 20 2 wl0_1; wait; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
+               "rm -f /tmp/w/ar-async; mkdir /sys/class/net/br-lan; " + TS + "teardown")
+    before, during, after = (rd("eb." + n).splitlines() for n in ("before", "during", "after"))
+    rep.check("ts: failed check, rollback still running: the new layout's rules stay in; once rolled back, the old alone",
+              any(l.startswith("-i wl0_1 ") for l in during) and before and sorted(after) == sorted(before)
+              and "check after reload; rolled back" in o, o + "\nduring:\n" + "\n".join(during) + "\nafter:\n" + "\n".join(after))
+    # --- the deadline check finds the apply lock taken: it tries again
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; uci set easymesh_agent.main.ts_confirm=manual; uci commit easymesh_agent; "
+               + M + "isolate_ap add 1 20 2 wl0_1; read -r i t < /var/run/easymesh-agent/ts/pending; "
+               "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; mkdir /var/run/easymesh-agent/ts/lock; "
+               "(sleep 3; rmdir /var/run/easymesh-agent/ts/lock) & timeout 40 " + TS + "_settle; wait; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.after; " + TS + "status; "
+               "uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; " + TS + "teardown", timeout=120)
+    before, after = rd("eb.before").splitlines(), rd("eb.after").splitlines()
+    rep.check("ts manual confirm, deadline check finds the lock taken: retried, the rules from before alone",
+              sorted(after) == sorted(before) and "rolled_back ts-" in o and "pending=" not in o, o + "\n".join(after))
+    # --- moving wl1_1 back to the primary VID (its rules go) under manual confirm, a reload while it is pending, then
+    # the deadline: wl1_1 is in VID 20 again and its rules are back
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; uci set easymesh_agent.main.ts_confirm=manual; uci commit easymesh_agent; "
+               + M + "isolate_ap del 1 1 5 wl1_1; read -r i t < /var/run/easymesh-agent/ts/pending; " + M + "reload; "
+               "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; " + TS + "_settle; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
+               + TS + "status; " + TS + "confirm >/dev/null 2>&1; "
+               "uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; " + TS + "teardown")
+    before, after = rd("eb.before").splitlines(), rd("eb.after").splitlines()
+    rep.check("ts manual confirm, wl1_1 back to the primary VID, a reload while pending, the deadline: wl1_1's rules back",
+              before and sorted(after) == sorted(before), o + "\n".join(after))
+
+    # --- the automatic confirm fails: the token stays until apply-rollback has rolled back, and both rule sets with it
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; touch /tmp/w/ar-cancel-fail; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.pending; echo ===; rm /tmp/w/ar-cancel-fail; "
+               "read -r i t < /var/run/easymesh-agent/ts/pending; /tmp/w/bin/fake-ar rollback-now $i >/dev/null; "
+               + TS + "_settle; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; " + TS + "teardown")
+    o1, _, o2 = o.partition("===")
+    before, pending, after = (rd("eb." + n).splitlines() for n in ("before", "pending", "after"))
+    rep.check("ts auto confirm fails: 'failed', the token stays and EM_TS keeps both layouts' rules",
+              "confirm rc=4" in o1 and "pending=ts-" in o1 and any(l.startswith("-i wl0_1 ") for l in pending)
+              and all(l in pending for l in before), o1 + "\n".join(pending))
+    rep.check("ts auto confirm fails, then rolled back: the rules from before alone, the token dropped",
+              "rolled_back ts-" in o2 and "pending=" not in o2 and sorted(after) == sorted(before), o2 + "\n".join(after))
+
+    # --- a rule that can't be installed: nothing is applied, and the chain is rebuilt with the rules it had
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.before; rm -f /tmp/w/ar/calls; touch /tmp/w/eb-fail; "
+               + M + "isolate_ap add 1 20 2 wl0_1; rm /tmp/w/eb-fail; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
+               "echo starts=$(cat /tmp/w/ar/calls 2>/dev/null | grep -c ^start); " + M + "reload; cp /tmp/w/eb/EM_TS /tmp/w/eb.retry; "
+               + TS + "teardown")
+    before, after, retry = (rd("eb." + n).splitlines() for n in ("before", "after", "retry"))
+    rep.check("ts: an isolation rule refused: no apply-rollback start, 'failed ... nothing applied'",
+              "isolation rules could not be installed; nothing applied" in o and "starts=0" in o
+              and "rule refused" in rd("log") and sorted(after) == sorted(before), o + rd("log")[-800:])
+    rep.check("ts: after a refused rule, the next apply adds the missing rules (EM_TS kept the ones it had throughout)",
+              any(l.startswith("-i wl0_1 ") for l in retry) and all(l in retry for l in before), "\n".join(retry))
+    # without a rule record (a service restart) the chain is rebuilt once; with one, a change only adds and removes
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+               ": > /tmp/w/eb.log; " + M + "isolate_ap add 1 20 2 wl0_1; cat /tmp/w/eb.log; " + TS + "teardown")
+    rep.check("ts: an apply with the chain as recorded changes only the difference (no flush of EM_TS)",
+              "-F EM_TS" not in o and "-A EM_TS -i wl0_1" in o, o)
+    # the jump from FORWARD lost (another tool flushed it): the next sync puts it back without a flush
+    rc, o = sh(M + "create 1; " + M + "create 20; " + M + "keep 1 20; " + M + "reload; " + M + "isolate_ap add 1 20 5 wl1_1; "
+               "/tmp/w/bin/ebtables -t filter -D FORWARD -j EM_TS; : > /tmp/w/eb.log; " + TS + "links >/dev/null; "
+               "cat /tmp/w/eb.log; echo ===; cat /tmp/w/eb/FORWARD; " + TS + "teardown")
+    rep.check("ts: a lost FORWARD jump is put back by the next sync, the chain kept", "-I FORWARD 1 -j EM_TS" in o
+              and "-F EM_TS" not in o and "-j EM_TS" in o.partition("===")[2], o)
 
     # --- GUI edits of the stock options TS holds (11 Nov 2026): tch-gui-unhide's
     # Wi-Fi Networks tab writes wireless.<ssid>.network (and the old/new interfaces' ifname)

@@ -17,8 +17,11 @@ directory (mode 0700, transactions 0700); anything else there is moved into a ne
 logged. Its batch check refuses a `rename` to a value that looks like a password or key, as it already did for `set`,
 and to anything but a plain name; a batch that would change a password or key option through its section (deleting,
 re-creating or renaming it) fails its dry run. A traffic separation change installs its isolation rules before its
-bridges come up, beside the rules of the layout before; those come back alone if the change fails or is rolled back
-(with `ts_confirm manual`, checked after the deadline).
+bridges come up, beside the applied layout's, and starts only when all of them are in. Both rule sets stay until
+apply-rollback is done with the change: confirmed, the new layout's alone; rolled back (also after a failed confirm,
+a failed check or, with `ts_confirm manual`, the deadline), the applied layout's alone. Meanwhile further changes
+wait for it and a teardown is refused. The isolation chain changes by difference, new rules first, and records the
+rules it holds, so a rule ebtables refuses leaves the others in place.
 
 ## Build
 

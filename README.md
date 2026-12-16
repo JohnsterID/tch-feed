@@ -1,8 +1,9 @@
 # tch-feed
 
 A signed opkg package feed for Technicolor routers on firmware 20.3.c (BCM63138, kernel 4.1.52). It carries what the
-tch-gui-unhide ecosystem can't: kernel modules built against the stock kernel's ABI, and newer versions of a few
-system programs. No package replaces a firmware file: the newer programs are mounted over the stock ones.
+[tch-gui-unhide](https://github.com/seud0nym/tch-gui-unhide) ecosystem can't: kernel modules built against the stock
+kernel's ABI, and newer versions of a few system programs. No package replaces a firmware file: the newer programs are
+mounted over the stock ones.
 
 **Status: experimental.** Keep another way into the router (Ethernet, a second SSH session) while you try a package.
 

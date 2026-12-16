@@ -13,7 +13,7 @@
 - Packages are built reproducibly; `scripts/pack-feed.py OUTDIR` packs all of them, each with its control file's
   `SourceDateEpoch`, and writes the index: `Packages`, `Packages.gz` and, with a key, a usign `Packages.sig`. Before
   packing, `scripts/licence-notices.py write --dl DIR` puts each package's licence notices in place, and
-  `licence-notices.py check-ipk out/*.ipk` checks the built packages: each ships exactly its notices, and its
+  `scripts/licence-notices.py check-ipk out/*.ipk` checks the built packages: each ships exactly its notices, and its
   `License:` names every licence that a shipped file's SPDX identifier declares (`check-tree` applies the same rule
   to `packages/`). Last, `scripts/check-release.py FEED --usign USIGN` compares the built feed with this repository:
   committed files as at HEAD, build outputs with their pins, the release key and no other in the keyring, the index

@@ -301,8 +301,18 @@ def check(path, want, what):
         raise BuildError(f"{what}: sha256 {got} != pinned {want} ({path})")
 
 
+def no_follow(path, flags):
+    # a log is never written through a symbolic link (WORK may be a directory that already exists)
+    return os.open(path, flags | os.O_NOFOLLOW, 0o666)
+
+
+def new_log(log):
+    with open(log, "w", opener=no_follow):
+        pass
+
+
 def run(cmd, log, cwd=None, env=None):
-    with open(log, "a", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o666)) as handle:
+    with open(log, "a", opener=no_follow) as handle:
         handle.write("$ " + " ".join(cmd) + "\n")
         handle.flush()
         result = subprocess.run(cmd, cwd=cwd, env=env, stdout=handle, stderr=subprocess.STDOUT)
@@ -365,7 +375,7 @@ def prepare(work, bsp, stock_config, allow_other=False):
     if src.exists() or build.exists():
         raise BuildError(f"{work} already has a tree; use an empty WORK")
     work.mkdir(parents=True, exist_ok=True)
-    log.write_text("")
+    new_log(log)
     compiler_check(allow_other)
     top = bsp_top(bsp)
     check(stock_config, STOCK_CONFIG_SHA256, "stock kernel config (zcat /proc/config.gz)")
@@ -513,7 +523,7 @@ def wireguard(work, source, install=False, allow_other=False, prefix_map=None, s
         shutil.rmtree(top)
     top.mkdir()
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     tree = top / WIREGUARD["top"]
     with tarfile.open(source) as tf:  # .tar.xz (zx2c4) or .tar.gz (GitHub tag); nothing outside its top directory
         extract(tf, tar_tree(tf, WIREGUARD["top"], source)[1], tree)
@@ -555,7 +565,7 @@ def lag_module(work, which, install=False, allow_other=False):
     module_dir = top / "src"
     module_dir.mkdir(parents=True)
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     kernel = work / "bsp/kernel/linux-4.1"
     if which == "bonding":
         source = work / "bsp" / spec["bsp_dir"]
@@ -612,7 +622,7 @@ def wl_sta(work, install=False, allow_other=False):
     module_dir = top / "src"
     module_dir.mkdir(parents=True)
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     for f in sorted((WL_STA["package"] / "src").iterdir()):
         if f.suffix in (".c", ".h"):
             shutil.copyfile(f, module_dir / f.name)
@@ -678,7 +688,7 @@ def crypto_pcrypt(work, install=False, allow_other=False):
     tree, module_dir = top / "tree", top / "src"
     log = top / "build.log"
     top.mkdir()
-    log.write_text("")
+    new_log(log)
     for rel in spec["sources"]:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(kernel / rel, tree / rel)
@@ -813,7 +823,7 @@ def crypto_arm_asm(work, dl_dirs, install=False, allow_other=False):
     module_dir = top / "src"
     module_dir.mkdir(parents=True)
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     for rel, dest in spec["sources"].items():
         shutil.copyfile(kernel / rel, module_dir / dest)
     ghash_armv4_source(dl_dirs, module_dir)
@@ -870,7 +880,7 @@ def ipsec_kmods(work, which, install=False, allow_other=False):
         shutil.rmtree(top)
     top.mkdir()
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     if which == "ipsec-modes":
         groups = [([name], subdir) for name, (subdir, _) in spec["modules"].items()]
     else:
@@ -1020,7 +1030,7 @@ def ipt_nat6(work, install=False, allow_other=False, stock_modules=(), ct_overla
     (tree / spec["bsp_dir"]).mkdir(parents=True)
     module_dir.mkdir()
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     for name in spec["sources"]:
         shutil.copyfile(kernel / spec["bsp_dir"] / name, tree / spec["bsp_dir"] / name)
     patches = sorted((spec["package"] / "patches").glob("*.patch"))
@@ -1055,7 +1065,7 @@ def ipt_nat6(work, install=False, allow_other=False, stock_modules=(), ct_overla
         (tdir / "Makefile").write_text(spec["twin_makefile"])
         write_ct_overlay(kernel, tdir, ct_overlay)
         tlog = top / "twins.log"
-        tlog.write_text("")
+        new_log(tlog)
         tmap = [(f"{tdir}/", "net/ipv4/netfilter/"), (work / "overlay", "/build/overlay"), (kernel, "/build/linux-4.1")]
         built = {name: build_module(work, tdir, name, tmap, tlog, stock_deps=False)["module"] for name in spec["twins"]}
         if ct_overlay:

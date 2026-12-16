@@ -13,8 +13,8 @@
   fails there; this version commits the generated key only when no other network changes are staged.
 - Endpoint names (2026.10.11-2): upstream passes `Endpoint=<name>:<port>` to `wg setconf`, and wg retries a name
   that doesn't resolve 15 times with back-off (`WG_ENDPOINT_RESOLUTION_RETRIES`), about 155 s when DNS doesn't
-  answer, then fails the whole interface (OpenWrt issue #24511, open; openwrt-25.12 and main's ucode handler
-  behave the same). This version applies names after `setconf`, one attempt per peer
+  answer, then fails the whole interface (OpenWrt issue #24511; openwrt-25.12 behaves the same, main's ucode handler
+  leaves such an endpoint out since 18 November 2026). This version applies names after `setconf`, one attempt per peer
   (`WG_ENDPOINT_RESOLUTION_RETRIES=0`), adds a peer whose name fails without its endpoint and retries it in
   the background; `etc/hotplug.d/iface/90-wireguard-endpoints` (GPL-3.0-or-later) wakes the retry when another
   interface comes up. Details in the handler's header. OpenWrt's `wireguard_watchdog` (cron re-resolution of

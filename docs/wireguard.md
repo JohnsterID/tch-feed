@@ -181,9 +181,12 @@ with `opkg list-installed kernel`.
   and OpenVPN.)
 - Known upstream issues in OpenWrt's handler, for comparison:
   - [openwrt/openwrt#24511](https://github.com/openwrt/openwrt/issues/24511): an endpoint name that doesn't resolve
-    at boot holds the interface up. Not the case here (see above).
-  - [#12525](https://github.com/openwrt/openwrt/issues/12525): re-resolving an endpoint name whose address changed.
-    Not covered here either: a peer is followed only when it connects in.
+    fails the whole interface (the shell handler of the 24.10 and 25.12 releases first retries it for about 155 s).
+    Fixed in OpenWrt main on 18 November 2026, not in a release yet: the name's endpoint is left out and the peer
+    stays, reachable when it connects in. This handler does the same and also retries the name (see above).
+  - [#12525](https://github.com/openwrt/openwrt/issues/12525) (open): OpenWrt's `wireguard_watchdog`, which
+    re-resolves the endpoint name of a peer whose handshake is stale, fails for a peer without an endpoint port. The
+    watchdog isn't shipped here: a peer whose address changes later is followed only when it connects in.
 
 **Roll back** (any time): `ifdown wg0`, then `tch-opkg remove netifd-proto-wireguard kmod-wireguard
 wireguard-tools`, and delete the `wg0`, `wireguard_wg0` and firewall sections you added. If you did step 5, roll it

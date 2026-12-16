@@ -92,7 +92,7 @@ ap_band() {
 
 # ---------------------------------------------------------------- wanted state ($S/want)
 # lines: "primary P", "vid V", "ap IF V BAND", "iso IF"
-want_get() { [ -f "$S/want" ] && sed -n "s/^$1 //p" "$S/want"; }
+want_get() { _wf=${WF:-$S/want}; [ -f "$_wf" ] && sed -n "s/^$1 //p" "$_wf"; }
 want_put() {
 	# want_put FILTER-SED [LINE]: rewrite the state without the lines FILTER-SED deletes, plus LINE
 	mkdir -p "$S" || return 1
@@ -158,28 +158,84 @@ apply_loop() {
 # ---------------------------------------------------------------- one apply
 setlast() { mkdir -p "$S" && printf '%s\n' "$*" >"$S/last"; log "apply: $*"; }
 
-# a manual-confirm transaction whose deadline passed was restored by apply-rollback's own timer, which can't tell us:
-# record that and drop the token (DJA0231, 26 Oct 2026: 'last' still said armed after the rollback)
+# ar_state ID: apply-rollback's state of transaction ID (empty when it doesn't know the id)
+ar_state() { "$AR" status "$1" 2>/dev/null | sed -n 's/^state=//p'; }
+
+# ar_wait ID [SECONDS]: wait (up to 180 s) until apply-rollback is done with transaction ID: a rollback through its
+# timer (after failed_route_check, failed_commit or rollback-now) runs every reload line again, up to 60 s each
+ar_wait() {
+	_w=0
+	while [ "$_w" -lt "${2:-180}" ]; do
+		case "$(ar_state "$1")" in
+		confirmed | rolled_back* | rollback_failed | refused_* | failed_batch | failed_guard | failed_arm | '') return 0 ;;
+		esac
+		sleep 1; _w=$((_w + 1))
+	done
+	return 1
+}
+
+# settle_later DELAY: from DELAY s on, '_settle' reconciles the pending transaction until apply-rollback is done with it
+settle_later() { ( sleep "$1"; exec "$D/ts.sh" _settle ) </dev/null >/dev/null 2>&1 & }
+
+# lock_wait [SECONDS]: take the apply lock, waiting up to SECONDS (default 30) for a running apply
+lock_wait() {
+	_lw=0
+	while ! mkdir "$R/lock" 2>/dev/null; do
+		_lw=$((_lw + 1))
+		[ "$_lw" -lt "${1:-30}" ] || return 1
+		sleep 1
+	done
+}
+
+# run_deferred: changes that came in while a transaction was pending are applied once it is settled
+run_deferred() {
+	[ -f "$R/deferred" ] && [ ! -f "$R/pending" ] || return 0
+	rm -f "$R/deferred"
+	schedule
+}
+
+# A transaction is pending from its start until apply-rollback is done with it ($R/pending: id and token;
+# $R/pending.want: the layout it applies). Until then EM_TS holds the isolation rules of both layouts, the applied one
+# and the pending one, and no other apply starts. A manual-confirm transaction whose deadline passed was restored by
+# apply-rollback's own timer, which can't tell us (DJA0231, 26 Oct 2026: 'last' still said armed after the rollback):
+# record that, drop the token and keep the applied layout's rules alone. rollback_failed leaves the files in an
+# unknown state: both rule sets stay.
 reconcile_pending() {
 	if [ ! -f "$R/pending" ]; then
-		# the token lives in tmpfs: a reboot or a package upgrade (postrm) loses it, and the change can't be confirmed
-		case "$(cat "$S/last" 2>/dev/null)" in armed\ *) ;; *) return 0 ;; esac
+		# the token lives in tmpfs: a service restart, a reboot or a package upgrade loses it, and the change can't be
+		# confirmed; the rules then come from the applied layout, which is kept in $S
+		case "$(cat "$S/last" 2>/dev/null)" in armed\ * | unconfirmable\ *) ;; *) return 0 ;; esac
 		_pid=$(cut -d' ' -f2 "$S/last")
-		_pst=$("$AR" status "$_pid" 2>/dev/null | sed -n 's/^state=//p')
+		_pst=$(ar_state "$_pid")
 		case "$_pst" in
 		confirmed) ;;
-		reloaded | armed) setlast "unconfirmable $_pid (token lost; apply-rollback restores it at the deadline)" ;;
-		*) setlast "${_pst:-gone} $_pid (token lost before a confirm; the timer or the boot guard restores the change)" ;;
+		rollback_failed) setlast "rollback_failed $_pid (token lost; the isolation rules of both layouts stay)" ;;
+		rolled_back* | refused_* | failed_batch | failed_guard | failed_arm | '')
+			eb_sync "$S/applied" &&
+				setlast "${_pst:-gone} $_pid (token lost before a confirm; the timer or the boot guard restored the change)" ;;
+		*) setlast "unconfirmable $_pid (token lost; apply-rollback restores it at the deadline)" ;;
 		esac
 		return 0
 	fi
 	read -r _pid _ptok <"$R/pending"
-	_pst=$("$AR" status "$_pid" 2>/dev/null | sed -n 's/^state=//p')
+	_pst=$(ar_state "$_pid")
 	case "$_pst" in
-	rolled_back* | failed_* | rollback_failed)
-		rm -f "$R/pending"
-		eb_restore "$_pid"
-		setlast "$_pst $_pid (not confirmed in time)" ;;
+	confirmed)
+		# confirmed, but the confirm didn't get to finish its own bookkeeping
+		cp "$R/pending.want" "$S/applied" 2>/dev/null
+		rm -f "$R/pending" "$R/pending.want"
+		eb_sync
+		setlast "confirmed $_pid" ;;
+	rollback_failed)
+		rm -f "$R/pending" "$R/pending.want"
+		setlast "rollback_failed $_pid (the isolation rules of both layouts stay)" ;;
+	rolled_back* | refused_* | failed_batch | failed_guard | failed_arm | '')
+		eb_sync "$S/applied" || return 0
+		rm -f "$R/pending" "$R/pending.want"
+		case "$_pst" in
+		rolled_back*) setlast "$_pst $_pid (not confirmed in time)" ;;
+		*) setlast "${_pst:-gone} $_pid (not kept)" ;;
+		esac ;;
 	esac
 }
 
@@ -187,6 +243,14 @@ apply_once() {
 	mkdir -p "$R"
 	[ -d "$S" ] || { log "apply: no TS state; nothing to do"; return 0; }
 	reconcile_pending
+	if [ -f "$R/pending" ]; then
+		: >"$R/deferred"
+		log "apply: $(cut -d' ' -f1 "$R/pending") is not settled yet (a confirm, or apply-rollback's rollback);" \
+			"changes since wait for it"
+		return 0
+	fi
+	rm -f "$R/deferred"
+	cp "$S/want" "$R/next.want" 2>/dev/null || : >"$R/next.want"
 	_out=$(lua "$D/ts-plan.lua" plan "$S" "$R/batch" "$R/reload" 2>&1); _prc=$?
 	if [ "$_prc" -ne 0 ]; then
 		setlast "refused $(printf '%s\n' "$_out" | sed -n 's/^refused: //p' | head -n 1)"
@@ -210,8 +274,12 @@ apply_once() {
 		[ -n "$_br" ] || _br=br-lan
 		log "apply $_id: $_n change(s) in [$_pk] through apply-rollback (-t $_t)"
 		# the new layout's isolation rules go in before its bridges come up (ebtables matches netdev names), beside
-		# the ones installed now; those come back alone if the transaction fails or is rolled back
-		eb_hold "$_id"
+		# the applied layout's; nothing is applied unless all of them are in
+		if ! eb_sync "$S/applied" "$R/next.want"; then
+			eb_sync "$S/applied"
+			setlast "failed $_id isolation rules could not be installed; nothing applied"
+			return 1
+		fi
 		if [ -n "$_ci" ]; then
 			_so=$("$AR" start -i "$_id" -p "$_pk" -b "$R/batch" -r "$R/reload" -t "$_t" -c "$_ci" -I "$_br" 2>&1); _arc=$?
 		else
@@ -219,50 +287,63 @@ apply_once() {
 		fi
 		_tok=$(printf '%s\n' "$_so" | sed -n 's/^token=//p')
 		if [ "$_arc" -ne 0 ] || [ -z "$_tok" ]; then
-			eb_restore "$_id"
+			# refused before anything changed (busy, a bad batch, staged changes)
+			eb_sync "$S/applied"
 			setlast "failed $_id start rc=$_arc state=$(printf '%s\n' "$_so" | sed -n 's/^state=//p')"
 			return 1
 		fi
-		( umask 077; printf '%s %s\n' "$_id" "$_tok" >"$R/pending" )
+		( umask 077; printf '%s %s\n' "$_id" "$_tok" >"$R/pending" ) && cp "$R/next.want" "$R/pending.want"
 		_i=0; _st=""
 		while [ "$_i" -le "$_t" ]; do
-			_st=$("$AR" status "$_id" 2>/dev/null | sed -n 's/^state=//p')
+			_st=$(ar_state "$_id")
 			case "$_st" in reloaded | failed_* | rolled_back* | rollback_failed | confirmed) break ;; esac
 			sleep 1; _i=$((_i + 1))
 		done
 		if [ "$_st" != reloaded ]; then
-			rm -f "$R/pending"
-			eb_restore "$_id"
-			setlast "failed $_id state=$_st"
+			# failed_route_check and failed_commit roll back through the timer: both rule sets until it is done
+			ar_wait "$_id"
+			reconcile_pending
+			if [ -f "$R/pending" ]; then
+				settle_later 15
+				setlast "failed $_id state=$_st (rolling back; the isolation rules of both layouts until it is done)"
+			else
+				setlast "failed $_id state=$_st"
+			fi
 			return 1
 		fi
 		if ! verify "$_br" "$_ci"; then
 			"$AR" rollback-now "$_id" >/dev/null 2>&1
-			eb_restore "$_id"
-			setlast "failed $_id check after reload; rolled back"
-			rm -f "$R/pending"
+			ar_wait "$_id"
+			reconcile_pending
+			if [ -f "$R/pending" ]; then
+				settle_later 15
+				setlast "failed $_id check after reload; rolling back (the isolation rules of both layouts until it is done)"
+			else
+				setlast "failed $_id check after reload; rolled back"
+			fi
 			return 1
 		fi
 		if [ "$(opt ts_confirm auto)" = manual ]; then
-			# both layouts' rules stay (eb_hold) until the confirm; if apply-rollback's timer restores the files
-			# instead, a check after the deadline puts back the rules of the restored layout alone
-			( sleep "$((_t + 15))"; exec "$D/ts.sh" _settle ) </dev/null >/dev/null 2>&1 &
+			# both layouts' rules stay until the confirm; if apply-rollback's timer restores the files instead, the
+			# check after the deadline (or status, or the next apply) puts back the applied layout's rules alone
+			settle_later "$((_t + 15))"
 			setlast "armed $_id (ts_confirm manual: '$D/ts.sh confirm' before the deadline, or it rolls back)"
 			return 0
 		fi
 		_co=$("$AR" cancel "$_id" "$_tok" 2>&1); _crc=$?
-		rm -f "$R/pending"
 		if [ "$_crc" -ne 0 ]; then
+			# not confirmed: it rolls back at the deadline, if it hasn't already; the token stays until then
+			settle_later 15
 			setlast "failed $_id confirm rc=$_crc $(printf '%s\n' "$_co" | sed -n 's/^state=//p')"
 			return 1
 		fi
+		rm -f "$R/pending" "$R/pending.want"
 		setlast "confirmed $_id"
 	else
 		setlast "unchanged"
 	fi
-	cp "$S/want" "$S/applied" 2>/dev/null
+	cp "$R/next.want" "$S/applied" 2>/dev/null
 	cp "$R/foreign" "$S/foreign" 2>/dev/null   # HEADFIX: the foreign options this plan holds
-	rm -f "$R/eb.prev"
 	eb_sync
 	fw_gc
 	finish
@@ -332,8 +413,10 @@ finish() {
 # ---------------------------------------------------------------- guest isolation (ebtables, our chain only)
 # IOPSYS ts_isolate_ap: an isolated guest BSS can't reach the backhaul ports (except the uplink) or a same-VID BSS on
 # the other band. Here the backhaul ports of VID V are ethB.V in ts_V. A satellite's first backhaul port is its
-# uplink. Only the EM_TS chain is ever flushed; FORWARD gets one jump to it, removed with the chain.
-eb_sync() {
+# uplink. Only the EM_TS chain is ever changed; FORWARD gets one jump to it, removed with the chain.
+# eb_rules LAYOUT: the isolation rules of a layout file ($S/applied, a pending transaction's copy of $S/want)
+eb_rules() {
+	WF=$1
 	_rules=""
 	_bh=$(opt ts_backhaul_ports "")
 	_role=$(opt ts_role auto)
@@ -358,48 +441,87 @@ eb_sync() {
 		done
 	done
 	wifi_on && _rules="$_rules$(eb_wifi_rules "$_bh" "$_up")"
-	# keep: the rules installed now stay as well, after the new ones (all of them DROP)
-	[ "${1:-}" = keep ] && _rules="$_rules
-$(cat "$R/eb.rules" 2>/dev/null)"
-	eb_install "$_rules"
+	WF=""
+	printf '%s\n' "$_rules"
 }
 
-# eb_hold ID: remembers the rules installed now for transaction ID, then installs them with the wanted layout's
-eb_hold() {
-	{ printf '%s\n' "$1"; cat "$R/eb.rules" 2>/dev/null; } >"$R/eb.prev"
-	eb_sync keep
+# eb_sync [LAYOUT...]: EM_TS holds the rules of the layouts, all of them DROP (default: the applied one, and a pending
+# transaction's while apply-rollback isn't done with it)
+eb_sync() {
+	if [ $# -eq 0 ]; then
+		set -- "$S/applied"
+		[ -f "$R/pending" ] && set -- "$S/applied" "$R/pending.want"
+	fi
+	_all=""
+	for _lf in "$@"; do _all="$_all
+$(eb_rules "$_lf")"; done
+	eb_install "$_all"
 }
 
-# eb_restore ID: transaction ID didn't stay: the rules installed before it, alone again
-eb_restore() {
-	[ -f "$R/eb.prev" ] && [ "$(head -n 1 "$R/eb.prev")" = "$1" ] || return 0
-	eb_install "$(sed 1d "$R/eb.prev")"
-	rm -f "$R/eb.prev"
-	log "ebtables: $1 not kept; the rules from before it are back"
-}
-
-# eb_install RULES: EM_TS holds exactly RULES (one per line); none: the chain and its jump go
+# eb_install RULES: EM_TS holds exactly RULES (one per line; none: the chain and its jump go); 1 if any rule failed.
+# $R/eb.rules records the rules the chain holds. When the chain matches it, only the difference changes, new rules
+# first, so no rule of either set is missing in between, and a rule ebtables refused leaves the others in place;
+# otherwise (first use, or the record lost with a service restart) the chain is flushed and filled, and FORWARD gets
+# one jump to it at the top.
 eb_install() {
 	_rules=$(printf '%s\n' "$1" | awk 'NF && !s[$0]++')
 	if [ -z "$_rules" ]; then
 		eb_remove
 		return 0
 	fi
-	"$EB" -t filter -N "$CHAIN" >/dev/null 2>&1
-	"$EB" -t filter -F "$CHAIN" || { log "ebtables: cannot use chain $CHAIN"; return 1; }
-	while "$EB" -t filter -D FORWARD -j "$CHAIN" >/dev/null 2>&1; do :; done
-	"$EB" -t filter -I FORWARD 1 -j "$CHAIN"
-	printf '%s\n' "$_rules" | while read -r _r; do
+	_ok=1
+	printf '%s\n' "$_rules" >"$R/eb.want"
+	_n=$("$EB" -t filter -L "$CHAIN" 2>/dev/null | grep -c '^-')
+	if [ -f "$R/eb.rules" ] && [ "${_n:-x}" = "$(grep -c . "$R/eb.rules")" ]; then
+		_add=$(grep -vxF -f "$R/eb.rules" "$R/eb.want")
+		_del=$(grep -vxF -f "$R/eb.want" "$R/eb.rules")
+		cp "$R/eb.rules" "$R/eb.have"
+		"$EB" -t filter -L FORWARD 2>/dev/null | grep -q -- "-j $CHAIN\$" ||
+			"$EB" -t filter -I FORWARD 1 -j "$CHAIN" || { log "ebtables: no jump to $CHAIN in FORWARD"; _ok=0; }
+	else
+		_add=$_rules; _del=""
+		: >"$R/eb.have"
+		"$EB" -t filter -N "$CHAIN" >/dev/null 2>&1
+		if ! "$EB" -t filter -F "$CHAIN"; then
+			log "ebtables: cannot use chain $CHAIN"
+			rm -f "$R/eb.rules" "$R/eb.have"
+			return 1
+		fi
+		while "$EB" -t filter -D FORWARD -j "$CHAIN" >/dev/null 2>&1; do :; done
+		"$EB" -t filter -I FORWARD 1 -j "$CHAIN" || { log "ebtables: no jump to $CHAIN in FORWARD"; _ok=0; }
+	fi
+	while IFS= read -r _r; do
 		[ -n "$_r" ] || continue
 		# shellcheck disable=SC2086
-		"$EB" -t filter -A "$CHAIN" $_r || log "ebtables: rule refused: $_r"
-	done
-	printf '%s\n' "$_rules" >"$R/eb.rules"
-	log "ebtables: $CHAIN holds $(printf '%s\n' "$_rules" | grep -c . ) isolation rule(s)"
-	# Flow Cache flows learned before the rules bypass the bridge netfilter for as long as they stay busy (DJA0231,
+		if "$EB" -t filter -A "$CHAIN" $_r; then
+			printf '%s\n' "$_r" >>"$R/eb.have"
+		else
+			log "ebtables: rule refused: $_r"; _ok=0
+		fi
+	done <<EOF
+$_add
+EOF
+	while IFS= read -r _r; do
+		[ -n "$_r" ] || continue
+		# shellcheck disable=SC2086
+		if "$EB" -t filter -D "$CHAIN" $_r; then
+			grep -vxF -- "$_r" "$R/eb.have" >"$R/eb.have.n"; mv "$R/eb.have.n" "$R/eb.have"
+		else
+			log "ebtables: rule not removed: $_r"; _ok=0
+		fi
+	done <<EOF
+$_del
+EOF
+	# the record: the rules the chain holds now, whatever ebtables refused
+	mv "$R/eb.have" "$R/eb.rules"
+	rm -f "$R/eb.want"
+	_of=""
+	[ "$_ok" = 1 ] || _of=" of $(printf '%s\n' "$_rules" | grep -c .)"
+	log "ebtables: $CHAIN holds $(grep -c . "$R/eb.rules") isolation rule(s)$_of"
+	# Flow Cache flows learned before a rule bypass the bridge netfilter for as long as they stay busy (DJA0231,
 	# 26 Oct 2026: a TCP stream ran on for 30 s with no rule hit, and stopped at once after a per-interface flush)
 	if command -v "$FC" >/dev/null 2>&1; then
-		for _f in $(printf '%s\n' "$_rules" | sed -n 's/^-i \([^ ]*\) .*/\1/p' | sort -u); do
+		for _f in $(printf '%s\n' "$_add" | sed -n 's/^-i \([^ ]*\) .*/\1/p' | sort -u); do
 			case "$_f" in
 			*+) # a wildcard (td+, wds+): every present netdev it matches
 				for _d in "$SYSNET/${_f%+}"*; do
@@ -412,6 +534,7 @@ eb_install() {
 			esac
 		done
 	fi
+	[ "$_ok" = 1 ]
 }
 
 # the Wi-Fi backhaul rules (ts_wifi 1), IOPSYS's ts_isolate_wds_* (script/traffic_separation:486-545) mapped onto
@@ -437,7 +560,7 @@ eb_wifi_rules() {
 		[ -n "$_v" ] && [ "$_v" != "$_P" ] || continue
 		printf '\n%s' "-i $_if -o td+ -j DROP" "-i td+ -o $_if -j DROP"
 	done
-	if grep -qx wmp "$S/want" 2>/dev/null; then
+	if grep -qx wmp "$WF" 2>/dev/null; then
 		for _v in $_sec; do
 			for _p in $1; do
 				[ "$_p" = "$2" ] && continue
@@ -445,12 +568,12 @@ eb_wifi_rules() {
 			done
 		done
 	fi
-	grep -qx wx "$S/want" 2>/dev/null && printf '\n%s' "-i td+ -o td+ -j DROP"
+	grep -qx wx "$WF" 2>/dev/null && printf '\n%s' "-i td+ -o td+ -j DROP"
 	return 0
 }
 
 eb_remove() {
-	rm -f "$R/eb.rules" "$R/eb.prev"
+	rm -f "$R/eb.rules" "$R/eb.want" "$R/eb.have"
 	"$EB" -t filter -L "$CHAIN" >/dev/null 2>&1 || return 0
 	while "$EB" -t filter -D FORWARD -j "$CHAIN" >/dev/null 2>&1; do :; done
 	"$EB" -t filter -F "$CHAIN"
@@ -677,7 +800,12 @@ cleanup)
 	log "cleanup: isolation rules removed"
 	;;
 status)
-	reconcile_pending
+	# an apply running now reconciles itself
+	if mkdir -p "$R" && mkdir "$R/lock" 2>/dev/null; then
+		reconcile_pending
+		rmdir "$R/lock"
+		run_deferred
+	fi
 	echo "state_dir=$S"
 	[ -d "$S/pre" ] && echo "snapshot=$(cat "$S/pre/SHA256SUMS" 2>/dev/null | tr '\n' ';')"
 	echo "--- want"; cat "$S/want" 2>/dev/null
@@ -699,26 +827,47 @@ plan)
 	exit "$_rc"
 	;;
 confirm)
-	[ -f "$R/pending" ] || { echo "nothing pending"; exit 1; }
+	mkdir -p "$R"
+	lock_wait || { echo "an apply is running; try again"; exit 1; }
+	[ -f "$R/pending" ] || { rmdir "$R/lock"; echo "nothing pending"; exit 1; }
 	read -r _id _tok <"$R/pending"
-	"$AR" cancel "$_id" "$_tok" || exit $?
-	rm -f "$R/pending"
+	"$AR" cancel "$_id" "$_tok" || { _rc=$?; rmdir "$R/lock"; exit "$_rc"; }
+	cp "$R/pending.want" "$S/applied" 2>/dev/null || cp "$S/want" "$S/applied" 2>/dev/null
+	rm -f "$R/pending" "$R/pending.want"
 	setlast "confirmed $_id (by hand)"
-	cp "$S/want" "$S/applied" 2>/dev/null
 	cp "$R/foreign" "$S/foreign" 2>/dev/null   # HEADFIX: the foreign options this plan holds
-	rm -f "$R/eb.prev"
 	eb_sync
 	fw_gc
 	finish
 	links_sync
+	rmdir "$R/lock"
+	run_deferred
 	;;
 _settle)
-	# after a manual-confirm deadline: a rollback by apply-rollback's timer is recorded and its rules put back
-	mkdir "$R/lock" 2>/dev/null || exit 0	# an apply running now reconciles itself
-	reconcile_pending
-	rmdir "$R/lock"
+	# until apply-rollback is done with the pending transaction (a rollback by its timer after a manual-confirm
+	# deadline, a rollback that was still running): record it and put the applied layout's rules back alone. Under the
+	# apply lock; a request that found the lock taken meanwhile is started afterwards.
+	_k=0
+	while [ "$_k" -lt 40 ] && [ -f "$R/pending" ]; do
+		if mkdir "$R/lock" 2>/dev/null; then
+			reconcile_pending
+			rmdir "$R/lock"
+		fi
+		[ -f "$R/pending" ] || break
+		sleep 15; _k=$((_k + 1))
+	done
+	run_deferred
 	;;
 teardown)
+	mkdir -p "$R"
+	lock_wait || { log "teardown: an apply is running; try again"; exit 1; }
+	reconcile_pending
+	rmdir "$R/lock"
+	if [ -f "$R/pending" ]; then
+		log "teardown: $(cut -d' ' -f1 "$R/pending") is pending: '$D/ts.sh confirm' it or wait for its rollback," \
+			"then tear down"
+		exit 1
+	fi
 	[ -f "$S/want" ] && want_put '/^iso /d;/^ap /d;/^vid /d;/^wap /d;/^wmp$/d;/^wx$/d'
 	eb_remove
 	EASYMESH_TS_SYNC=1

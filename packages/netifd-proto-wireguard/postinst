@@ -17,8 +17,9 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
       *"wireguard.sh wireguard setup $i "*)
         kill "$pid" 2>/dev/null || continue
         echo "wireguard: restarting $i, whose peer endpoint the previous handler was still retrying"
-        ubus call network.interface down "{ \"interface\": \"$i\" }"
-        ubus call network.interface up "{ \"interface\": \"$i\" }" ;;
+        ubus call network.interface down "{ \"interface\": \"$i\" }" &&
+          ubus call network.interface up "{ \"interface\": \"$i\" }" ||
+          echo "wireguard: $i could not be restarted (ubus); run 'ifup $i' to resolve its peer endpoint again" ;;
     esac
   done
   rm -f "$d"/*.retry.pid "$d"/*.pending "$d"/*.pending.new
