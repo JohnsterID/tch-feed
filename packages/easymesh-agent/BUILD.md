@@ -29,10 +29,16 @@ done. A rollback whose reload or file restore fails ends `rollback_failed`; its 
 stays, until `ts.sh recovered` (after checking the running state) or a teardown. The planner works from the same copy
 of the wanted layout as the isolation rules, and a copy that fails refuses the apply. A `keep none` that waited for a
 pending change is applied after it. A confirm whose layout or held options can't be saved returns failure and is
-finished by the next check, and a confirm cut short by a service restart finishes only its own change, never one
-admitted since. A change that waited is still applied when the applier for it can't be started at once. `last`
-keeps a `rollback_failed` result, and a `recovered` whose rule removal ebtables refuses keeps the record, so it can be
-run again. A teardown holds the apply lock until its rules are removed. Writers of the wanted layout take turns under
+finished by the next check. The apply lock is a `flock` on `/var/lock/easymesh-agent-ts.lock`, outside the run
+directory a service restart empties, so a confirm a restart cuts short still holds it: no other change is admitted
+before it is done, and it finishes only its own change. A change that waited is still applied when the applier for
+it can't be started at once, and a writer whose edit's applier couldn't be started returns failure; the same command
+again starts it. `last` keeps a `rollback_failed` result. A `recovered` keeps the record when ebtables refuses a rule
+removal, when it can't list the chain (unless it lists the table without it) or when the record can't be removed, so
+it can be run again, and it never finishes TS under a newer pending change. The boot guard checks its restore: a
+file it could not restore leaves the change `rollback_failed`, not `rolled_back_at_boot` (the guard goes all the
+same, so no later boot puts old files back over what was confirmed since). A teardown
+holds the apply lock until its rules are removed. Writers of the wanted layout take turns under
 `flock`; one that can't get the lock in 30 s fails and says so (a lock is never taken over), and a BSS is put into a
 VID together with its isolation entry, in one edit. The isolation chain's policy is RETURN, so frames it does not drop meet the FORWARD rules after
 its jump (a new ebtables chain's policy is ACCEPT). It changes by difference, new rules first, and records the rules

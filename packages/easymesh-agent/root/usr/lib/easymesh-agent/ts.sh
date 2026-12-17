@@ -43,6 +43,7 @@ PATH=$PATH:/usr/sbin:/usr/bin:/sbin:/bin
 D=$(dirname "$(readlink -f "$0")")
 S=${EASYMESH_TS_STATE:-/etc/easymesh-agent/ts}
 R=${EASYMESH_TS_RUN:-/var/run/easymesh-agent/ts}
+LK=${EASYMESH_TS_LOCK:-/var/lock/easymesh-agent-ts.lock}   # the apply lock (outside $R: see lock_take)
 AR=${EASYMESH_TS_AR:-$D/apply-rollback.sh}
 EB=${EASYMESH_TS_EBTABLES:-ebtables}
 FC=${EASYMESH_TS_FCCTL:-fcctl}
@@ -141,11 +142,10 @@ schedule() {
 		apply_loop
 		return $?
 	fi
-	if mkdir "$R/lock" 2>/dev/null; then
-		rmdir "$R/lock"
+	if lock_free; then
 		# the lock is the guard; a stale pid file whose pid now belongs to another sh would make -S refuse
 		rm -f "$R/applier.pid"
-		start-stop-daemon -S -b -m -p "$R/applier.pid" -x /bin/sh -- "$D/ts.sh" _apply ||
+		start-stop-daemon -S -b -m -p "$R/applier.pid" -x /bin/sh -- "$D/ts.sh" _apply 8>&- ||
 			{ log "apply: could not start the detached applier"; return 1; }
 	fi
 	return 0
@@ -156,7 +156,7 @@ schedule() {
 # for the next one.
 apply_loop() {
 	mkdir -p "$R"
-	mkdir "$R/lock" 2>/dev/null || { log "apply: another applier holds $R/lock; it starts this request when it lets go"; return 0; }
+	lock_take || { log "apply: another process holds the apply lock; it starts this request when it lets go"; return 0; }
 	_settle=$(opt ts_settle 5)
 	case "$_settle" in ''|*[!0-9]*) _settle=5 ;; esac
 	[ "${EASYMESH_TS_SYNC:-0}" = 1 ] && _settle=0
@@ -169,7 +169,7 @@ apply_loop() {
 		_pass=$((_pass + 1))
 	done
 	mkdir -p "$R" && printf '%s\n' "$_gen" >"$R/done"
-	rmdir "$R/lock"
+	lock_rel
 	# a request that came in between the last check and the unlock found the lock held: take it now
 	[ "$(cat "$R/gen" 2>/dev/null)" = "$_gen" ] || [ "$_pass" -ge 5 ] || { apply_loop; return $?; }
 	return "$_rc"
@@ -204,14 +204,41 @@ ar_wait() {
 # done with it, for up to SECONDS more (default: the transaction's timeout and its rollback)
 settle_later() {
 	_sm=${2:-$(( $(opt ts_timeout 300) + 300 ))}
-	( sleep "$1"; exec "$D/ts.sh" _settle "$_sm" ) </dev/null >/dev/null 2>&1 &
+	( sleep "$1"; exec "$D/ts.sh" _settle "$_sm" ) </dev/null >/dev/null 2>&1 8>&- &
 }
 
-# lock_take / lock_drop: the apply lock for a holder that isn't the applier; a request that came in meanwhile found the
-# lock taken and left its applying to the holder: on the way out, any request no applier has finished is started
-lock_take() { mkdir -p "$R" && mkdir "$R/lock" 2>/dev/null; }
-lock_drop() { rmdir "$R/lock"; pending_requests && schedule; return 0; }
+# The apply lock: flock on $LK, a file outside $R. A service restart empties $R while a holder runs (a confirm by hand,
+# an applier): a lock that went with it let another process admit a transaction the holder then finished as its own,
+# or let the holder let go of the other's lock. The kernel lets it go when its holder exits, so nothing ever takes it
+# over. A holder keeps it on fd 8 and lets go explicitly (flock -u, which also ends it for any process that inherited
+# the descriptor); processes it starts that outlive it don't get fd 8 (8>&-). Like the wanted layout's lock, the
+# lock needs util-linux's flock (BusyBox's applet has no link in 20.3.c images).
+# lock_take / lock_rel: take it without waiting / let it go (this process; taking it twice fails)
+lock_take() {
+	[ "${_lk:-0}" = 0 ] || return 1
+	mkdir -p "$R" "${LK%/*}" || return 1
+	command exec 8>>"$LK" || { log "apply lock: $LK can't be opened"; return 1; }
+	flock -n 8; _lkr=$?
+	if [ "$_lkr" = 0 ]; then _lk=1; return 0; fi
+	command exec 8>&-
+	# 1: held; anything else is a broken lock (no util-linux flock), which would look like one held for good
+	[ "$_lkr" = 1 ] || log "apply lock: flock failed (rc $_lkr)"
+	return 1
+}
+lock_rel() { [ "${_lk:-0}" = 1 ] || return 0; flock -u 8; command exec 8>&-; _lk=0; }
+# lock_free: nobody holds it now (this process neither)
+lock_free() { mkdir -p "${LK%/*}" && ( flock -n 7 ) 7>>"$LK"; }
+# lock_drop: lock_rel for a holder that isn't the applier: a request that came in meanwhile found the lock taken and
+# left its applying to the holder: on the way out, any request no applier has finished is started
+lock_drop() { lock_rel; pending_requests && schedule; return 0; }
 pending_requests() { [ "$(cat "$R/gen" 2>/dev/null)" != "$(cat "$R/done" 2>/dev/null)" ]; }
+# want_sched BEFORE: after a writer's edit of the wanted layout (BEFORE: its text before): an apply is scheduled when the
+# layout changed, or when a request no applier finished waits with nobody holding the lock (the launch for an earlier
+# edit failed), so the same command again starts it; its result is the launch's
+want_sched() {
+	[ "$1" = "$(cat "$S/want" 2>/dev/null)" ] && ! { pending_requests && lock_free; } && return 0
+	schedule
+}
 
 # lock_wait [SECONDS]: take the apply lock, waiting up to SECONDS (default 30) for a running apply
 lock_wait() {
@@ -223,8 +250,8 @@ lock_wait() {
 	done
 }
 
-# A transaction's record lives in $S, which a service restart (the init script empties $R, the apply lock included) and
-# a package upgrade leave alone: admit writes it before apply-rollback starts the change, so whenever the change can be
+# A transaction's record lives in $S, which a service restart (the init script empties $R) and a package upgrade leave
+# alone: admit writes it before apply-rollback starts the change, so whenever the change can be
 # live the record says so. $S/armed.want is its layout, armed.foreign the foreign options its plan holds, armed.at the
 # uptime of the admission, and armed.id (written last) its id. Only the token is in tmpfs
 # ($R/pending: id and token); without it the change can't be confirmed and rolls back at its deadline.
@@ -269,7 +296,8 @@ rbfail_last() {
 # before the record goes; a failed save keeps the record, and the next reconcile tries again), LAST is recorded
 # (before finish, which may remove the state directory), its rules alone
 confirmed_tail() {
-	# another process finished it already (after a restart emptied $R, the apply lock included, two can get here)
+	# another process finished it already (every caller holds the apply lock, which a restart leaves alone; an older
+	# version's process doesn't know it)
 	[ -f "$S/armed.id" ] || [ -f "$S/armed.want" ] || { [ -f "$R/pending" ] && [ -f "$R/pending.want" ]; } || return 0
 	# ... and a newer transaction may have been admitted since (or is being admitted: admit writes armed.id last):
 	# a record that isn't this id's is not this one's to finish
@@ -427,9 +455,9 @@ apply_once() {
 			return 1
 		fi
 		if [ -n "$_ci" ]; then
-			_so=$("$AR" start -i "$_id" -p "$_pk" -b "$R/batch" -r "$R/reload" -t "$_t" -c "$_ci" -I "$_br" 2>&1); _arc=$?
+			_so=$("$AR" start -i "$_id" -p "$_pk" -b "$R/batch" -r "$R/reload" -t "$_t" -c "$_ci" -I "$_br" 2>&1 8>&-); _arc=$?
 		else
-			_so=$("$AR" start -i "$_id" -p "$_pk" -b "$R/batch" -r "$R/reload" -t "$_t" 2>&1); _arc=$?
+			_so=$("$AR" start -i "$_id" -p "$_pk" -b "$R/batch" -r "$R/reload" -t "$_t" 2>&1 8>&-); _arc=$?
 		fi
 		_tok=$(printf '%s\n' "$_so" | sed -n 's/^token=//p')
 		if [ "$_arc" -ne 0 ] || [ -z "$_tok" ]; then
@@ -553,6 +581,9 @@ fw_gc() {
 # TS over: if the running files equal the snapshot, its raw bytes go back (same content, original formatting and
 # comments; a TS-made bcmsw_ext with VLAN mode off is the one difference allowed, and inert); then the state goes
 finish() {
+	# never while a transaction is pending: the snapshot, and a change that waits for it ($S/deferred), are still
+	# needed; its confirm, or the apply after its rollback, finishes
+	armed && return 0
 	# TS goes only once the applied layout has no VID and nothing wanted since needs one (a 'keep none' that waited for
 	# a pending transaction is applied after it, and that apply finishes)
 	grep -q '^vid ' "$S/applied" 2>/dev/null && return 0
@@ -935,8 +966,8 @@ keep)
 	done
 	if [ "$_krc" = 0 ]; then log "keep ${*:-none}: removed [${_del# }]"
 	else log "keep ${*:-none}: removed [${_del# }] in part (an edit of the wanted layout failed)"; fi
-	# exit 0 when nothing is removed (a bare `[ -n "$_del" ] && schedule` returned 1 to map-agent)
-	[ "$_before" = "$(cat "$S/want")" ] || schedule
+	# exit 0 when nothing is removed and nothing waits (a bare `[ -n "$_del" ] && schedule` returned 1 to map-agent)
+	want_sched "$_before" || _krc=1
 	exit "$_krc"
 	;;
 reload)
@@ -969,7 +1000,7 @@ iso $IF" || exit 1
 			want_put "/^ap $IF /d;/^iso $IF\$/d" "ap $IF $V $B" || exit 1
 	fi
 	log "isolate_ap $_a $P $V $B $IF"
-	[ "$_before" = "$(cat "$S/want")" ] || schedule
+	want_sched "$_before"
 	;;
 isolate_wds_to_ap | isolate_wds_to_mapports | isolate_cross_wds)
 	# r2-ts-wifi-bh: map-agent's ts_configure_isolation (nl.c:518-605). With brcm_setup 1 (this package) <wds> is
@@ -1001,7 +1032,7 @@ isolate_wds_to_ap | isolate_wds_to_mapports | isolate_cross_wds)
 		want_put "/^$_line\$/d" || exit 1
 	fi
 	log "$cmd $*"
-	[ "$_before" = "$(cat "$S/want")" ] || schedule
+	want_sched "$_before"
 	;;
 link)
 	# the net hotplug hook (75-easymesh-ts): a Wi-Fi backhaul link or a br-ts_V bridge came or went
@@ -1111,20 +1142,35 @@ recovered)
 	_rbr=$(for _rf in "$S"/rbfail/*.want; do eb_rules "$_rf"; done)
 	_skiprb=1; eb_sync; _skiprb=0
 	_cur=$(eb_rules "$S/applied"; armed && [ -f "$S/armed.want" ] && eb_rules "$S/armed.want")
-	_lst=$("$EB" -t filter -L "$CHAIN" 2>/dev/null | grep '^-' | while IFS= read -r _l; do eb_norm "$_l"; echo; done)
+	# only a listing proves a rule gone: one that failed proves nothing, unless ebtables lists the table without the
+	# chain (no layout wants a rule any more, so the chain went)
+	_lok=1
+	if _lst=$("$EB" -t filter -L "$CHAIN" 2>/dev/null); then
+		_lst=$(printf '%s\n' "$_lst" | grep '^-' | while IFS= read -r _l; do eb_norm "$_l"; echo; done)
+	elif _tbl=$("$EB" -t filter -L 2>/dev/null) && ! printf '%s\n' "$_tbl" | grep -q "^Bridge chain: $CHAIN,"; then
+		_lst=""
+	else
+		_lok=0
+	fi
 	_left=$(printf '%s\n' "$_rbr" | while IFS= read -r _r; do
 		[ -n "$_r" ] || continue
 		printf '%s\n' "$_cur" | grep -qxF -- "$_r" && continue
 		printf '%s\n' "$_lst" | grep -qxF -- "$(eb_norm "$_r")" && echo "$_r"
 	done)
-	if [ -z "$_left" ]; then
+	_rc=1
+	if [ "$_lok" = 0 ]; then
+		say "recovered: ebtables could not list $CHAIN, so nothing shows the rules of [$_rl] out; kept: run" \
+			"'$D/ts.sh recovered' again"
+	elif [ -n "$_left" ]; then
+		say "recovered: ebtables didn't take every rule of [$_rl] out; kept: run '$D/ts.sh recovered' again"
+	elif ! rm -rf "${S:?}/rbfail" || [ -e "$S/rbfail" ]; then
+		# the record would put the rules back at the next sync
+		say "recovered: the rules of [$_rl] are out, but $S/rbfail could not be removed (the next sync puts them" \
+			"back); run '$D/ts.sh recovered' again once $S can be written"
+	else
 		_rc=0
 		log "recovered: rollback_failed layout(s) [$_rl] dropped by the operator"
-		rm -rf "${S:?}/rbfail"
 		finish
-	else
-		_rc=1
-		say "recovered: ebtables didn't take every rule of [$_rl] out; kept: run '$D/ts.sh recovered' again"
 	fi
 	lock_drop
 	run_deferred
@@ -1150,7 +1196,7 @@ teardown)
 	rm -rf "${S:?}/rbfail"
 	eb_remove
 	# the apply below reads the generation itself, so a request that found the lock taken meanwhile is covered
-	rmdir "$R/lock"
+	lock_rel
 	EASYMESH_TS_SYNC=1
 	schedule
 	;;

@@ -445,7 +445,10 @@ route_check() {
 # ------------------------------------------------------------------ boot guard
 
 # The hook is sourced by the stock uci_apply_defaults in a subshell at S10boot
-# (before S20network) and deleted when it returns 0, so it runs once.
+# (before S20network) and deleted when it returns 0, so it runs once. A file it
+# could not restore leaves the transaction rollback_failed (the new config may
+# run), not rolled_back_at_boot. Its guard goes all the same: a guard kept for a
+# later boot would put the old bytes back over everything confirmed since.
 write_hook() {
 	cat <<EOF
 # apply-rollback boot guard (one-shot, written by apply-rollback.sh).
@@ -454,14 +457,25 @@ _g='$GUARD_DIR'
 for _d in "\$_g"/*; do
 	[ -f "\$_d/pkgs" ] || continue
 	_id=\${_d##*/}
+	_bad=""
 	for _p in \$(cat "\$_d/pkgs"); do
 		[ -f "\$_d/\$_p.raw" ] || continue
-		cp "\$_d/\$_p.raw" "/etc/config/.\$_p.ar-boot" && mv "/etc/config/.\$_p.ar-boot" "/etc/config/\$_p"
+		if ! { cp "\$_d/\$_p.raw" "/etc/config/.\$_p.ar-boot" && mv "/etc/config/.\$_p.ar-boot" "/etc/config/\$_p" &&
+			cmp -s "\$_d/\$_p.raw" "/etc/config/\$_p"; }; then
+			rm -f "/etc/config/.\$_p.ar-boot"
+			_bad="\$_bad \$_p"
+		fi
 	done
 	mkdir -p "/tmp/apply-rollback/\$_id"
-	echo rolled_back_at_boot >"/tmp/apply-rollback/\$_id/state"
-	echo "\$(date) boot guard restored [\$(tr '\n' ' ' <"\$_d/pkgs")] for \$_id" >>"\$_g/boot-guard.log"
-	logger -t apply-rollback "boot guard restored \$_id" 2>/dev/null
+	if [ -n "\$_bad" ]; then
+		echo rollback_failed >"/tmp/apply-rollback/\$_id/state"
+		echo "\$(date) boot guard could not restore [\${_bad# }] for \$_id: the change may run; check it" >>"\$_g/boot-guard.log"
+		logger -t apply-rollback "boot guard could not restore [\${_bad# }] for \$_id" 2>/dev/null
+	else
+		echo rolled_back_at_boot >"/tmp/apply-rollback/\$_id/state"
+		echo "\$(date) boot guard restored [\$(tr '\n' ' ' <"\$_d/pkgs")] for \$_id" >>"\$_g/boot-guard.log"
+		logger -t apply-rollback "boot guard restored \$_id" 2>/dev/null
+	fi
 	rm -rf "\${_d:?}"
 done
 true
