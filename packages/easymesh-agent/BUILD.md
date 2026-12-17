@@ -22,14 +22,18 @@ stay until apply-rollback is done with the change: confirmed, the new layout's a
 failed confirm, a failed check or, with `ts_confirm manual`, the deadline), the applied layout's alone. Meanwhile
 further changes wait for it, a request made while the state is being read or confirmed is applied afterwards, and a
 teardown is refused. A start that fails after apply-rollback committed the change (it gave up waiting, or a check
-failed) leaves the change pending until apply-rollback has undone it. The pending layout is also kept with the state
-in `/etc`, so a service restart loses only the confirm token: the rules stay and later changes wait for
-apply-rollback. A rollback whose reload fails ends `rollback_failed`, which keeps both rule sets. The planner works
-from the same copy of the wanted layout as the isolation rules, and a `keep none` that waited for a pending change
-is applied after it. The isolation chain's policy is RETURN, so frames it does not drop meet the FORWARD rules after
+failed) leaves the change pending until apply-rollback has undone it. The change is recorded with the state in `/etc`
+before apply-rollback starts it, and nothing starts without that record, so a service restart at any point loses
+only the confirm token: the rules stay, and later changes, including one that waited, follow once apply-rollback is
+done. A rollback whose reload or file restore fails ends `rollback_failed`; its layout's rules then stay, and TS
+stays, until `ts.sh recovered` (after checking the running state) or a teardown. The planner works from the same copy
+of the wanted layout as the isolation rules, and a copy that fails refuses the apply. A `keep none` that waited for a
+pending change is applied after it. A confirm whose layout can't be saved returns failure and is finished by the
+next check. A teardown holds the apply lock until its rules are removed, and writers of the wanted layout take turns. The isolation chain's policy is RETURN, so frames it does not drop meet the FORWARD rules after
 its jump (a new ebtables chain's policy is ACCEPT). It changes by difference, new rules first, and records the rules
 it holds, so a rule ebtables refuses leaves the others in place; without the record (after a service restart) the
-rules go in again before the listed ones are deleted, and the chain is never flushed. Putting back a lost jump to it
+rules go in again before the listed ones are deleted (a listed rule ebtables refuses to add again keeps its copy),
+and the chain is never flushed. Putting back a lost jump to it
 flushes the Flow Cache flows of every interface it names.
 
 ## Build

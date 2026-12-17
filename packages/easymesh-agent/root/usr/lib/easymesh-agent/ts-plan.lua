@@ -82,8 +82,11 @@ local batch_out, reload_out = arg[3], arg[4]
 -- wanted state
 local want = { vids = {}, vidset = {}, aps = {}, aporder = {} }
 do
-  -- ts.sh passes the copy it took (TS_PLAN_WANT), so the batch and the isolation rules come from the same layout
-  local f = io.open(os.getenv("TS_PLAN_WANT") or (sdir .. "/want"))
+  -- ts.sh passes the copy it took (TS_PLAN_WANT), so the batch and the isolation rules come from the same layout; a
+  -- copy that can't be read is an error, not an empty layout (which plans the removal of TS)
+  local wp = os.getenv("TS_PLAN_WANT")
+  local f = io.open(wp or (sdir .. "/want"))
+  if not f and wp then io.stderr:write("cannot read the wanted layout " .. wp .. "\n"); os.exit(2) end
   if f then
     for l in f:lines() do
       local k, a, b, c = l:match("^(%S+)%s*(%S*)%s*(%S*)%s*(%S*)$")

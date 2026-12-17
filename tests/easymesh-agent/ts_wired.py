@@ -164,6 +164,8 @@ start)
 		t) t=$OPTARG ;; c) c=$OPTARG ;; I) I=$OPTARG ;; esac; done
 	echo "start pkgs=[$pk] t=$t c=$c I=$I" >> $A/calls
 	# /tmp/w/ar-busy: refused while another transaction holds apply-rollback, as the real one does
+	# /tmp/w/ar-failbackup: the worker's backup failed (nothing committed), start exits 5
+	if [ -f /tmp/w/ar-failbackup ]; then mkdir -p $A/$id; echo failed_backup > $A/$id/state; echo "id=$id"; echo "state=failed_backup"; exit 5; fi
 	if [ -f /tmp/w/ar-busy ]; then for st in $A/*/state; do case "$(cat $st)" in
 		staged|committing|armed|reloading|reloaded|rolling_back) echo "state=refused_busy"; echo busy >> $A/calls; exit 3 ;;
 	esac; done; fi
@@ -179,6 +181,8 @@ start)
 	if [ -f /tmp/w/ar-fail ]; then
 		echo failed_route_check > $A/$id/state; echo _restore > $A/$id/then   # the timer rolls back next
 	else echo reloaded > $A/$id/state; fi
+	# /tmp/w/ar-start-hook: run once while start is still going (a service restart before ts.sh records the start)
+	if [ -f /tmp/w/ar-start-hook ]; then sh /tmp/w/ar-start-hook; rm -f /tmp/w/ar-start-hook; fi
 	if [ -f /tmp/w/ar-start-late ]; then echo "id=$id"; echo "state=created"; exit 5; fi
 	echo "id=$id"; echo "state=armed"; echo "token=tok-$id"; exit 0 ;;
 status) [ -f /tmp/w/ar-slow ] && sleep 6
@@ -201,6 +205,8 @@ rollback-now)
 	if [ -f /tmp/w/ar-async ]; then echo rolling_back > $A/$2/state; echo "rollback-now" >> $A/calls; echo "state=rolling_back"; exit 0; fi
 	for p in $(cat $A/$2/pkgs); do cp $A/$2/$p.bak /etc/config/$p; done
 	while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $A/$2/reload
+	# /tmp/w/ar-rbfail: a reload line of the rollback failed (files restored, running state unknown)
+	if [ -f /tmp/w/ar-rbfail ]; then echo rollback_failed > $A/$2/state; echo "rollback-now" >> $A/calls; echo "state=rollback_failed"; exit 0; fi
 	echo rolled_back > $A/$2/state; echo "rollback-now" >> $A/calls; echo "state=rolled_back" ;;
 esac
 """
@@ -717,10 +723,10 @@ network.ts_20.force_link='1'"""
     rc, o = sh("rm -f /tmp/w/ar/calls; " + PRE + "n0=$(grep -c ^start /tmp/w/ar/calls); "
                + M + "reload; cp /tmp/w/eb/EM_TS /tmp/w/eb.unchanged; "
                + M + "isolate_ap del 1 20 5 wl1_1; cp /tmp/w/eb/EM_TS /tmp/w/eb.deferred; echo starts=$n0/$(grep -c ^start /tmp/w/ar/calls); "
-               + TS + "teardown; echo teardown=$?; ls /var/run/easymesh-agent/ts/deferred; "
+               + TS + "teardown; echo teardown=$?; ls /etc/easymesh-agent/ts/deferred; "
                "cp /tmp/w/ar/$i/eb.at-reload /tmp/w/eb.atreload; /tmp/w/bin/fake-ar rollback-now $i >/dev/null; "
                + TS + "_settle; " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.after; "
-               "echo starts=$(grep -c ^start /tmp/w/ar/calls); ls /var/run/easymesh-agent/ts/; cat /tmp/w/ar/ts-*/batch | tail -n 20; " + POST)
+               "echo starts=$(grep -c ^start /tmp/w/ar/calls); ls /var/run/easymesh-agent/ts/ /etc/easymesh-agent/ts/; cat /tmp/w/ar/ts-*/batch | tail -n 20; " + POST)
     before, pending, atreload, unchanged, deferred, after = (rd("eb." + n).splitlines() for n in
                                                             ("before", "pending", "atreload", "unchanged", "deferred", "after"))
     rep.check("ts: the new layout's isolation rules are in EM_TS (with the old ones) before its bridges come up",
@@ -954,6 +960,174 @@ network.ts_20.force_link='1'"""
               "ts-dok=rolled_back" in o and "ts-dfail=rollback_failed" in o and "tsx-gone" in o, o)
     os.remove(p.path("etc/init.d/tsfake"))
     fresh()
+
+    # --- review round 3 (each case reproduced on the code before the fix)
+    # shims for three of the stock BusyBox applets ash finds through PATH: each passes through unless its flag file is
+    # there, so a race or a failed write lands exactly where the claim puts it
+    SHIMS = {
+        # status holding the apply lock (its first read of the request generation, or of 'last'): run a request first
+        # (/tmp/w/gen-race.sh), once
+        "cat": '#!/bin/sh\nif [ -f /tmp/w/gen-race ] && { [ "$1" = /var/run/easymesh-agent/ts/gen ] || '
+               '[ "$1" = /etc/easymesh-agent/ts/last ]; } && [ -d /var/run/easymesh-agent/ts/lock ]; then rm -f /tmp/w/gen-race; '
+               'sh /tmp/w/gen-race.sh >/dev/null 2>&1; fi\nexec /bin/cat "$@"\n',
+        # teardown's first write to the state directory (its edit of the wanted layout): run an apply first
+        # (/tmp/w/td-race.sh), once
+        "mkdir": '#!/bin/sh\nif [ -f /tmp/w/td-race ] && [ "$1" = -p ] && [ "$2" = /etc/easymesh-agent/ts ]; then '
+                 'rm -f /tmp/w/td-race; sh /tmp/w/td-race.sh >/dev/null 2>&1; fi\nexec /bin/mkdir "$@"\n',
+        # a writer's mv of the wanted layout: start another writer (/tmp/w/mv-race.sh) and give it 3 s first, once
+        "mv": '#!/bin/sh\nif [ -f /tmp/w/mv-race ] && [ "$2" = /etc/easymesh-agent/ts/want ]; then rm -f /tmp/w/mv-race; '
+              '( sh /tmp/w/mv-race.sh >/dev/null 2>&1 & ); sleep 3; fi\nexec /bin/mv "$@"\n',
+        # a failed copy of the wanted layout or of the confirmed layout's record
+        "cp": '#!/bin/sh\nfor a; do l=$a; done\ncase "$l" in\n*/ts/next.want) [ -f /tmp/w/cp-fail-next ] && exit 1 ;;\n'
+              '*/ts/applied | */ts/applied.tmp) [ -f /tmp/w/cp-fail-applied ] && exit 1 ;;\nesac\nexec /bin/cp "$@"\n',
+    }
+
+    def fresh3():
+        fresh()
+        shutil.rmtree(p.path("var/run/easymesh-agent"), ignore_errors=True)
+        for n in ("ar-start-hook", "ar-rbfail", "gen-race", "gen-race.sh", "td-race", "td-race.sh", "cp-fail-next",
+                  "cp-fail-applied", "mv-race", "mv-race.sh", "ar-failbackup"):
+            if os.path.exists(w(n)):
+                os.remove(w(n))
+        for n, t in SHIMS.items():
+            open(w("bin/" + n), "w").write(t)
+            os.chmod(w("bin/" + n), 0o755)
+    WL0 = lambda n: any(l.startswith("-i wl0_1 ") for l in eb(n))
+    AUTO = "uci set easymesh_agent.main.ts_confirm=auto; uci commit easymesh_agent; "
+    # R1 (architecture): a service restart while apply-rollback's start runs, before ts.sh has recorded it; a later
+    # bridge change (apply-rollback, still holding the first, refuses it as busy) must not cut the first one's rules
+    fresh3()
+    rc, o = sh(SETUP + MAN + "echo 'rm -rf /var/run/easymesh-agent' > /tmp/w/ar-start-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "echo net=$(uci -q get wireless.wl0_1.network); touch /tmp/w/ar-busy; " + M + "create 30; " + M + "keep 1 20 30; "
+               + M + "reload; rm /tmp/w/ar-busy; cp /tmp/w/eb/EM_TS /tmp/w/eb.r1; " + STARTS + TS + "status | tail -n 3")
+    rep.check("ts: a restart while apply-rollback's start runs: the change is recorded before the start, so a later "
+              "change waits and the armed layout keeps its rules",
+              "net=ts_20" in o and WL0("r1") and "is not settled yet" in rd("log"), o + "\nr1 %s\n" % eb("r1") + rd("log")[-1500:])
+    # R1, automatic confirm: the confirmed layout becomes the applied one, with its rules
+    fresh3()
+    rc, o = sh(SETUP + "echo 'rm -rf /var/run/easymesh-agent' > /tmp/w/ar-start-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "echo net=$(uci -q get wireless.wl0_1.network); grep -c '^iso wl0_1' /etc/easymesh-agent/ts/applied; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.r1a")
+    rep.check("ts: a restart while apply-rollback's start runs, automatic confirm: the confirmed layout is recorded as "
+              "applied and its rules are in",
+              "net=ts_20" in o and "\n1\n" in o and WL0("r1a"), o + "\nr1a %s\n" % eb("r1a") + rd("log")[-1500:])
+    # R2 (ts.sh:208): the token can't be written: the change still counts as pending (token lost), later changes wait
+    fresh3()
+    rc, o = sh(SETUP + MAN + "echo 'rm -rf /var/run/easymesh-agent; mkdir -p /var/run/easymesh-agent/ts/pending' > /tmp/w/ar-start-hook; "
+               + M + "isolate_ap add 1 20 2 wl0_1; touch /tmp/w/ar-busy; " + M + "create 30; " + M + "keep 1 20 30; " + M + "reload; "
+               "rm /tmp/w/ar-busy; cp /tmp/w/eb/EM_TS /tmp/w/eb.r2; rm -rf /var/run/easymesh-agent/ts/pending; " + TS + "status | tail -n 3")
+    rep.check("ts: the pending record can't be written after the start: the change stays pending (token lost), a later "
+              "change waits, both layouts' rules stay",
+              WL0("r2") and "is not settled yet" in rd("log") and "token lost" in o, o + "\nr2 %s\n" % eb("r2") + rd("log")[-1500:])
+    # R3 (ts.sh:192): a request between status taking the apply lock and reading the request generation
+    fresh3()
+    open(w("gen-race.sh"), "w").write(TS + "isolate_ap add 1 20 2 wl0_1\n")
+    rc, o = sh(SETUP + "rm -f /tmp/w/ar/calls; touch /tmp/w/gen-race; " + TS + "status >/dev/null; ls /tmp/w/gen-race 2>&1; "
+               + STARTS + "grep -c '^iso wl0_1' /etc/easymesh-agent/ts/applied")
+    rep.check("ts: a request that lands while status takes the apply lock is applied (not left for the next request)",
+              "No such file" in o and "starts=1" in o and o.rstrip().endswith("1"), o + rd("log")[-1500:])
+    # R4 (ts.sh:235): keep none waits behind a manual change, the service restarts, the change rolls back: the keep none
+    # still runs
+    fresh3()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); " + M + "keep none; "
+               "rm -rf /var/run/easymesh-agent; /tmp/w/bin/fake-ar rollback-now $i >/dev/null; " + AUTO + TS + "status >/dev/null; "
+               "ls /etc/easymesh-agent/ts 2>&1")
+    rep.check("ts: a keep none that waited behind a manual change survives a service restart and runs after the rollback",
+              "No such file" in o and "finish: TS removed" in rd("log"), o + rd("log")[-1500:])
+    # R5 (ts.sh:265): rollback_failed, then a request back to the old layout plans no change: the failed change's rules
+    # stay until a clean reload or a teardown
+    fresh3()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); touch /tmp/w/ar-rbfail; "
+               "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; rm /tmp/w/ar-rbfail; " + TS + "status >/dev/null; " + AUTO
+               + M + "isolate_ap add 1 1 2 wl0_1; cat /etc/easymesh-agent/ts/last; cp /tmp/w/eb/EM_TS /tmp/w/eb.r5; " + TS + "status")
+    rep.check("ts: after rollback_failed the failed change's rules stay through an unchanged apply",
+              "unchanged" in o and WL0("r5") and all(l in eb("r5") for l in eb("before")) and "rollback_failed=ts-" in o,
+              o + "\nr5 %s\n" % eb("r5"))
+    rc, o = sh(M + "isolate_ap add 1 20 2 wl0_1; " + M + "isolate_ap add 1 1 2 wl0_1; cp /tmp/w/eb/EM_TS /tmp/w/eb.r5b; "
+               + TS + "recovered; echo rrc=$?; cp /tmp/w/eb/EM_TS /tmp/w/eb.r5c; " + TS + "status")
+    rep.check("ts: later transactions (confirmed) keep a rollback_failed layout's rules; 'recovered' drops them",
+              WL0("r5b") and not WL0("r5c") and eb("r5c") == eb("before") and "rrc=0" in o and "rollback_failed=" not in o,
+              o + "\nr5b %s\nr5c %s\n" % (eb("r5b"), eb("r5c")))
+    fresh3()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); touch /tmp/w/ar-rbfail; "
+               "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; rm /tmp/w/ar-rbfail; " + TS + "status >/dev/null; " + AUTO
+               + TS + "teardown; ls /etc/easymesh-agent/ts 2>&1; cat /tmp/w/eb/EM_TS 2>&1")
+    rep.check("ts: a teardown clears a rollback_failed layout's rules with the rest", "No such file" in o
+              and "-i wl0_1" not in o, o + rd("log")[-1200:])
+    # R6 (ts.sh:403): apply-rollback confirmed, but the layout record can't be saved: not reported as a success
+    fresh3()
+    rc, o = sh(SETUP + "touch /tmp/w/cp-fail-applied; " + TS + "isolate_ap add 1 20 2 wl0_1; echo rc=$?; rm /tmp/w/cp-fail-applied; "
+               "cat /etc/easymesh-agent/ts/last; " + TS + "status | sed -n '/^--- last/,+1p'; grep -c '^iso wl0_1' /etc/easymesh-agent/ts/applied")
+    rep.check("ts: automatic confirm whose record can't be saved: rc 1 and 'last' says so; the next check finishes it",
+              "rc=1" in o and o.rstrip().endswith("1"), o + rd("log")[-1200:])
+    fresh3()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; touch /tmp/w/cp-fail-applied; " + TS + "confirm; echo crc=$?; "
+               "rm /tmp/w/cp-fail-applied; " + TS + "confirm; echo crc2=$?; grep -c '^iso wl0_1' /etc/easymesh-agent/ts/applied")
+    rep.check("ts: a confirm by hand whose record can't be saved exits 1; a second confirm finishes it",
+              "crc=1" in o and o.rstrip().endswith("1"), o + rd("log")[-1200:])
+    # R7 (ts-plan.lua:86): the copy of the wanted layout fails: refused, not planned as a removal of TS
+    fresh3()
+    rc, o = sh(SETUP + "rm -f /tmp/w/ar/calls; touch /tmp/w/cp-fail-next; " + TS + "reload; echo rc=$?; rm /tmp/w/cp-fail-next; "
+               + STARTS + "echo ts20=$(uci -q get network.ts_20); cat /etc/easymesh-agent/ts/last")
+    rep.check("ts: a failed copy of the wanted layout refuses the apply (no transaction, TS kept)",
+              "starts=0" in o and "ts20=interface" in o and "rc=1" in o, o + rd("log")[-1200:])
+    rc, o = sh("mkdir -p /tmp/w/tp; TS_PLAN_WANT=/nonexistent lua /usr/lib/easymesh-agent/ts-plan.lua plan /etc/easymesh-agent/ts "
+               "/tmp/w/tp/batch /tmp/w/tp/reload; echo prc=$?")
+    rep.check("ts-plan: a TS_PLAN_WANT that can't be opened is an error (not an empty layout)", "prc=0" not in o
+              and "prc=" in o, o)
+    # R8 (ts.sh:560): without a rule record, a wanted rule whose re-add ebtables refuses keeps its listed copy
+    fresh3()
+    rc, o = sh(SETUP + "rm -f /var/run/easymesh-agent/ts/eb.rules; touch /tmp/w/eb-fail; " + TS + "links >/dev/null; rm /tmp/w/eb-fail; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.r8; echo rec=$(grep -c . /var/run/easymesh-agent/ts/eb.rules); " + TS + "links >/dev/null; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.r8b")
+    rep.check("ts: without a record, rules ebtables refuses to add again keep their old copies (recorded); the next sync "
+              "leaves them as they are",
+              eb("r8") == eb("before") and eb("before") and "rec=%d" % len(eb("before")) in o and eb("r8b") == eb("before"),
+              o + "\nr8 %s\nr8b %s\n" % (eb("r8"), eb("r8b")) + rd("log")[-1200:])
+    # found on a DJA0231 (17 Dec 2026): the stock BusyBox grep takes an empty -f file as matching every line, so after a
+    # sync in which ebtables refused every rule (an empty record), a difference against the record added nothing back
+    fresh3()
+    rc, o = sh(SETUP + "rm -f /var/run/easymesh-agent/ts/eb.rules; /tmp/w/bin/ebtables -t filter -F EM_TS; touch /tmp/w/eb-fail; "
+               + TS + "links >/dev/null; rm /tmp/w/eb-fail; echo rec=$(grep -c . /var/run/easymesh-agent/ts/eb.rules); "
+               + TS + "links >/dev/null; cp /tmp/w/eb/EM_TS /tmp/w/eb.r11")
+    rep.check("ts: after a sync in which ebtables refused every rule (empty record), the next sync adds them",
+              "rec=0" in o and eb("r11") == eb("before") and eb("before"), o + "\nr11 %s\n" % eb("r11") + rd("log")[-1200:])
+    # R9 (ts.sh:945): an apply that takes the lock between teardown's check and its rule removal
+    fresh3()
+    open(w("td-race.sh"), "w").write("export EASYMESH_TS_SYNC=1; " + TS + "isolate_ap add 1 20 2 wl0_1\n")
+    rc, o = sh(SETUP + MAN + "rm -f /tmp/w/ar/calls; touch /tmp/w/td-race; " + TS + "teardown; ls /tmp/w/td-race 2>&1; " + STARTS
+               + "for f in /tmp/w/ar/*/state; do echo st=$(cat $f); done; cp /tmp/w/eb/EM_TS /tmp/w/eb.r9 2>/dev/null || : > /tmp/w/eb.r9; "
+               "echo net=$(uci -q get wireless.wl0_1.network); echo wantvid=$(grep -c '^vid 20' /etc/easymesh-agent/ts/want)")
+    live = re.search(r"st=(reloaded|armed)", o) and "net=ts_20" in o
+    rep.check("ts: teardown keeps the apply lock through its rule removal: no change goes live without its rules, and "
+              "teardown's edit of the wanted layout isn't lost to the other writer",
+              "No such file" in o and not (live and not WL0("r9")) and "wantvid=0" in o and "can't rename" not in o,
+              o + "\nr9 %s\n" % eb("r9") + rd("log")[-1500:])
+    # review of the fix (F4): two writers of the wanted layout at once (an operator's teardown, map-agent's create):
+    # both edits land, one after the other
+    fresh3()
+    open(w("mv-race.sh"), "w").write(TS + "create 30\n")
+    rc, o = sh(SETUP + "touch /tmp/w/mv-race; " + TS + "cleanup; sleep 6; ls /tmp/w/mv-race 2>&1; cat /etc/easymesh-agent/ts/want")
+    rep.check("ts: two writers of the wanted layout at once (cleanup, create): neither edit is lost",
+              "No such file" in o and "vid 30" in o and "iso wl1_1" not in o, o + rd("log")[-1200:])
+    # review of the fix (P1): a start whose worker failed its backup (failed_backup, nothing committed) doesn't stay
+    # pending for good
+    fresh3()
+    rc, o = sh(SETUP + "touch /tmp/w/ar-failbackup; " + M + "isolate_ap add 1 20 2 wl0_1; rm /tmp/w/ar-failbackup; "
+               + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.p1; " + M + "reload; cat /etc/easymesh-agent/ts/last")
+    rep.check("ts: a start that ended failed_backup is not pending; the applied layout's rules alone, the next apply runs",
+              "pending=" not in o and "state=failed_backup" in o and eb("p1") == eb("before")
+              and o.rstrip().splitlines()[-1].startswith("confirmed"), o + "\np1 %s\n" % eb("p1") + rd("log")[-1200:])
+    for n in SHIMS:
+        os.remove(w("bin/" + n))
+    fresh3()
+    # R10 (apply-rollback.sh:419): the real apply-rollback: a rollback whose reload list can't be read is rollback_failed
+    open(p.path("etc/init.d/tsfake"), "w").write("#!/bin/sh\nexit 0\n")
+    os.chmod(p.path("etc/init.d/tsfake"), 0o755)
+    rc, o = sh(D_RUN.format(i="ts-dnolist", pre="rm -f /tmp/apply-rollback/ts-dnolist/reload; "), timeout=280)
+    rep.check("apply-rollback: a rollback whose reload list can't be read ends rollback_failed", "ts-dnolist=rollback_failed" in o, o)
+    os.remove(p.path("etc/init.d/tsfake"))
+    fresh3()
 
     # --- GUI edits of the stock options TS holds (11 Nov 2026): tch-gui-unhide's
     # Wi-Fi Networks tab writes wireless.<ssid>.network (and the old/new interfaces' ifname)

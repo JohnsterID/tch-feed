@@ -407,6 +407,8 @@ sw_vlan_fix() {
 run_reload() {
 	_why="$1"
 	_rbad=0
+	# a list that can't be read ran nothing: a failure, not an empty list
+	[ -r "$DIR/reload" ] || { log "reload($_why): $DIR/reload can't be read"; return 1; }
 	while IFS= read -r _line || [ -n "$_line" ]; do
 		[ -n "$_line" ] || continue
 		log "reload($_why): $_line"
@@ -415,7 +417,7 @@ run_reload() {
 		_rr=$?
 		log "reload($_why): rc=$_rr"
 		[ "$_rr" -eq 0 ] || _rbad=1
-	done <"$DIR/reload"
+	done <"$DIR/reload" || _rbad=1
 	[ "$_rbad" -eq 0 ]
 }
 
