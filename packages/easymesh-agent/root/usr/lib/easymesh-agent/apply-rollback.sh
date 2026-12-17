@@ -43,6 +43,7 @@
 #   apply-rollback.sh cancel ID TOKEN           keep the change
 #   apply-rollback.sh rollback-now ID           restore now
 #   apply-rollback.sh unlock ID                 clear a stale lock (no live process)
+#   apply-rollback.sh abort ID                  give up a transaction whose worker never got going
 #
 # Exit codes: 0 ok, 2 usage/invalid input, 3 refused (busy, dirty, id reused),
 # 4 batch failed (nothing committed), 5 other failure, 6 too late (rolled back).
@@ -111,6 +112,13 @@ get_state() { cat "$1/state" 2>/dev/null || printf 'none\n'; }
 alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
 
 pid_of() { cat "$1" 2>/dev/null; }
+
+# alive_as PID ROLE: PID is alive and is this transaction's ROLE (_worker/_timer) process, not a reused PID
+alive_as() {
+	alive "${1:-}" || return 1
+	case "$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" in *" $2 $DIR"*) return 0 ;; esac
+	return 1
+}
 
 sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 
@@ -711,6 +719,12 @@ cmd_worker() {
 	trap '' HUP PIPE
 	printf '%s\n' "$$" >"$DIR/worker.pid"
 	log "worker pid=$$ ppid=$PPID sid=$(cut -d' ' -f6 /proc/$$/stat 2>/dev/null)"
+	# The caller may have given the transaction up while this worker hadn't started (abort): whichever of the two
+	# makes the claim first decides, so a worker that starts late never applies a change its caller has written off.
+	if ! mkdir "$DIR/claim" 2>/dev/null; then
+		log "worker: the transaction was given up before this worker started (abort); nothing done"
+		exit 3
+	fi
 	if ! mkdir "$ROOT/lock" 2>/dev/null; then
 		log "lock held by $(cat "$ROOT/lock/id" 2>/dev/null)"
 		set_state refused_busy
@@ -761,7 +775,8 @@ cmd_worker() {
 	done
 	[ "$_changed" -eq 1 ] || { log "batch_error=batch changes nothing"; worker_fail failed_batch 4; }
 
-	# 2b. Stage for real and compare with the dry run.
+	# 2b. Stage for real and compare with the dry run. (abort reverts once this marker exists)
+	: >"$DIR/staging"
 	uci batch <"$DIR/batch" >/dev/null 2>"$DIR/stage.err"
 	_rc=$?
 	if [ "$_rc" -ne 0 ] || [ -s "$DIR/stage.err" ]; then
@@ -986,10 +1001,41 @@ cmd_rollback_now() {
 	say "state=$(get_state "$DIR")"
 }
 
+# abort ID: give up a transaction whose worker never got going, for a caller that has to know it never will apply
+# anything (start gave up waiting with the state still created). A worker that hasn't started yet is fenced off for
+# good (the claim). One that started (of this helper or of one from before the claim) is left alone while it or
+# the timer runs (exit 3; a PID counts only with the worker's or timer's command line, as a reused one doesn't);
+# one that ended before anything was committed (created or staged; a dead process changes nothing more) has its
+# staging, boot guard and lock undone. Exit 0 and state=refused_aborted when given up.
+cmd_abort() {
+	open_id "${1:-}"
+	# fence off a worker that hasn't started; a worker of a helper from before the claim never claims, so the checks
+	# below apply whether or not this claim was the first
+	mkdir "$DIR/claim" 2>/dev/null
+	if alive_as "$(pid_of "$DIR/worker.pid")" _worker || alive_as "$(pid_of "$DIR/timer.pid")" _timer; then
+		say "state=$(get_state "$DIR")"
+		die 3 "the worker or the timer is running"
+	fi
+	_s=$(get_state "$DIR")
+	case "$_s" in
+	created | staged) ;;
+	*) say "state=$_s"; die 3 "the worker went past staging" ;;
+	esac
+	# a worker that reached its 'uci batch' (the marker) may have staged all or part of it with the state still created
+	if [ -e "$DIR/staging" ] || [ "$_s" = staged ]; then
+		for _p in $PKGS; do uci revert "$_p" >/dev/null 2>&1; done
+	fi
+	{ [ -d "$GUARD_DIR/$ID" ] || [ -d "$GUARD_DIR/$ID.tmp" ]; } && remove_guard
+	set_state refused_aborted
+	release_lock
+	log "abort: the worker ended at $_s (or never started), before anything was committed; given up"
+	say "state=refused_aborted"
+}
+
 cmd_unlock() {
 	open_id "${1:-}"
 	[ "$(cat "$ROOT/lock/id" 2>/dev/null)" = "$ID" ] || die 2 "lock not held by $ID"
-	if alive "$(pid_of "$DIR/worker.pid")" || alive "$(pid_of "$DIR/timer.pid")"; then
+	if alive_as "$(pid_of "$DIR/worker.pid")" _worker || alive_as "$(pid_of "$DIR/timer.pid")" _timer; then
 		die 3 "a worker or timer is still running"
 	fi
 	release_lock
@@ -1004,7 +1050,8 @@ status) shift; cmd_status "$@" ;;
 cancel) shift; cmd_cancel "$@" ;;
 rollback-now) shift; cmd_rollback_now "$@" ;;
 unlock) shift; cmd_unlock "$@" ;;
+abort) shift; cmd_abort "$@" ;;
 _worker) shift; cmd_worker "$@" ;;
 _timer) shift; cmd_timer "$@" ;;
-*) say "usage: $0 preflight|check|start|status|cancel|rollback-now|unlock ..." >&2; exit 2 ;;
+*) say "usage: $0 preflight|check|start|status|cancel|rollback-now|unlock|abort ..." >&2; exit 2 ;;
 esac

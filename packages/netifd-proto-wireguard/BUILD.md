@@ -46,5 +46,10 @@
   subshell of the handler it kept netifd's arguments, the interface configuration with `private_key`, in a command
   line any account can read); it is signalled or stopped only when its command line is that interface's retry. A
   generated private key reaches `uci` on standard input, not on a command line. `postinst` stops a retry that the
-  previous handler started and sets its interface up again; it takes a recorded PID as that retry only when the
-  process is root's and its command line is that interface's retry.
+  previous handler started and hands the peers it was still waiting for to this handler's retry (in a session of its
+  own, so a hangup of the installer's terminal doesn't end it), which then does what the previous one would have done
+  once a name resolves (the endpoint set in place with `nohostroute 1`, the interface set up again for its host route
+  otherwise), so the upgrade takes no tunnel down; only when that can't be done, or when nothing was pending and
+  `nohostroute` isn't 1 (the previous retry may have resolved a name and not yet added its host route), is the
+  interface set up again at once. It takes a recorded PID as that retry only when the process is root's
+  and its command line is that interface's retry.

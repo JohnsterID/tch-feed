@@ -998,12 +998,20 @@ network.ts_20.force_link='1'"""
               'if [ -f /tmp/w/mv-stall ] && [ "$2" = /etc/easymesh-agent/ts/want ]; then rm -f /tmp/w/mv-stall; sleep 15; fi\n'
               # the boot guard's restore of network fails (/tmp/w/mv-fail-boot)
               'if [ -f /tmp/w/mv-fail-boot ] && [ "$2" = /etc/config/network ]; then case "$1" in */.network.ar-boot) exit 1 ;; esac; fi\n'
+              # a power cut just after a confirm saved the layout (/tmp/w/mv-cut): ts.sh is killed there
+              'if [ -f /tmp/w/mv-cut ] && [ "$2" = /etc/easymesh-agent/ts/applied ]; then rm -f /tmp/w/mv-cut; /bin/mv "$@"; '
+              'kill -9 $PPID; exit 1; fi\n'
               'exec /bin/mv "$@"\n',
         # a failed copy of the wanted layout or of the confirmed layout's record
         # (/tmp/w/cp-hook: run once (an independent process) just before the copy of a pending record to applied.tmp)
         "cp": '#!/bin/sh\nfor a; do l=$a; done\n'
               'if [ -f /tmp/w/cp-hook ] && [ "$l" = /etc/easymesh-agent/ts/applied.tmp ]; then mv /tmp/w/cp-hook /tmp/w/cp-hook.run; '
               'sh /tmp/w/cp-hook.run >/dev/null 2>&1 8>&- 9>&-; fi\n'
+              # (/tmp/w/cp-cut: the power goes at that copy: the caller is killed, nothing after it runs)
+              'if [ -f /tmp/w/cp-cut ] && [ "$l" = /etc/easymesh-agent/ts/applied.tmp ]; then rm -f /tmp/w/cp-cut; kill -9 $PPID; exit 1; fi\n'
+              # (/tmp/w/cp-admit-hook: run once (an independent process) as a transaction is admitted)
+              'if [ -f /tmp/w/cp-admit-hook ] && [ "$l" = /etc/easymesh-agent/ts/armed.want.tmp ]; then mv /tmp/w/cp-admit-hook /tmp/w/cp-admit-hook.run; '
+              'sh /tmp/w/cp-admit-hook.run >/dev/null 2>&1 8>&- 9>&-; fi\n'
               'case "$l" in\n*/ts/next.want) [ -f /tmp/w/cp-fail-next ] && exit 1 ;;\n'
               '*/ts/applied | */ts/applied.tmp) [ -f /tmp/w/cp-fail-applied ] && exit 1 ;;\n'
               '*/ts/foreign | */ts/foreign.tmp) [ -f /tmp/w/cp-fail-foreign ] && exit 1 ;;\nesac\nexec /bin/cp "$@"\n',
@@ -1012,6 +1020,10 @@ network.ts_20.force_link='1'"""
         # the wanted layout's lock (flock -w): the Nth call (/tmp/w/flock-fail-at) fails as a 30 s wait would
         "flock": '#!/bin/sh\nif [ -f /tmp/w/flock-fail-at ] && [ "$1" = -w ]; then n=$(( $(cat /tmp/w/flock-n 2>/dev/null || echo 0) + 1 )); '
                  'echo $n > /tmp/w/flock-n; [ "$n" = "$(cat /tmp/w/flock-fail-at)" ] && exit 1; fi\nexec /usr/bin/flock "$@"\n',
+        # a rule sync has collected its rules and is about to install them (its first command, the dedupe): run
+        # /tmp/w/awk-hook (an independent process) first, once
+        "awk": '#!/bin/sh\nif [ -f /tmp/w/awk-hook ] && [ "$1" = \'NF && !s[$0]++\' ]; then mv /tmp/w/awk-hook /tmp/w/awk-hook.run; '
+               'sh /tmp/w/awk-hook.run >/dev/null 2>&1 8>&- 9>&-; fi\nexec /usr/bin/awk "$@"\n',
         # the removal of a rollback_failed record fails (/tmp/w/rm-fail-rbfail: a read-only or full state filesystem)
         "rm": '#!/bin/sh\nif [ -f /tmp/w/rm-fail-rbfail ]; then for a; do case "$a" in */ts/rbfail) exit 1 ;; esac; done; fi\n'
               'exec /bin/rm "$@"\n',
@@ -1023,7 +1035,8 @@ network.ts_20.force_link='1'"""
         for n in ("ar-start-hook", "ar-rbfail", "gen-race", "gen-race.sh", "td-race", "td-race.sh", "cp-fail-next",
                   "cp-fail-applied", "mv-race", "mv-race.sh", "ar-failbackup", "mv-stall", "cp-fail-foreign", "ssd-fail",
                   "ar-cancel-hook", "ar-cancel-hook.run", "eb-del-fail", "fc-fail", "ar-fail", "flock-fail-at", "flock-n",
-                  "cp-hook", "cp-hook.run", "eb-list-fail", "eb-del-seen", "rm-fail-rbfail", "mv-fail-boot", "b-running"):
+                  "cp-hook", "cp-hook.run", "eb-list-fail", "eb-del-seen", "rm-fail-rbfail", "mv-fail-boot", "b-running",
+                  "awk-hook", "awk-hook.run", "hrc", "cp-cut", "cp-admit-hook", "cp-admit-hook.run", "uci-hold", "uci-held", "mv-cut", "killed", "h1"):
             if os.path.exists(w(n)):
                 os.remove(w(n))
         for n, t in SHIMS.items():
@@ -1362,6 +1375,222 @@ network.ts_20.force_link='1'"""
               "guard nor the hook stays for a later boot",
               "tsv6=1" in o and "st1=rollback_failed" in o and "tsv61=1" in o and "99-apply-rollback: No such file" in o
               and "ts-dboot: No such file" in o and o.rstrip().endswith("1"), o)
+    # --- review round 6 (each case reproduced on the code before the fix)
+    RA = "export EASYMESH_TS_AR=" + REAL_AR + " AR_USB_GLOB=/nonexistent/*; "
+    T60 = "uci set easymesh_agent.main.ts_timeout=60; uci commit easymesh_agent; "
+    ARS = ("ars() { " + REAL_AR + " status $1 2>/dev/null | sed -n 's/^state=//p'; }; "
+           "arw() { n=0; while [ $n -lt 120 ]; do s=$(ars $1); case \" $2 \" in *\" $s \"*) break ;; esac; sleep 1; "
+           "n=$((n+1)); done; echo $1=$s; }; ")
+    # the admission is 400 s old (the start gave up at 60 s; the cutoff is 300 s)
+    OLD = "a=/etc/easymesh-agent/ts/armed.at; echo $(( $(cat $a) - 400 )) > $a; "
+    # a power cut: tmpfs is gone, the stock S10boot sources the boot hook (if any), uptime starts again
+    CUT = ("rm -rf /tmp/apply-rollback /var/run/easymesh-agent; [ -f /etc/uci-defaults/99-apply-rollback ] && "
+           "( cd /etc/uci-defaults && ( . ./99-apply-rollback ) && rm -f 99-apply-rollback ); "
+           "a=/etc/easymesh-agent/ts/armed.at; [ -f $a ] && echo $(( $(cat $a) + 100000 )) > $a; ")
+    NET = "uci -q get wireless.wl0_1.network"
+    net0 = sh(NET)[1].strip()
+    # another process holds wireless's uci lock as the transaction is admitted (the stock uci waits for it: an
+    # export and a 'changes' each waited the 6 s a held flock had left), so apply-rollback's worker stalls before it
+    # has staged anything
+    open(w("admit-hold.sh"), "w").write(
+        "touch /tmp/w/uci-hold\n( exec 7>>/etc/config/wireless; flock -x 7; touch /tmp/w/uci-held; "
+        "while [ -f /tmp/w/uci-hold ]; do sleep 1; done ) >/dev/null 2>&1 &\n"
+        "n=0; while [ ! -f /tmp/w/uci-held ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done\n")
+    # W1 (architecture, major): the worker stalls past the 300 s cutoff and then goes on: the layout it brings up has
+    # its isolation rules
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "cp /tmp/w/admit-hold.sh /tmp/w/cp-admit-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); echo st0=$(ars $i); " + OLD + TS + "status >/dev/null; "
+               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); rm -f /tmp/w/uci-hold; "
+               "arw $i 'reloaded rolled_back rollback_failed refused_aborted'; echo net=$(" + NET + "); "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.w1; arw $i 'rolled_back rollback_failed refused_aborted'; " + TS + "status >/dev/null; "
+               "echo net2=$(" + NET + "); cp /tmp/w/eb/EM_TS /tmp/w/eb.w1b; " + TS + "status | sed -n '/^--- last/,+1p'",
+               timeout=500)
+    live = re.search(r"^net=(\S+)$", o, re.M)
+    rep.check("ts: an apply-rollback worker that stalls past the 300 s cutoff and then goes on: while its layout runs "
+              "its isolation rules are in (the transaction stays pending until the worker is done)",
+              "st0=created" in o and "armed=1" in o and live and live.group(1) != net0 and WL0("w1")
+              and ("net2=%s\n" % net0) in o and not WL0("w1b"), o + "\nw1 %s\n" % eb("w1") + rd("log")[-2500:])
+    # W1b: a worker that was never started (its launch failed) is fenced off at the cutoff: nothing applied, the
+    # applied layout's rules alone
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "export AR_DETACH=none; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); echo st0=$(ars $i); " + OLD + TS + "status >/dev/null; "
+               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); echo net=$(" + NET + "); "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.w1c", timeout=300)
+    rep.check("ts: a worker that never started is given up at the cutoff: the record goes, the applied layout's rules "
+              "alone, nothing applied",
+              "st0=created" in o and "armed=0" in o and ("net=%s\n" % net0) in o and not WL0("w1c")
+              and eb("w1c") == eb("before") and eb("before"), o + rd("log")[-1500:])
+    # W1c: the worker died after it had taken apply-rollback's lock, before it staged anything: given up at the
+    # cutoff, its lock let go, so the next change can start
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "cp /tmp/w/admit-hold.sh /tmp/w/cp-admit-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); kill -9 $(cat /tmp/apply-rollback/$i/worker.pid); sleep 1; "
+               "rm -f /tmp/w/uci-hold; " + OLD + TS + "status >/dev/null; echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); "
+               "ls -d /tmp/apply-rollback/lock 2>&1; echo changes=$(uci changes | wc -l); " + M + "reload; "
+               "j=$(cat /etc/easymesh-agent/ts/armed.id 2>/dev/null); echo net=$(" + NET + "); " + TS + "status | sed -n '/^--- last/,+1p'",
+               timeout=400)
+    rep.check("ts: a worker that died before staging is given up at the cutoff, apply-rollback's lock is let go and "
+              "the next change goes through",
+              "armed=0" in o and "lock: No such file" in o and "changes=0" in o and re.search(r"^confirmed ts-", o, re.M)
+              and ("net=%s\n" % net0) not in o, o + rd("log")[-2500:])
+    # W1d: as W1, with the worker of a helper from before the claim (it never claims; here its claim is taken away):
+    # abort leaves the running worker alone, and the layout it brings up has its isolation rules
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "cp /tmp/w/admit-hold.sh /tmp/w/cp-admit-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); rmdir /tmp/apply-rollback/$i/claim; echo st0=$(ars $i); "
+               + OLD + TS + "status >/dev/null; echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); "
+               "rm -f /tmp/w/uci-hold; arw $i 'reloaded rolled_back rollback_failed refused_aborted'; echo net=$(" + NET + "); "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.w1d; " + REAL_AR + " rollback-now $i >/dev/null; arw $i 'rolled_back rollback_failed'; "
+               + TS + "status >/dev/null", timeout=400)
+    live = re.search(r"^net=(\S+)$", o, re.M)
+    rep.check("ts: a running worker of a helper from before the claim isn't given up at the cutoff: the layout it "
+              "brings up has its isolation rules",
+              "st0=created" in o and "st1=created armed=1" in o and "=reloaded\n" in o and live and live.group(1) != net0
+              and WL0("w1d"), o + "\nw1d %s\n" % eb("w1d") + rd("log")[-2500:])
+    # W1e: as W1c, the dead worker being one of a helper from before the claim: its apply-rollback lock is let go too
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "cp /tmp/w/admit-hold.sh /tmp/w/cp-admit-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); kill -9 $(cat /tmp/apply-rollback/$i/worker.pid); sleep 1; "
+               "rmdir /tmp/apply-rollback/$i/claim; rm -f /tmp/w/uci-hold; " + OLD + TS + "status >/dev/null; "
+               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); ls -d /tmp/apply-rollback/lock 2>&1; "
+               + M + "reload; echo net=$(" + NET + "); " + TS + "status | sed -n '/^--- last/,+1p'", timeout=400)
+    rep.check("ts: a dead worker of a helper from before the claim is given up at the cutoff with its lock let go, and "
+              "the next change goes through",
+              "st1=refused_aborted armed=0" in o and "lock: No such file" in o and re.search(r"^confirmed ts-", o, re.M)
+              and ("net=%s\n" % net0) not in o, o + rd("log")[-2500:])
+    # W1f: the worker dies once its 'uci batch' has staged something, the state still created: given up at the
+    # cutoff with the staging reverted (a later plan would otherwise take the staged layout as the files'), and the
+    # next change goes through
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "rm -rf /tmp/.uci; mkdir -p /tmp/.uci; "
+               "( while :; do for f in /tmp/.uci/*; do [ -s \"$f\" ] && break 2; done; done; "
+               "for f in /tmp/apply-rollback/ts-*/worker.pid; do kill -9 $(cat $f); done; echo killed > /tmp/w/killed ) & "
+               + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); cat /tmp/w/killed; "
+               "echo st0=$(ars $i); echo changes0=$(uci changes | wc -l); " + OLD + TS + "status >/dev/null; "
+               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); "
+               "ls -d /tmp/apply-rollback/lock 2>&1; echo changes1=$(uci changes | wc -l); "
+               + M + "reload; echo net=$(" + NET + "); " + TS + "status | sed -n '/^--- last/,+1p'", timeout=400)
+    rep.check("ts: a worker that died with its staging half done is given up at the cutoff, the staging reverted, and "
+              "the next change goes through",
+              "killed" in o and re.search(r"^st0=(created|staged)$", o, re.M) and not re.search(r"^changes0=0$", o, re.M)
+              and "st1=refused_aborted armed=0" in o and "lock: No such file" in o and "changes1=0" in o
+              and re.search(r"^confirmed ts-", o, re.M) and ("net=%s\n" % net0) not in o, o + rd("log")[-2500:])
+    # W1g: the dead worker's PID now belongs to another process: it doesn't count as the worker
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "cp /tmp/w/admit-hold.sh /tmp/w/cp-admit-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); kill -9 $(cat /tmp/apply-rollback/$i/worker.pid); sleep 1; "
+               "rm -f /tmp/w/uci-hold; sleep 300 & sp=$!; echo $sp > /tmp/apply-rollback/$i/worker.pid; " + OLD + TS + "status >/dev/null; "
+               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); kill $sp; "
+               + M + "reload; echo net=$(" + NET + "); " + TS + "status | sed -n '/^--- last/,+1p'", timeout=400)
+    rep.check("ts: a dead worker whose PID was reused is given up at the cutoff, and the next change goes through",
+              "st1=refused_aborted armed=0" in o and re.search(r"^confirmed ts-", o, re.M) and ("net=%s\n" % net0) not in o,
+              o + rd("log")[-2500:])
+    # W2 (architecture, major): apply-rollback's timer confirmed (its boot guard gone), and the power goes before ts.sh
+    # has saved the layout: after the boot the change runs, and so do its isolation rules
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "touch /tmp/w/cp-cut; " + TS + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); echo st0=$(ars $i) guards=$(ls /etc/apply-rollback 2>/dev/null | grep -c ts-); "
+               + CUT + "echo net=$(" + NET + "); " + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.w2; " + TS + "status >/dev/null; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.w2b", timeout=300)
+    live = re.search(r"^net=(\S+)$", o, re.M)
+    rep.check("ts: power lost after apply-rollback confirmed and before the layout was saved: after the boot the "
+              "files are its layout, so it is confirmed and runs with its isolation rules (nothing for the operator)",
+              "st0=confirmed" in o and "guards=0" in o and live and live.group(1) != net0 and WL0("w2") and WL0("w2b")
+              and re.search(r"^confirmed ts-\S+ \(apply-rollback's record of it is gone", o, re.M)
+              and "rollback_failed=" not in o and "pending=" not in o, o + "\nw2 %s\n" % eb("w2") + rd("log")[-2500:])
+    # W2a: the same, then the files are changed before ts.sh looks (here the Wi-Fi option put back by hand): they are
+    # neither the admission's nor its layout, so both layouts' rules stay; the 'reload' and 'recovered' the record
+    # advises then leave the wanted layout running with its rules alone
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "touch /tmp/w/cp-cut; " + TS + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); echo st0=$(ars $i); " + CUT
+               + "uci set wireless.wl0_1.network='" + net0 + "'; uci commit wireless; " + TS + "status; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.w2a; " + TS + "reload; " + TS + "recovered; echo rrc=$?; echo net=$(" + NET + "); "
+               + TS + "status | sed -n '/^--- last/,+1p;/^rollback_failed=/p;/^pending=/p'; cp /tmp/w/eb/EM_TS /tmp/w/eb.w2e",
+               timeout=400)
+    live = re.search(r"^net=(\S+)$", o, re.M)
+    rep.check("ts: power lost after a confirm, then the files changed by hand: both layouts' rules stay, and the "
+              "advised 'reload' and 'recovered' leave the wanted layout with its rules alone",
+              "st0=confirmed" in o and "are neither the files it was admitted on nor its layout" in o and WL0("w2a")
+              and all(l in eb("w2a") for l in eb("before")) and eb("before") and "rrc=0" in o and live and live.group(1) != net0
+              and WL0("w2e") and "rollback_failed=" not in o.split("rrc=0")[1] and "pending=" not in o.split("rrc=0")[1],
+              o + "\nw2a %s\nw2e %s\n" % (eb("w2a"), eb("w2e")) + rd("log")[-2500:])
+    # W2d: the power goes after the confirm saved the layout and before it dropped the record: confirmed, nothing for
+    # the operator
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "touch /tmp/w/mv-cut; " + TS + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); echo st0=$(ars $i); cmp -s /etc/easymesh-agent/ts/armed.want "
+               "/etc/easymesh-agent/ts/applied && echo SAVED; " + CUT + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.w2f",
+               timeout=300)
+    rep.check("ts: power lost after a confirm saved the layout, before the record went: confirmed, its rules, nothing "
+              "for the operator",
+              "st0=confirmed" in o and "SAVED" in o and re.search(r"^confirmed ts-", o, re.M) and "rollback_failed=" not in o
+              and "pending=" not in o and WL0("w2f"), o + rd("log")[-2500:])
+    # W2b: power lost while a change was pending: the boot guard restores it, and the applied layout's rules alone
+    # follow (no operator step)
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "echo st0=$(ars $i); for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do "
+               "kill -9 $(cat $f) 2>/dev/null; done; sleep 1; " + CUT + "echo net=$(" + NET + "); " + TS + "status; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.w2c", timeout=300)
+    rep.check("ts: power lost while a change was pending: the boot guard restored it, the applied layout's rules alone, "
+              "nothing for the operator",
+              "st0=reloaded" in o and ("net=%s\n" % net0) in o and "rolled_back_at_boot" in o and "rollback_failed=" not in o
+              and "pending=" not in o and eb("w2c") == eb("before") and eb("before"), o + rd("log")[-2500:])
+    # W2c: apply-rollback's timer rolled the change back (its guard gone), and the power went before ts.sh had
+    # reconciled: the files are the admission's, so the applied layout's rules alone (no operator step)
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               + REAL_AR + " rollback-now $i >/dev/null; arw $i 'rolled_back rollback_failed'; "
+               "echo guards=$(ls /etc/apply-rollback 2>/dev/null | grep -c ts-); " + CUT + "echo net=$(" + NET + "); "
+               + TS + "status; cp /tmp/w/eb/EM_TS /tmp/w/eb.w2d", timeout=300)
+    rep.check("ts: power lost after the timer's rollback and before ts.sh reconciled it: the files are the admission's, "
+              "so the applied layout's rules alone, nothing for the operator",
+              "=rolled_back\n" in o and "guards=0" in o and ("net=%s\n" % net0) in o and "rollback_failed=" not in o
+              and "pending=" not in o and eb("w2d") == eb("before") and eb("before"), o + rd("log")[-2500:])
+    # W3 (postrm:8): the package is removed while a confirm by hand holds the apply lock and a writer holds the wanted
+    # layout's lock; after a reinstall no other process gets either lock
+    wl = re.search(r'^WLK=\$\{EASYMESH_TS_WANT_LOCK:-([^}]*)\}', open(os.path.join(pkg, "root/usr/lib/easymesh-agent/ts.sh")).read(), re.M)
+    wl = wl.group(1) if wl else "/etc/easymesh-agent/ts.want.flock"
+    shutil.copy(os.path.join(pkg, "postrm"), w("postrm"))
+    fresh3()
+    rc, o = sh("mkdir -p /var/lock /etc/easymesh-agent; ( exec 8>>/var/lock/easymesh-agent-ts.lock; flock -x 8; touch /tmp/w/h1; sleep 15 ) & "
+               "( exec 9>>" + wl + "; flock -x 9; touch /tmp/w/h2; sleep 15 ) & n=0; "
+               "while { [ ! -f /tmp/w/h1 ] || [ ! -f /tmp/w/h2 ]; } && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done; "
+               "sh /tmp/w/postrm remove; echo postrm=$?; mkdir -p /etc/easymesh-agent; "
+               "flock -n /var/lock/easymesh-agent-ts.lock true && echo APPLY-LOCK-TWICE; mkdir -p " + os.path.dirname(wl) + "; "
+               "flock -n " + wl + " true && echo WANT-LOCK-TWICE; wait; rm -f /tmp/w/h1 /tmp/w/h2", timeout=120)
+    rep.check("easymesh-agent postrm: removing the package while a lock is held leaves no second holder after a "
+              "reinstall (the lock files stay)",
+              "postrm=0" in o and "APPLY-LOCK-TWICE" not in o and "WANT-LOCK-TWICE" not in o, o)
+    # W4 (ts.sh:1166): 'recovered' runs after 'links' has collected the rules to sync and before it installs them:
+    # once 'recovered' reported success, no rule of
+    # the dropped rollback_failed layout comes back
+    fresh3()
+    open(w("eb-hook.sh"), "w").write(TS + "recovered; echo $? > /tmp/w/hrc\n")
+    rc, o = sh(RBF + M + "isolate_ap add 1 1 2 wl0_1; cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied && echo SAME; "
+               "ls -d /etc/easymesh-agent/ts/rbfail; cp /tmp/w/eb-hook.sh /tmp/w/awk-hook; " + TS + "links >/dev/null; echo lrc=$?; "
+               "echo hrc=$(cat /tmp/w/hrc); ls /tmp/w/awk-hook.run; cp /tmp/w/eb/EM_TS /tmp/w/eb.w4; " + TS + "recovered; echo rrc=$?; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.w4b", timeout=200)
+    rep.check("ts: 'links' during 'recovered': no rule of the dropped layout comes back after 'recovered' reports "
+              "success; a 'recovered' after both leaves none",
+              "SAME" in o and "/etc/easymesh-agent/ts/rbfail\n" in o and "awk-hook.run" in o
+              and not ("hrc=0" in o and WL0("w4")) and "rrc=0" in o and not WL0("w4b"),
+              o + "\nw4 %s\n" % eb("w4") + rd("log")[-2000:])
+    # W5: 'links' while an apply holds the apply lock with a change on its way (want isn't applied): nothing to
+    # re-sync, so no wait and no failure
+    fresh3()
+    rc, o = sh(SETUP + "mkdir -p /var/lock; ( exec 8>>/var/lock/easymesh-agent-ts.lock; flock -x 8; touch /tmp/w/h1; exec sleep 60 ) & hp=$!; "
+               "n=0; while [ ! -f /tmp/w/h1 ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied || echo WANT-DIFFERS; s=$(cut -d. -f1 /proc/uptime); "
+               + TS + "links >/dev/null; echo lrc=$? took=$(( $(cut -d. -f1 /proc/uptime) - s )); kill $hp; "
+               "n=0; while ! cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied && [ $n -lt 120 ]; do sleep 1; "
+               "n=$((n+1)); done; " + TS + "status | sed -n '/^--- last/,+1p'", timeout=300)
+    took = re.search(r"took=(\d+)", o)
+    rep.check("ts: 'links' during an apply with a change on its way doesn't wait for the apply lock and succeeds",
+              "WANT-DIFFERS" in o and "lrc=0" in o and took and int(took.group(1)) <= 10, o)
     for n in SHIMS:
         os.remove(w("bin/" + n))
     fresh3()

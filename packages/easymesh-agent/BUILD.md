@@ -37,7 +37,16 @@ again starts it. `last` keeps a `rollback_failed` result. A `recovered` keeps th
 removal, when it can't list the chain (unless it lists the table without it) or when the record can't be removed, so
 it can be run again, and it never finishes TS under a newer pending change. The boot guard checks its restore: a
 file it could not restore leaves the change `rollback_failed`, not `rolled_back_at_boot` (the guard goes all the
-same, so no later boot puts old files back over what was confirmed since). A teardown
+same, so no later boot puts old files back over what was confirmed since). A change whose apply-rollback worker
+hasn't got going 300 s after its admission is given up only through apply-rollback's `abort`, which fences off a
+worker that hasn't started (it then never applies the change) or undoes one that ended before committing anything
+(its staging reverted, its lock let go); a worker that runs, however late and of whichever helper version, keeps the
+change pending with both rule sets. A recorded PID counts as the worker or timer only with its command line. The
+record also holds the SHA-256 of the files the change was admitted on: when apply-rollback's own record is gone after
+a reboot and no boot guard restored the change (a confirm cut short by a power loss), files that are the change's
+layout finish it as confirmed, and files that are neither keep both layouts' rules, as after a `rollback_failed`.
+`ts.sh links` re-syncs the rules under the apply lock when they are due (with a change on its way, the apply syncs
+them). The lock files stay in `/var/lock`, also when the package is removed. A teardown
 holds the apply lock until its rules are removed. Writers of the wanted layout take turns under
 `flock`; one that can't get the lock in 30 s fails and says so (a lock is never taken over), and a BSS is put into a
 VID together with its isolation entry, in one edit. The isolation chain's policy is RETURN, so frames it does not drop meet the FORWARD rules after

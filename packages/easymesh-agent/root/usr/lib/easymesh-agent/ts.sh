@@ -44,6 +44,7 @@ D=$(dirname "$(readlink -f "$0")")
 S=${EASYMESH_TS_STATE:-/etc/easymesh-agent/ts}
 R=${EASYMESH_TS_RUN:-/var/run/easymesh-agent/ts}
 LK=${EASYMESH_TS_LOCK:-/var/lock/easymesh-agent-ts.lock}   # the apply lock (outside $R: see lock_take)
+WLK=${EASYMESH_TS_WANT_LOCK:-/var/lock/easymesh-agent-ts-want.lock}   # the wanted layout's lock (see want_put)
 AR=${EASYMESH_TS_AR:-$D/apply-rollback.sh}
 EB=${EASYMESH_TS_EBTABLES:-ebtables}
 FC=${EASYMESH_TS_FCCTL:-fcctl}
@@ -103,11 +104,12 @@ want_put() {
 	# one writer at a time: each one reads want and puts its edit in place, so without the lock the later mv drops
 	# the other's edit. flock (in every 20.3.c image): the kernel lets the lock go when its holder exits, so a lock is
 	# never taken over; taking over one held 10 s let the stalled holder's later mv drop the other writer's edit. A
-	# writer that waits 30 s fails and says so. The lock file is beside the state directory, not in it: finish
-	# removes the directory, and a lock file removed while a writer waits on it lets the next writer lock a new one
-	# (the package's postrm removes it).
+	# writer that waits 30 s fails and says so. The lock file is in /var/lock (tmpfs), outside the state directory,
+	# and nothing removes it, not even the package's removal: a lock file removed while a writer holds or waits on it
+	# lets the next writer lock a new one beside it.
+	mkdir -p "${WLK%/*}" || return 1
 	(
-		flock -w 30 9 || { _fr=$?; log "want: no lock on $S.want.flock (flock rc $_fr; 1: held for 30 s); '$cmd' not recorded"; exit 1; }
+		flock -w 30 9 || { _fr=$?; log "want: no lock on $WLK (flock rc $_fr; 1: held for 30 s); '$cmd' not recorded"; exit 1; }
 		_wt="$S/want.tmp.$$"
 		_wrc=1
 		if : >"$_wt" && { [ ! -f "$S/want" ] || sed "$1" "$S/want" >"$_wt"; } &&
@@ -116,7 +118,7 @@ want_put() {
 		fi
 		rm -f "$_wt"
 		exit "$_wrc"
-	) 9>>"$S.want.flock"
+	) 9>>"$WLK"
 }
 
 snapshot() {
@@ -253,8 +255,9 @@ lock_wait() {
 # A transaction's record lives in $S, which a service restart (the init script empties $R) and a package upgrade leave
 # alone: admit writes it before apply-rollback starts the change, so whenever the change can be
 # live the record says so. $S/armed.want is its layout, armed.foreign the foreign options its plan holds, armed.at the
-# uptime of the admission, and armed.id (written last) its id. Only the token is in tmpfs
-# ($R/pending: id and token); without it the change can't be confirmed and rolls back at its deadline.
+# uptime of the admission, armed.sums the SHA-256 of the packages' files it was admitted on, and armed.id (written
+# last) its id. Only the token is in tmpfs ($R/pending: id and token); without it the change can't be confirmed and
+# rolls back at its deadline.
 admit() {
 	{ cp "$R/next.want" "$S/armed.want.tmp" && mv "$S/armed.want.tmp" "$S/armed.want"; } || return 1
 	if [ -f "$R/foreign" ]; then
@@ -263,13 +266,15 @@ admit() {
 		rm -f "$S/armed.foreign"
 	fi
 	{ now_up >"$S/armed.at.tmp" && mv "$S/armed.at.tmp" "$S/armed.at"; } || return 1
+	# shellcheck disable=SC2086
+	{ ( cd /etc/config && sha256sum $2 ) >"$S/armed.sums.tmp" && mv "$S/armed.sums.tmp" "$S/armed.sums"; } || return 1
 	{ printf '%s\n' "$1" >"$S/armed.id.tmp" && mv "$S/armed.id.tmp" "$S/armed.id"; }
 }
 # pending_set ID TOKEN: the token of the admitted transaction ID (- when start gave none)
 pending_set() { mkdir -p "$R" && ( umask 077; printf '%s %s\n' "$1" "$2" >"$R/pending" ); }
 pending_drop() {
-	rm -f "$S/armed.id" "$R/pending" "$S/armed.want" "$S/armed.foreign" "$S/armed.at" \
-		"$S/armed.id.tmp" "$S/armed.want.tmp" "$S/armed.foreign.tmp" "$S/armed.at.tmp"
+	rm -f "$S/armed.id" "$R/pending" "$S/armed.want" "$S/armed.foreign" "$S/armed.at" "$S/armed.sums" \
+		"$S/armed.id.tmp" "$S/armed.want.tmp" "$S/armed.foreign.tmp" "$S/armed.at.tmp" "$S/armed.sums.tmp"
 }
 # armed: a transaction apply-rollback may still hold, whether or not its token survived
 armed() { [ -f "$S/armed.id" ] || [ -f "$R/pending" ]; }
@@ -368,8 +373,29 @@ reconcile_pending() {
 		case "$_at" in '' | *[!0-9]*) ;; *) _age=$(( $(now_up) - _at )) ;; esac
 	fi
 	if [ -z "$_pst" ] && [ "$_age" -ge 0 ] && [ "$_age" -lt 120 ]; then _pst=unknown; fi
-	# still 'created' long after start gave up waiting for its worker (60 s): the worker never ran, nothing changed
-	if [ "$_pst" = created ] && [ "$_age" -ge 300 ]; then _pst=gone_unstarted; fi
+	# still 'created' (or 'staged') long after start gave up waiting for its worker (60 s): given up only when
+	# apply-rollback's abort says its worker never will apply it (it hadn't started, and now won't; or it ended before
+	# anything was committed). A worker that runs, however late, keeps the transaction pending, with both layouts'
+	# rules: its layout can still come up.
+	if [ "$_age" -ge 300 ]; then
+		case "$_pst" in created | staged) "$AR" abort "$_pid" >/dev/null 2>&1 && _pst=gone_unstarted ;; esac
+	fi
+	# apply-rollback doesn't know the id any more (its records are in tmpfs: a reboot), and no boot guard restored
+	# it (the guard's own record would say so): the guard was gone before the reboot, after a confirm or a rollback by
+	# apply-rollback's timer whose end ts.sh never saw. When the packages' files are still the ones it was admitted
+	# on, nothing of it runs. When they are its layout (the confirm saved it already, or the plan of it finds nothing
+	# to change), it was confirmed. Otherwise the files are neither (changed since): both layouts' rules stay, as
+	# after a rollback_failed
+	if [ -z "$_pst" ] && [ -f "$S/armed.sums" ] && ! ( cd /etc/config && sha256sum -c "$S/armed.sums" ) >/dev/null 2>&1; then
+		_pst=lost_live
+		if cmp -s "$S/armed.want" "$S/applied" 2>/dev/null; then
+			_pst=lost_saved
+		elif mkdir -p "$R" && [ "$(TS_PLAN_WANT="$S/armed.want" lua "$D/ts-plan.lua" plan "$S" "$R/lost.batch" \
+			"$R/lost.reload" 2>/dev/null | sed -n 's/^changes //p')" = 0 ]; then
+			_pst=lost_saved
+		fi
+		rm -f "$R/lost.batch" "$R/lost.reload"
+	fi
 	# the token lives in tmpfs: a service restart (the init script empties $R), a reboot or a package upgrade loses it,
 	# and the change can't be confirmed; it rolls back at its deadline
 	_tl=""
@@ -383,6 +409,15 @@ reconcile_pending() {
 		pending_drop
 		setlast "rollback_failed $_pid (${_tl}the isolation rules of both layouts stay: check the running state, then" \
 			"'$D/ts.sh recovered', or tear down)" ;;
+	lost_saved)
+		confirmed_tail "$_pid" "confirmed $_pid (apply-rollback's record of it is gone, a reboot; the files are its layout)" ;;
+	lost_live)
+		rbfail_keep "$_pid" || { log "apply: $_pid's layout could not be kept in $S/rbfail; kept pending"; return 0; }
+		_lp=$(sed 's/^[0-9a-f]*  //' "$S/armed.sums" | tr '\n' ' ')
+		pending_drop
+		setlast "rollback_failed $_pid (apply-rollback's record of it is gone, a reboot, and [${_lp% }] are neither the" \
+			"files it was admitted on nor its layout: changed since; the isolation rules of both layouts stay: '$D/ts.sh" \
+			"reload' brings the wanted layout up (or finds it running), then '$D/ts.sh recovered'; or tear down)" ;;
 	rolled_back* | refused_* | failed_batch | failed_guard | failed_arm | failed_backup | invalid | gone_unstarted | '')
 		eb_sync "$S/applied" || return 0
 		pending_drop
@@ -1044,8 +1079,20 @@ link)
 links)
 	links_sync; _rc=$?
 	# the EM_TS uplink rules come from ts_wifi_uplink / main.bsta, which an operator may change between applies (on a
-	# DJA0231 a new ts_wifi_uplink got its 802.1Q drops only at the next apply); with nothing pending, re-sync them too
-	if [ -f "$S/applied" ] && cmp -s "$S/want" "$S/applied"; then eb_sync || _rc=1; fi
+	# DJA0231 a new ts_wifi_uplink got its 802.1Q drops only at the next apply); with nothing pending, re-sync them too.
+	# Under the apply lock, as every other sync: unlocked, a 'recovered' in between saw its rules out and its record
+	# gone, and this sync then put the rules it had read before back
+	mkdir -p "$R"
+	# the lock only when there is something to re-sync (a pending change is synced by its apply); checked again under it
+	if [ -f "$S/applied" ] && cmp -s "$S/want" "$S/applied"; then
+		if lock_wait 30; then
+			if [ -f "$S/applied" ] && cmp -s "$S/want" "$S/applied"; then eb_sync || _rc=1; fi
+			lock_drop
+		else
+			echo "an apply is running: the isolation rules were not re-synced (the apply syncs them); try again"
+			_rc=1
+		fi
+	fi
 	cat "$R/links" 2>/dev/null
 	exit "$_rc"
 	;;

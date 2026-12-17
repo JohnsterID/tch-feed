@@ -484,6 +484,111 @@ def checks(name, e, limit=2.5):
     return c
 
 
+# The postinst over a previous handler's (before 2026.12.15-1) background endpoint retry: a subshell of the handler,
+# its command line holding the interface configuration, its files in /tmp/wireguard. wg0 has two peers: one working
+# (an IP literal endpoint), one whose name doesn't resolve yet. Returns the recording.
+POSTINST_DRIVER = r"""
+mkdir -p /tmp/run
+[ -n "$NOLINK" ] || { mkdir -p /sys/class/net/wg0; echo 11 > /sys/class/net/wg0/ifindex; : > /tmp/.link-wg0; }
+printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0
+mkdir -m 0700 /tmp/wireguard; echo "P1 peer.example:51820 25" > /tmp/wireguard/wg0.pending
+# MODE=empty: the previous retry had just resolved its last name (P1 set, nothing pending), and had yet to set the
+# interface up again for its host route
+[ "$MODE" = empty ] && { : > /tmp/wireguard/wg0.pending; printf '%s\n' "P1 203.0.113.5:51820 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0; }
+sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
+old=$!; echo $old > /tmp/wireguard/wg0.retry.pid
+# MODE=hup: the installer's terminal hangs up while opkg goes on (the whole process group gets SIGHUP)
+[ "$MODE" = hup ] && trap 'echo "--- the installer got SIGHUP" >> /tmp/rec.log' HUP
+sh /tmp/postinst > /tmp/postinst.out 2>&1; echo "--- postinst rc=$?" >> /tmp/rec.log
+[ "$MODE" = hup ] && { kill -HUP 0; sleep 1; }
+sed 's/^/  out: /' /tmp/postinst.out >> /tmp/rec.log
+sleep 1
+kill -0 $old 2>/dev/null && echo "--- legacy retry alive" >> /tmp/rec.log
+[ -e /tmp/wireguard ] && echo "--- /tmp/wireguard left" >> /tmp/rec.log
+echo "--- ifindex $(cat /sys/class/net/wg0/ifindex 2>/dev/null) link $([ -e /tmp/.link-wg0 ] && echo up || echo gone)" >> /tmp/rec.log
+p=$(cat /var/run/wireguard-netifd/wg0.retry.pid 2>/dev/null)
+if [ -n "$p" ] && [ -d /proc/$p ]; then
+	echo "--- new retry running: $(tr '\0' ' ' < /proc/$p/cmdline)" >> /tmp/rec.log
+	sed 's/^/  pending: /' /var/run/wireguard-netifd/wg0.pending >> /tmp/rec.log
+	echo "--- resolvable now" >> /tmp/rec.log
+	echo "peer.example 203.0.113.5" > /tmp/.resolve; kill -USR1 $p
+	n=0; while [ -d /proc/$p ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done
+	[ -d /proc/$p ] && echo "--- new retry still running" >> /tmp/rec.log
+fi
+sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log
+"""
+
+
+def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink=False, mode=""):
+    tmp, sysd, etc, netifd = (os.path.join(workdir, d) for d in ("tmp", "sys", "etc-config", "netifd"))
+    for d in (tmp, sysd, etc):
+        os.makedirs(d)
+    os.makedirs(os.path.join(sysd, "module", "wireguard"))
+    shutil.copytree(os.path.join(rootfs, "lib/netifd"), netifd, symlinks=True)
+    shutil.copy(handler, os.path.join(netifd, "proto", "wireguard.sh"))
+    os.chmod(os.path.join(netifd, "proto", "wireguard.sh"), 0o755)
+    shutil.copy(postinst, os.path.join(tmp, "postinst"))
+    with open(os.path.join(etc, "network"), "w") as f:
+        f.write(uci([LAN, wg0(addresses=["10.99.0.1/24"], nohostroute=nohostroute)]))
+    stubs = os.path.join(workdir, "stubs")
+    os.makedirs(stubs)
+    for n in ("ip", "kmodloader", "ubus"):
+        open(os.path.join(stubs, n), "w").write(STUBS[n])
+        os.chmod(os.path.join(stubs, n), 0o755)
+    p = subprocess.run(["bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--die-with-parent", "--new-session",
+                        "--ro-bind", rootfs, "/", "--proc", "/proc", "--dev", "/dev",
+                        "--ro-bind", usrbin, "/usr/bin", "--ro-bind", netifd, "/lib/netifd",
+                        "--bind", etc, "/etc/config", "--bind", tmp, "/tmp", "--bind", sysd, "/sys",
+                        "--ro-bind", os.path.join(stubs, "ip"), "/usr/libexec/ip-full",
+                        "--ro-bind", os.path.join(stubs, "ubus"), "/bin/ubus",
+                        "--ro-bind", os.path.join(stubs, "kmodloader"), "/sbin/kmodloader",
+                        "--chdir", "/lib/netifd/proto", "--clearenv",
+                        "--setenv", "PATH", "/usr/sbin:/usr/bin:/sbin:/bin", "--setenv", "NOLINK", "1" if nolink else "",
+                        "--setenv", "MODE", mode, "--", "/bin/sh", "-c", POSTINST_DRIVER],
+                       capture_output=True, text=True, timeout=180)
+    log = os.path.join(tmp, "rec.log")
+    return open(log).read().splitlines() if os.path.exists(log) else ["(no recording) " + p.stderr]
+
+
+def postinst_checks(nohostroute, rec, mode=""):
+    before, _, after = "\n".join(rec).partition("--- resolvable now")
+    cyc = lambda t: "network.interface down" in t or "network.interface up" in t
+    if mode == "empty":
+        c = [("postinst rc 0", "--- postinst rc=0" in rec),
+             ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
+             ("nothing pending: no retry is started", not any(l.startswith("--- new retry running") for l in rec))]
+        if nohostroute == "1":
+            c.append(("nohostroute 1, nothing pending: the tunnel is left up (nothing left to do)",
+                      not cyc(before) and "--- ifindex 11 link up" in rec))
+        else:
+            c.append(("nohostroute 0, nothing pending: one down/up for the host route of the name the previous retry "
+                      "had just resolved", before.count("network.interface down") == 1
+                      and before.count("network.interface up") == 1))
+        return c
+    if nohostroute == "nolink":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
+                ("no link to hand the peers to: the interface is set up again at once (down, up)",
+                 before.count("network.interface down") == 1 and before.count("network.interface up") == 1
+                 and not any(l.startswith("--- new retry running") for l in rec))]
+    c = [("postinst rc 0", "--- postinst rc=0" in rec),
+         ("the previous handler's retry (its command line holds the key) is stopped", "--- legacy retry alive" not in rec),
+         ("/tmp/wireguard is gone", "--- /tmp/wireguard left" not in rec),
+         ("the tunnel is not taken down and up by the upgrade (the working peer keeps its link)",
+          not cyc(before) and "--- ifindex 11 link up" in rec),
+         ("this handler's retry carries on with the pending peer, its command line without the configuration",
+          any(l.startswith("--- new retry running: ") and "wireguard-endpoint-retry wg0 11 %s " % nohostroute in l
+              and "private_key" not in l for l in rec) and "  pending: P1 peer.example:51820 25" in rec),
+         ("once the name resolves, the endpoint is set in place", "  wgstate: P1 203.0.113.5:51820 25" in rec
+          and "  wgstate: P2 198.51.100.7:51820 -" in rec and "--- new retry still running" not in rec)]
+    if nohostroute == "1":
+        c.append(("nohostroute 1: still no down/up after the name resolved (as the previous handler's retry)", not cyc(after)))
+    else:
+        c.append(("nohostroute 0: one down/up after the name resolved, for the endpoint's host route (as before)",
+                  after.count("network.interface down") == 1 and after.count("network.interface up") == 1))
+    return c
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--rootfs", required=True)
@@ -492,6 +597,7 @@ def main():
     a.add_argument("--out", required=True)
     a.add_argument("--only")
     a.add_argument("--hook", help="the iface hotplug hook (default: next to the handler in the package root)")
+    a.add_argument("--postinst", help="the package's postinst (default: the package next to the handler's root)")
     o = a.parse_args()
     global HOOK
     HOOK = o.hook or os.path.join(os.path.dirname(os.path.realpath(o.handler)), "../../../etc/hotplug.d/iface/90-wireguard-endpoints")
@@ -528,6 +634,18 @@ def main():
             report += ["  " + l for l in diff]
         results[name] = entry
         report.append("")
+    postinst = o.postinst or os.path.join(os.path.dirname(os.path.realpath(o.handler)), "../../../../postinst")
+    pi = {}
+    for key in ("1", "0", "nolink", "1-hup", "empty-1", "empty-0"):
+        name = ("postinst-legacy-" + key) if key.startswith("empty") else ("postinst-legacy-retry-nohostroute-" + key)
+        if o.only and name != o.only:
+            continue
+        nhr = key.rsplit("-", 1)[-1] if key.startswith("empty") else key.split("-")[0]
+        mode = "empty" if key.startswith("empty") else ("hup" if key.endswith("hup") else "")
+        pi[key] = (nhr, mode, run_postinst(rootfs, o.handler, postinst, usrbin, "1" if nhr == "nolink" else nhr,
+                                           os.path.join(work, name), nolink=nhr == "nolink", mode=mode))
+        report.append(f"# {name}")
+        report += ["  " + l for l in pi[key][2]] + [""]
     json.dump(results, open(os.path.join(o.out, "results.json"), "w"), indent=1)
     open(os.path.join(o.out, "report.txt"), "w").write("\n".join(report) + "\n")
     shutil.rmtree(work)
@@ -540,6 +658,12 @@ def main():
               + (f" upstream_identical={e['identical_to_upstream']} (upstream rc={e['upstream']['setup']['handler_rc']}"
                  f" {e['upstream']['setup']['elapsed']:.2f} s)" if "identical_to_upstream" in e else ""))
         for desc, good in checks(n, e, limit):
+            total += 1
+            fails += not good
+            print(f"  {'ok  ' if good else 'FAIL'} {desc}")
+    for key, (nhr, mode, rec) in pi.items():
+        print(("postinst-legacy-" + key) if mode == "empty" else ("postinst-legacy-retry-nohostroute-" + key))
+        for desc, good in postinst_checks(nhr, rec, mode):
             total += 1
             fails += not good
             print(f"  {'ok  ' if good else 'FAIL'} {desc}")
