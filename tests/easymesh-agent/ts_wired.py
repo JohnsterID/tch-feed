@@ -130,13 +130,14 @@ case $op in
 -L) [ -f $f ] || exit 255; cat $f ;;
 -A) [ -f $f ] || exit 255; [ -f /tmp/w/eb-fail ] && exit 255; echo "$*" >> $f ;;
 -I) [ -f $f ] || exit 255; case "$1" in [0-9]*) shift ;; esac; { echo "$*"; cat $f; } > $f.n; mv $f.n $f ;;
--D) [ -f $f ] || exit 255; n=$(grep -n -x -F -- "$*" $f | head -1 | cut -d: -f1); [ -n "$n" ] || exit 255; sed -i "${n}d" $f ;;
+-D) [ -f $f ] || exit 255; [ -f /tmp/w/eb-del-fail ] && exit 255; n=$(grep -n -x -F -- "$*" $f | head -1 | cut -d: -f1); [ -n "$n" ] || exit 255; sed -i "${n}d" $f ;;
 esac
 exit 0
 """
-# Flow Cache control: every call in /tmp/w/fc.log
+# Flow Cache control: every call in /tmp/w/fc.log; with /tmp/w/fc-fail every flush fails
 FAKE_FCCTL = r"""#!/bin/sh
 echo "$*" >> /tmp/w/fc.log
+[ -f /tmp/w/fc-fail ] && exit 1
 exit 0
 """
 # iptables/ip6tables recorder: user chains of the filter table in /tmp/w/ipt.<name> as `-N <chain>` lines (seeded
@@ -193,10 +194,14 @@ status) [ -f /tmp/w/ar-slow ] && sleep 6
 		cp /tmp/w/eb/EM_TS $A/$2/eb.at-fail 2>/dev/null
 		for p in $(cat $A/$2/pkgs); do cp $A/$2/$p.bak /etc/config/$p; done
 		while read -r l; do case "$l" in sleep*) ;; *) sh -c "$l" ;; esac; done < $A/$2/reload
-		echo rolled_back > $A/$2/state; rm -f "/tmp/w/ar/$2/then"
+		# /tmp/w/ar-rbfail: a reload line of the timer's rollback failed
+		if [ -f /tmp/w/ar-rbfail ]; then echo rollback_failed > $A/$2/state; else echo rolled_back > $A/$2/state; fi
+		rm -f "/tmp/w/ar/$2/then"
 	elif [ -f $A/$2/then ]; then mv $A/$2/then $A/$2/state; fi ;;
 cancel) [ "$3" = "tok-$2" ] || exit 2; [ -f /tmp/w/ar-cancel-fail ] && { echo "state=$(cat $A/$2/state)"; exit 4; }
-	echo confirmed > $A/$2/state; echo "cancel" >> $A/calls; echo "state=confirmed" ;;
+	echo confirmed > $A/$2/state; echo "cancel" >> $A/calls; echo "state=confirmed"
+	# /tmp/w/ar-cancel-hook: run once after the confirm, before the caller goes on (a restart and another transaction)
+	if [ -f /tmp/w/ar-cancel-hook ]; then mv /tmp/w/ar-cancel-hook /tmp/w/ar-cancel-hook.run; sh /tmp/w/ar-cancel-hook.run >/dev/null 2>&1; fi ;;
 _finish)	# completes a rollback-now made while /tmp/w/ar-async existed
 	for p in $(cat $A/$2/pkgs); do cp $A/$2/$p.bak /etc/config/$p; done
 	echo rolled_back > $A/$2/state ;;
@@ -889,9 +894,10 @@ network.ts_20.force_link='1'"""
     rep.check("ts: apply-rollback's status failing (not an unknown id): the transaction stays pending with both rule sets",
               "pending=ts-" in o and any(l.startswith("-i wl0_1 ") for l in eb("err")) and "state=confirmed" in o,
               o + "\nerr %s" % eb("err"))
-    # E: the wanted layout changes between ts.sh's copy and the planner: the batch comes from the copy too
+    # E: the wanted layout changes between ts.sh's copy and the planner: the batch comes from the copy too (a reload
+    # starts the apply: a request that changes nothing in the wanted layout schedules none)
     fresh()
-    rc, o = sh(SETUP + "touch /tmp/w/race; " + M + "isolate_ap add 1 20 5 wl1_1; ls /tmp/w/race 2>&1; "
+    rc, o = sh(SETUP + "touch /tmp/w/race; " + M + "reload; ls /tmp/w/race 2>&1; "
                "echo net=$(uci -q get wireless.wl0_1.network); cp /tmp/w/eb/EM_TS /tmp/w/eb.after; " + TS + "teardown")
     rep.check("ts: the planner reads the layout ts.sh copied: no BSS moved into a VID without its rules",
               "No such file" in o and ("net=ts_20" not in o or any(l.startswith("-i wl0_1 ") for l in eb("after"))),
@@ -974,19 +980,30 @@ network.ts_20.force_link='1'"""
         # (/tmp/w/td-race.sh), once
         "mkdir": '#!/bin/sh\nif [ -f /tmp/w/td-race ] && [ "$1" = -p ] && [ "$2" = /etc/easymesh-agent/ts ]; then '
                  'rm -f /tmp/w/td-race; sh /tmp/w/td-race.sh >/dev/null 2>&1; fi\nexec /bin/mkdir "$@"\n',
-        # a writer's mv of the wanted layout: start another writer (/tmp/w/mv-race.sh) and give it 3 s first, once
+        # a writer's mv of the wanted layout: start another writer (/tmp/w/mv-race.sh) and give it 3 s first, once (an
+        # independent process, as map-agent's call is: not holding the first writer's lock descriptor, fd 9)
+        # or (/tmp/w/mv-stall) stall it for 15 s, past a waiting writer's patience, once
         "mv": '#!/bin/sh\nif [ -f /tmp/w/mv-race ] && [ "$2" = /etc/easymesh-agent/ts/want ]; then rm -f /tmp/w/mv-race; '
-              '( sh /tmp/w/mv-race.sh >/dev/null 2>&1 & ); sleep 3; fi\nexec /bin/mv "$@"\n',
+              '( sh /tmp/w/mv-race.sh >/dev/null 2>&1 9>&- & ); sleep 3; fi\n'
+              'if [ -f /tmp/w/mv-stall ] && [ "$2" = /etc/easymesh-agent/ts/want ]; then rm -f /tmp/w/mv-stall; sleep 15; fi\n'
+              'exec /bin/mv "$@"\n',
         # a failed copy of the wanted layout or of the confirmed layout's record
         "cp": '#!/bin/sh\nfor a; do l=$a; done\ncase "$l" in\n*/ts/next.want) [ -f /tmp/w/cp-fail-next ] && exit 1 ;;\n'
-              '*/ts/applied | */ts/applied.tmp) [ -f /tmp/w/cp-fail-applied ] && exit 1 ;;\nesac\nexec /bin/cp "$@"\n',
+              '*/ts/applied | */ts/applied.tmp) [ -f /tmp/w/cp-fail-applied ] && exit 1 ;;\n'
+              '*/ts/foreign | */ts/foreign.tmp) [ -f /tmp/w/cp-fail-foreign ] && exit 1 ;;\nesac\nexec /bin/cp "$@"\n',
+        # the detached applier's launch fails (fork, memory)
+        "start-stop-daemon": '#!/bin/sh\n[ -f /tmp/w/ssd-fail ] && exit 1\nexec /sbin/start-stop-daemon "$@"\n',
+        # the wanted layout's lock: the Nth call (/tmp/w/flock-fail-at) fails as a 30 s wait would
+        "flock": '#!/bin/sh\nif [ -f /tmp/w/flock-fail-at ]; then n=$(( $(cat /tmp/w/flock-n 2>/dev/null || echo 0) + 1 )); '
+                 'echo $n > /tmp/w/flock-n; [ "$n" = "$(cat /tmp/w/flock-fail-at)" ] && exit 1; fi\nexec /usr/bin/flock "$@"\n',
     }
 
     def fresh3():
         fresh()
         shutil.rmtree(p.path("var/run/easymesh-agent"), ignore_errors=True)
         for n in ("ar-start-hook", "ar-rbfail", "gen-race", "gen-race.sh", "td-race", "td-race.sh", "cp-fail-next",
-                  "cp-fail-applied", "mv-race", "mv-race.sh", "ar-failbackup"):
+                  "cp-fail-applied", "mv-race", "mv-race.sh", "ar-failbackup", "mv-stall", "cp-fail-foreign", "ssd-fail",
+                  "ar-cancel-hook", "ar-cancel-hook.run", "eb-del-fail", "fc-fail", "ar-fail", "flock-fail-at", "flock-n"):
             if os.path.exists(w(n)):
                 os.remove(w(n))
         for n, t in SHIMS.items():
@@ -1051,9 +1068,10 @@ network.ts_20.force_link='1'"""
     fresh3()
     rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); touch /tmp/w/ar-rbfail; "
                "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; rm /tmp/w/ar-rbfail; " + TS + "status >/dev/null; " + AUTO
-               + TS + "teardown; ls /etc/easymesh-agent/ts 2>&1; cat /tmp/w/eb/EM_TS 2>&1")
-    rep.check("ts: a teardown clears a rollback_failed layout's rules with the rest", "No such file" in o
-              and "-i wl0_1" not in o, o + rd("log")[-1200:])
+               + TS + "teardown; echo trc=$?; [ -e /etc/easymesh-agent/ts ] && echo STATE-LEFT; "
+               "[ -e /tmp/w/eb/EM_TS ] && echo CHAIN-LEFT; grep -q -- '-j EM_TS' /tmp/w/eb/FORWARD && echo JUMP-LEFT")
+    rep.check("ts: a teardown clears a rollback_failed layout's rules with the rest (teardown rc 0, no state, no chain, "
+              "no jump)", "trc=0" in o and "LEFT" not in o, o + rd("log")[-1200:])
     # R6 (ts.sh:403): apply-rollback confirmed, but the layout record can't be saved: not reported as a success
     fresh3()
     rc, o = sh(SETUP + "touch /tmp/w/cp-fail-applied; " + TS + "isolate_ap add 1 20 2 wl0_1; echo rc=$?; rm /tmp/w/cp-fail-applied; "
@@ -1118,6 +1136,99 @@ network.ts_20.force_link='1'"""
     rep.check("ts: a start that ended failed_backup is not pending; the applied layout's rules alone, the next apply runs",
               "pending=" not in o and "state=failed_backup" in o and eb("p1") == eb("before")
               and o.rstrip().splitlines()[-1].startswith("confirmed"), o + "\np1 %s\n" % eb("p1") + rd("log")[-1200:])
+    # --- review round 4 (each case reproduced on the code before the fix)
+    # Q1 (ts.sh:107): a writer of the wanted layout stalls (15 s) holding its lock; another writer meanwhile must not
+    # take the lock over and then lose its edit to the stalled writer's older copy
+    fresh3()
+    rc, o = sh(SETUP + "touch /tmp/w/mv-stall; " + TS + "isolate_ap add 1 20 2 wl0_1 >/dev/null 2>&1 & a=$!; sleep 3; "
+               + TS + "create 30; echo crc=$?; wait $a; ls /tmp/w/mv-stall 2>&1; cat /etc/easymesh-agent/ts/want", timeout=200)
+    rep.check("ts: a writer of the wanted layout that stalls holding its lock: the other writer's edit is not lost "
+              "(it waits, or it fails and says so)",
+              "No such file" in o and "iso wl0_1" in o and ("vid 30" in o or "crc=0" not in o),
+              o + rd("log")[-1200:])
+    # Q2 (ts.sh:266): a confirm by hand is cut short by a service restart after apply-rollback confirmed; status
+    # finishes the transaction and a newer one is admitted before the confirm goes on: the newer one keeps its record
+    fresh3()
+    open(w("cancel-hook.sh"), "w").write("rm -rf /var/run/easymesh-agent; " + TS + "status >/dev/null; " + M + "create 30; "
+                                         + M + "keep 1 20 30; " + M + "reload\n")
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); echo i1=$i; "
+               "cp /tmp/w/cancel-hook.sh /tmp/w/ar-cancel-hook; " + TS + "confirm; ls /tmp/w/ar-cancel-hook.run; "
+               "echo i2=$(cat /etc/easymesh-agent/ts/armed.id 2>&1); echo applied30=$(grep -c '^vid 30' /etc/easymesh-agent/ts/applied); "
+               "cat /etc/easymesh-agent/ts/last")
+    i1 = re.search(r"^i1=(\S+)", o, re.M)
+    i2 = re.search(r"^i2=(ts-\S+)", o, re.M)
+    rep.check("ts: a confirm resumed after a restart and a newer admission finalizes only its own transaction (the "
+              "newer one stays pending, its layout not taken as applied)",
+              "ar-cancel-hook.run" in o and bool(i1 and i2) and i1.group(1) != i2.group(1) and "applied30=0" in o,
+              o + rd("log")[-1500:])
+    # Q3 (ts.sh:274): the confirmed transaction's held options can't be saved: not counted as finished; the next
+    # check saves them, and the next plan isn't refused over the old record
+    fresh3()
+    rc, o = sh(SETUP + "touch /tmp/w/cp-fail-foreign; " + M + "isolate_ap add 1 1 5 wl1_1; rm /tmp/w/cp-fail-foreign; "
+               "echo net=$(uci -q get wireless.wl1_1.network); cat /etc/easymesh-agent/ts/last; " + TS + "status >/dev/null; "
+               + TS + "plan; echo prc=$?")
+    rep.check("ts: a confirm whose held options can't be saved stays pending; the next check saves them (no refusal "
+              "over a stale record)",
+              "net=Guest1_5GHz" in o and "prc=0" in o and "changed outside TS" not in o, o + rd("log")[-1500:])
+    # Q4 (ts.sh:289): the applier for a deferred change can't be launched, then the service restarts: the deferred
+    # change is still applied at the next check
+    fresh3()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; " + M + "create 30; " + M + "keep 1 20 30; " + M + "reload; "
+               "ls /etc/easymesh-agent/ts/deferred; touch /tmp/w/ssd-fail; EASYMESH_TS_SYNC=0 " + TS + "confirm; rm /tmp/w/ssd-fail; "
+               "rm -rf /var/run/easymesh-agent; " + AUTO + TS + "status >/dev/null; "
+               "echo applied30=$(grep -c '^vid 30' /etc/easymesh-agent/ts/applied)")
+    rep.check("ts: a deferred change whose applier couldn't be launched survives a restart and is applied at the next check",
+              "/etc/easymesh-agent/ts/deferred" in o and "applied30=1" in o, o + rd("log")[-1500:])
+    # Q5 (ts.sh:443, 455): the check after reload fails, or the route check, and the rollback's reload fails: 'last'
+    # keeps rollback_failed
+    fresh3()
+    rc, o = sh(SETUP + "uci set easymesh_agent.main.al_bridge=br-x; uci commit easymesh_agent; touch /tmp/w/ar-rbfail; "
+               + M + "isolate_ap add 1 20 2 wl0_1; rm /tmp/w/ar-rbfail; uci delete easymesh_agent.main.al_bridge; "
+               "uci commit easymesh_agent; echo \"last=$(cat /etc/easymesh-agent/ts/last)\"; " + TS + "status | grep '^rollback_failed='")
+    rep.check("ts: the check after reload fails and the rollback's reload fails: 'last' says rollback_failed",
+              re.search(r"^last=rollback_failed ts-", o, re.M) and "rollback_failed=ts-" in o, o + rd("log")[-1500:])
+    fresh3()
+    rc, o = sh(SETUP + "touch /tmp/w/ar-fail /tmp/w/ar-rbfail; " + M + "isolate_ap add 1 20 2 wl0_1; rm /tmp/w/ar-fail /tmp/w/ar-rbfail; "
+               "echo \"last=$(cat /etc/easymesh-agent/ts/last)\"; " + TS + "status | grep '^rollback_failed='")
+    rep.check("ts: a failed route check whose rollback reload fails: 'last' says rollback_failed",
+              re.search(r"^last=rollback_failed ts-", o, re.M) and "rollback_failed=ts-" in o, o + rd("log")[-1500:])
+    # Q6 (ts.sh:1069): 'recovered' whose rule removal ebtables refuses keeps the record, and a second one finishes it
+    fresh3()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); touch /tmp/w/ar-rbfail; "
+               "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; rm /tmp/w/ar-rbfail; " + TS + "status >/dev/null; " + AUTO
+               + "touch /tmp/w/eb-del-fail; " + TS + "recovered; echo rc1=$?; rm /tmp/w/eb-del-fail; "
+               "ls -d /etc/easymesh-agent/ts/rbfail; " + TS + "recovered; echo rc2=$?; cp /tmp/w/eb/EM_TS /tmp/w/eb.q6")
+    rep.check("ts: 'recovered' whose rule removal fails exits 1 and keeps the rollback_failed record; a second "
+              "'recovered' removes the rules",
+              "rc1=1" in o and "/etc/easymesh-agent/ts/rbfail" in o and "rc2=0" in o and not WL0("q6")
+              and eb("q6") == eb("before") and eb("before"), o + "\nq6 %s\n" % eb("q6") + rd("log")[-1500:])
+    # Q7 (architecture): a Flow Cache flush that fails is tried again at the next sync (the rules alone don't stop a
+    # flow learned before them)
+    fresh3()
+    rc, o = sh(SETUP + "touch /tmp/w/fc-fail; " + M + "isolate_ap add 1 20 2 wl0_1; rm /tmp/w/fc-fail; : > /tmp/w/fc.log; "
+               + TS + "links >/dev/null; cat /tmp/w/fc.log; : > /tmp/w/fc.log; " + TS + "links >/dev/null; echo ---; cat /tmp/w/fc.log")
+    first, _, second = o.partition("---")
+    rep.check("ts: a Flow Cache flush that failed is tried again at the next sync (and only until it succeeds)",
+              "fcctl: flush --if eth3.20 failed" in rd("log") and "flush --if eth3.20" in first and "flush" not in second,
+              o + rd("log")[-1500:])
+    # review of the fix: 'recovered' isn't held up by another rule's failure (an applied rule ebtables refuses to add
+    # again after the chain lost it): the failed layout's own rules are gone, so it is done
+    fresh3()
+    rc, o = sh(SETUP + MAN + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); touch /tmp/w/ar-rbfail; "
+               "/tmp/w/bin/fake-ar rollback-now $i >/dev/null; rm /tmp/w/ar-rbfail; " + TS + "status >/dev/null; " + AUTO
+               + "/tmp/w/bin/ebtables -t filter -D EM_TS -i wl1_1 -o eth3.20 -j DROP; touch /tmp/w/eb-fail; " + TS + "recovered; "
+               "echo rc=$?; rm /tmp/w/eb-fail; ls -d /etc/easymesh-agent/ts/rbfail 2>&1; cp /tmp/w/eb/EM_TS /tmp/w/eb.q6b")
+    rep.check("ts: 'recovered' is done once the failed layout's own rules are out, whatever else ebtables refused",
+              "rc=0" in o and "rbfail: No such file" in o and not WL0("q6b") and "rule refused" in rd("log"),
+              o + "\nq6b %s\n" % eb("q6b") + rd("log")[-1500:])
+    # review of the fix: keep removes a VID, then its edit of the isolation entries fails: the removal is still
+    # applied (a retry of the same keep finds nothing to remove)
+    fresh3()
+    rc, o = sh(SETUP + M + "create 30; " + M + "keep 1 20 30; " + M + "isolate_ap add 1 30 2 wl0_1; echo b30=$(grep -c '^vid 30' "
+               "/etc/easymesh-agent/ts/applied); rm -f /tmp/w/flock-n; echo 2 > /tmp/w/flock-fail-at; " + M + "keep 1 20; echo krc=$?; "
+               "rm -f /tmp/w/flock-fail-at; echo n=$(cat /tmp/w/flock-n); echo a30=$(grep -c '^vid 30' /etc/easymesh-agent/ts/applied)")
+    rep.check("ts: a keep whose second edit fails still applies the VID it removed (and returns 1)",
+              "b30=1" in o and "n=2" in o and "a30=0" in o and "removed [30] in part" in rd("log"), o + rd("log")[-1500:])
     for n in SHIMS:
         os.remove(w("bin/" + n))
     fresh3()

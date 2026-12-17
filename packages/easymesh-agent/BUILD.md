@@ -28,13 +28,19 @@ only the confirm token: the rules stay, and later changes, including one that wa
 done. A rollback whose reload or file restore fails ends `rollback_failed`; its layout's rules then stay, and TS
 stays, until `ts.sh recovered` (after checking the running state) or a teardown. The planner works from the same copy
 of the wanted layout as the isolation rules, and a copy that fails refuses the apply. A `keep none` that waited for a
-pending change is applied after it. A confirm whose layout can't be saved returns failure and is finished by the
-next check. A teardown holds the apply lock until its rules are removed, and writers of the wanted layout take turns. The isolation chain's policy is RETURN, so frames it does not drop meet the FORWARD rules after
+pending change is applied after it. A confirm whose layout or held options can't be saved returns failure and is
+finished by the next check, and a confirm cut short by a service restart finishes only its own change, never one
+admitted since. A change that waited is still applied when the applier for it can't be started at once. `last`
+keeps a `rollback_failed` result, and a `recovered` whose rule removal ebtables refuses keeps the record, so it can be
+run again. A teardown holds the apply lock until its rules are removed. Writers of the wanted layout take turns under
+`flock`; one that can't get the lock in 30 s fails and says so (a lock is never taken over), and a BSS is put into a
+VID together with its isolation entry, in one edit. The isolation chain's policy is RETURN, so frames it does not drop meet the FORWARD rules after
 its jump (a new ebtables chain's policy is ACCEPT). It changes by difference, new rules first, and records the rules
 it holds, so a rule ebtables refuses leaves the others in place; without the record (after a service restart) the
 rules go in again before the listed ones are deleted (a listed rule ebtables refuses to add again keeps its copy),
 and the chain is never flushed. Putting back a lost jump to it
-flushes the Flow Cache flows of every interface it names.
+flushes the Flow Cache flows of every interface it names, and a flush that fails is tried again at every later sync
+until it succeeds.
 
 ## Build
 

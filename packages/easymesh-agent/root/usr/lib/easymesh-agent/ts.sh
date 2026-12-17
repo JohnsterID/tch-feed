@@ -100,22 +100,22 @@ want_put() {
 	# name made one writer's mv fail (its change lost)
 	mkdir -p "$S" || return 1
 	# one writer at a time: each one reads want and puts its edit in place, so without the lock the later mv drops
-	# the other's edit. The edit takes milliseconds; a lock older than 10 s belongs to a writer that died
-	_wl=0
-	while ! mkdir "$S/want.lock" 2>/dev/null; do
-		_wl=$((_wl + 1))
-		if [ "$_wl" -ge 10 ]; then log "want: $S/want.lock held for 10 s; taken over"; break; fi
-		sleep 1
-	done
-	_wt="$S/want.tmp.$$"
-	_wrc=1
-	if : >"$_wt" && { [ ! -f "$S/want" ] || sed "$1" "$S/want" >"$_wt"; } &&
-		{ [ -z "${2:-}" ] || printf '%s\n' "$2" >>"$_wt"; } && mv "$_wt" "$S/want"; then
-		_wrc=0
-	fi
-	rm -f "$_wt"
-	rmdir "$S/want.lock" 2>/dev/null
-	return "$_wrc"
+	# the other's edit. flock (in every 20.3.c image): the kernel lets the lock go when its holder exits, so a lock is
+	# never taken over; taking over one held 10 s let the stalled holder's later mv drop the other writer's edit. A
+	# writer that waits 30 s fails and says so. The lock file is beside the state directory, not in it: finish
+	# removes the directory, and a lock file removed while a writer waits on it lets the next writer lock a new one
+	# (the package's postrm removes it).
+	(
+		flock -w 30 9 || { _fr=$?; log "want: no lock on $S.want.flock (flock rc $_fr; 1: held for 30 s); '$cmd' not recorded"; exit 1; }
+		_wt="$S/want.tmp.$$"
+		_wrc=1
+		if : >"$_wt" && { [ ! -f "$S/want" ] || sed "$1" "$S/want" >"$_wt"; } &&
+			{ [ -z "${2:-}" ] || printf '%s\n' "$2" >>"$_wt"; } && mv "$_wt" "$S/want"; then
+			_wrc=0
+		fi
+		rm -f "$_wt"
+		exit "$_wrc"
+	) 9>>"$S.want.flock"
 }
 
 snapshot() {
@@ -258,20 +258,41 @@ rbfail_keep() {
 	mkdir -p "$S/rbfail" && cp "$S/armed.want" "$S/rbfail/$1.want"
 }
 
-# confirmed_tail ID LAST: transaction confirmed: its layout becomes the applied one (saved before the record goes; a
-# failed save keeps the record, and the next reconcile tries again), LAST is recorded (before finish, which may remove
-# the state directory), its held options are published, its rules alone
+# rbfail_last ID CONTEXT: after a failed transaction ID was reconciled: true when its rollback failed, and 'last' (the
+# rollback_failed record reconcile_pending wrote) gets CONTEXT added instead of being replaced
+rbfail_last() {
+	[ -f "$S/rbfail/$1.want" ] || return 1
+	setlast "$(cat "$S/last" 2>/dev/null) [$2]"
+}
+
+# confirmed_tail ID LAST: transaction confirmed: its layout and its held options become the applied ones (each saved
+# before the record goes; a failed save keeps the record, and the next reconcile tries again), LAST is recorded
+# (before finish, which may remove the state directory), its rules alone
 confirmed_tail() {
 	# another process finished it already (after a restart emptied $R, the apply lock included, two can get here)
 	[ -f "$S/armed.id" ] || [ -f "$S/armed.want" ] || { [ -f "$R/pending" ] && [ -f "$R/pending.want" ]; } || return 0
+	# ... and a newer transaction may have been admitted since (or is being admitted: admit writes armed.id last):
+	# a record that isn't this id's is not this one's to finish
+	_cid=$(armed_id)
+	if [ "$_cid" != "$1" ]; then
+		log "apply: $1 was finished already; the record there now (${_cid:-being written}) is left alone"
+		return 0
+	fi
 	_cw="$S/armed.want"
 	[ -f "$_cw" ] || _cw="$R/pending.want"   # an older version's record
 	if ! { cp "$_cw" "$S/applied.tmp" && mv "$S/applied.tmp" "$S/applied"; }; then
 		log "apply: $1 is confirmed, but its layout could not be saved; kept pending for the next check"
 		return 1
 	fi
+	# the held options: an old record of them refuses the next plan ('changed outside TS') until a teardown
+	_cf="$S/armed.foreign"
+	[ -f "$_cf" ] || _cf="$R/foreign"   # an older version's record
+	if [ -f "$_cf" ] && ! { cp "$_cf" "$S/foreign.tmp" && mv "$S/foreign.tmp" "$S/foreign"; }; then
+		rm -f "$S/foreign.tmp"
+		log "apply: $1 is confirmed, but its held options could not be saved; kept pending for the next check"
+		return 1
+	fi
 	setlast "$2"
-	if [ -f "$S/armed.foreign" ]; then cp "$S/armed.foreign" "$S/foreign"; else cp "$R/foreign" "$S/foreign" 2>/dev/null; fi
 	pending_drop
 	rm -f "$R/pending.want"
 	eb_sync
@@ -283,10 +304,10 @@ confirmed_tail() {
 }
 
 # run_deferred: changes that came in while a transaction was pending are applied once it is settled ($S/deferred: a
-# restart doesn't lose them)
+# restart doesn't lose them). The marker goes when an applier claims it (apply_once), not here: a launch that fails
+# leaves it for the next check.
 run_deferred() {
 	[ -f "$S/deferred" ] && ! armed || return 0
-	rm -f "$S/deferred"
 	schedule
 }
 
@@ -443,7 +464,7 @@ apply_once() {
 			if armed; then
 				settle_later 15
 				setlast "failed $_id state=$_st (rolling back; the isolation rules of both layouts until it is done)"
-			else
+			elif ! rbfail_last "$_id" "after state=$_st"; then
 				setlast "failed $_id state=$_st"
 			fi
 			return 1
@@ -455,7 +476,7 @@ apply_once() {
 			if armed; then
 				settle_later 15
 				setlast "failed $_id check after reload; rolling back (the isolation rules of both layouts until it is done)"
-			else
+			elif ! rbfail_last "$_id" "after a failed check after reload"; then
 				setlast "failed $_id check after reload; rolled back"
 			fi
 			return 1
@@ -476,7 +497,7 @@ apply_once() {
 		fi
 		if ! confirmed_tail "$_id" "confirmed $_id"; then
 			settle_later 15
-			setlast "failed $_id confirmed by apply-rollback, but its layout could not be saved in $S; kept pending" \
+			setlast "failed $_id confirmed by apply-rollback, but its layout or held options could not be saved in $S; kept pending" \
 				"(status or the next check finishes it)"
 			return 1
 		fi
@@ -544,7 +565,7 @@ finish() {
 			"'$D/ts.sh recovered' or a teardown"
 		return 0
 	fi
-	[ -d "$S/pre" ] || { rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred"; rmdir "$S" 2>/dev/null; return 0; }
+	[ -d "$S/pre" ] || { rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred"; rmdir "$S/want.lock" "$S" 2>/dev/null; return 0; }
 	_kept=""
 	for _p in $PKGS_ALL; do
 		cmp -s "/etc/config/$_p" "$S/pre/$_p" && continue
@@ -559,7 +580,8 @@ finish() {
 	else
 		log "finish: TS removed; network firewall dhcp wireless are the pre-TS files again"
 	fi
-	rm -rf "${S:?}/pre" && rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred" && rmdir "$S" 2>/dev/null
+	rm -rf "${S:?}/pre" && rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred" &&
+		rmdir "$S/want.lock" "$S" 2>/dev/null
 	return 0
 }
 
@@ -605,7 +627,8 @@ eb_sync() {
 		set -- "$S/applied"
 		armed && [ -f "$S/armed.want" ] && set -- "$S/applied" "$S/armed.want"
 	fi
-	for _lf in "$S"/rbfail/*.want; do [ -e "$_lf" ] && set -- "$@" "$_lf"; done
+	# ('recovered' leaves them out while their record stays until ebtables took them out)
+	[ "${_skiprb:-0}" = 1 ] || for _lf in "$S"/rbfail/*.want; do [ -e "$_lf" ] && set -- "$@" "$_lf"; done
 	_all=""
 	for _lf in "$@"; do _all="$_all
 $(eb_rules "$_lf")"; done
@@ -702,20 +725,26 @@ EOF
 	[ "$_ok" = 1 ] || _of=" of $(printf '%s\n' "$_rules" | grep -c .)"
 	log "ebtables: $CHAIN holds $(grep -c . "$R/eb.rules") isolation rule(s)$_of"
 	# Flow Cache flows learned before a rule bypass the bridge netfilter for as long as they stay busy (DJA0231,
-	# 26 Oct 2026: a TCP stream ran on for 30 s with no rule hit, and stopped at once after a per-interface flush)
+	# 26 Oct 2026: a TCP stream ran on for 30 s with no rule hit, and stopped at once after a per-interface flush).
+	# A flush that fails is tried again at every sync until it succeeds ($R/fc.retry): a later sync may add no rule
+	# on that netdev, and the rules alone don't stop a flow learned before them.
 	if command -v "$FC" >/dev/null 2>&1; then
-		for _f in $(printf '%s\n' "$_fl" | sed -n 's/^-i \([^ ]*\) .*/\1/p' | sort -u); do
+		: >"$R/fc.retry.n"
+		for _f in $({ printf '%s\n' "$_fl" | sed -n 's/^-i \([^ ]*\) .*/\1/p'; cat "$R/fc.retry" 2>/dev/null; } | sort -u); do
 			case "$_f" in
 			*+) # a wildcard (td+, wds+): every present netdev it matches
 				for _d in "$SYSNET/${_f%+}"*; do
 					[ -e "$_d" ] || continue
-					"$FC" flush --if "${_d##*/}" >/dev/null 2>&1 || log "fcctl: flush --if ${_d##*/} failed"
+					"$FC" flush --if "${_d##*/}" >/dev/null 2>&1 ||
+						{ log "fcctl: flush --if ${_d##*/} failed; tried again at the next sync"; echo "${_d##*/}" >>"$R/fc.retry.n"; }
 				done ;;
-			*) # a named netdev that is not there yet (an absent ts_wifi_uplink) has no flows to flush
+			*) # a named netdev that is not there (any more, or yet: an absent ts_wifi_uplink) has no flows to flush
 				[ -e "$SYSNET/$_f" ] || continue
-				"$FC" flush --if "$_f" >/dev/null 2>&1 || log "fcctl: flush --if $_f failed" ;;
+				"$FC" flush --if "$_f" >/dev/null 2>&1 ||
+					{ log "fcctl: flush --if $_f failed; tried again at the next sync"; echo "$_f" >>"$R/fc.retry.n"; } ;;
 			esac
 		done
+		if [ -s "$R/fc.retry.n" ]; then mv "$R/fc.retry.n" "$R/fc.retry"; else rm -f "$R/fc.retry.n" "$R/fc.retry"; fi
 	fi
 	[ "$_ok" = 1 ]
 }
@@ -759,7 +788,7 @@ eb_wifi_rules() {
 eb_norm() { printf '%s\n' "$1" | awk '{ for (i = 1; i <= NF; i += 2) print $i " " $(i + 1) }' | sort | tr '\n' ' '; }
 
 eb_remove() {
-	rm -f "$R/eb.rules" "$R/eb.want" "$R/eb.have"
+	rm -f "$R/eb.rules" "$R/eb.want" "$R/eb.have" "$R/fc.retry"
 	"$EB" -t filter -L "$CHAIN" >/dev/null 2>&1 || return 0
 	while "$EB" -t filter -D FORWARD -j "$CHAIN" >/dev/null 2>&1; do :; done
 	"$EB" -t filter -F "$CHAIN"
@@ -895,15 +924,20 @@ keep)
 	for _v in $(want_get vid); do
 		case " $* " in *" $_v "*) ;; *) _del="$_del $_v" ;; esac
 	done
+	# an edit that fails (its lock wait) ends the command with 1, but what was already removed is still applied: a
+	# retry finds nothing left to remove and would schedule nothing
+	_before=$(cat "$S/want"); _krc=0
 	for _v in $_del; do
-		want_put "/^vid $_v\$/d;/^ap [^ ]* $_v /d" || exit 1
+		want_put "/^vid $_v\$/d;/^ap [^ ]* $_v /d" || { _krc=1; break; }
 	done
 	for _i in $(want_get iso) $(want_get wap); do
-		want_get ap | grep -q "^$_i " || want_put "/^iso $_i\$/d;/^wap $_i\$/d"
+		want_get ap | grep -q "^$_i " || want_put "/^iso $_i\$/d;/^wap $_i\$/d" || _krc=1
 	done
-	log "keep ${*:-none}: removed [${_del# }]"
+	if [ "$_krc" = 0 ]; then log "keep ${*:-none}: removed [${_del# }]"
+	else log "keep ${*:-none}: removed [${_del# }] in part (an edit of the wanted layout failed)"; fi
 	# exit 0 when nothing is removed (a bare `[ -n "$_del" ] && schedule` returned 1 to map-agent)
-	if [ -n "$_del" ]; then schedule; fi
+	[ "$_before" = "$(cat "$S/want")" ] || schedule
+	exit "$_krc"
 	;;
 reload)
 	[ -f "$S/want" ] || { log "reload: no TS state"; exit 0; }
@@ -923,12 +957,16 @@ isolate_ap)
 		log "isolate_ap: VID $V was not created; ignored"; exit 2
 	fi
 	_before=$(cat "$S/want")
-	if [ "$V" = "$P" ]; then want_put "/^ap $IF /d;/^iso $IF\$/d"
-	else want_put "/^ap $IF /d" "ap $IF $V $B"; fi
-	if [ "$_a" = add ] && [ "$V" != "$P" ]; then
-		grep -qx "iso $IF" "$S/want" || want_put "/^iso $IF\$/d" "iso $IF"
+	# one edit: a BSS put into a VID never goes without its 'iso' line (a writer can fail now, after its lock wait)
+	if [ "$V" = "$P" ]; then
+		want_put "/^ap $IF /d;/^iso $IF\$/d" || exit 1
+	elif [ "$_a" = add ]; then
+		{ grep -qx "ap $IF $V $B" "$S/want" && grep -qx "iso $IF" "$S/want"; } ||
+			want_put "/^ap $IF /d;/^iso $IF\$/d" "ap $IF $V $B
+iso $IF" || exit 1
 	else
-		want_put "/^iso $IF\$/d"
+		{ grep -qx "ap $IF $V $B" "$S/want" && ! grep -qx "iso $IF" "$S/want"; } ||
+			want_put "/^ap $IF /d;/^iso $IF\$/d" "ap $IF $V $B" || exit 1
 	fi
 	log "isolate_ap $_a $P $V $B $IF"
 	[ "$_before" = "$(cat "$S/want")" ] || schedule
@@ -958,9 +996,9 @@ isolate_wds_to_ap | isolate_wds_to_mapports | isolate_cross_wds)
 	[ -f "$S/want" ] || { log "$cmd $*: no TS state (no create yet); ignored"; exit 0; }
 	_before=$(cat "$S/want")
 	if [ "$_a" = add ]; then
-		grep -qx "$_line" "$S/want" || want_put "/^$_line\$/d" "$_line"
+		grep -qx "$_line" "$S/want" || want_put "/^$_line\$/d" "$_line" || exit 1
 	else
-		want_put "/^$_line\$/d"
+		want_put "/^$_line\$/d" || exit 1
 	fi
 	log "$cmd $*"
 	[ "$_before" = "$(cat "$S/want")" ] || schedule
@@ -981,7 +1019,8 @@ links)
 	exit "$_rc"
 	;;
 cleanup)
-	if [ -f "$S/want" ]; then want_put '/^iso /d;/^wap /d;/^wmp$/d;/^wx$/d'; fi
+	# the rules go only once the layout no longer asks for them (the next sync would put them back)
+	if [ -f "$S/want" ]; then want_put '/^iso /d;/^wap /d;/^wmp$/d;/^wx$/d' || exit 1; fi
 	eb_remove
 	log "cleanup: isolation rules removed"
 	;;
@@ -1034,7 +1073,7 @@ confirm)
 	"$AR" cancel "$_id" "$_tok" || { _rc=$?; lock_drop; exit "$_rc"; }
 	if ! confirmed_tail "$_id" "confirmed $_id (by hand)"; then
 		lock_drop
-		echo "$_id is confirmed, but its layout could not be saved in $S: kept pending; run '$D/ts.sh confirm' again"
+		echo "$_id is confirmed, but its layout or held options could not be saved in $S: kept pending; run '$D/ts.sh confirm' again"
 		exit 1
 	fi
 	lock_drop
@@ -1065,10 +1104,28 @@ recovered)
 	mkdir -p "$R"
 	lock_wait || { echo "an apply is running; try again"; exit 1; }
 	if [ ! -d "$S/rbfail" ]; then lock_drop; echo "no rollback_failed layout"; exit 0; fi
-	log "recovered: rollback_failed layout(s) [$(cd "$S/rbfail" && echo *.want)] dropped by the operator"
-	rm -rf "${S:?}/rbfail"
-	eb_sync; _rc=$?
-	finish
+	_rl=$(cd "$S/rbfail" && echo *.want)
+	# the rules without those layouts' first; their record goes only once the chain no longer lists a rule of theirs
+	# that the other layouts don't want too, so a removal ebtables refused can be run again with 'recovered'. Another
+	# rule's failure (a refused add) is not theirs: it is logged, and the next sync tries it again.
+	_rbr=$(for _rf in "$S"/rbfail/*.want; do eb_rules "$_rf"; done)
+	_skiprb=1; eb_sync; _skiprb=0
+	_cur=$(eb_rules "$S/applied"; armed && [ -f "$S/armed.want" ] && eb_rules "$S/armed.want")
+	_lst=$("$EB" -t filter -L "$CHAIN" 2>/dev/null | grep '^-' | while IFS= read -r _l; do eb_norm "$_l"; echo; done)
+	_left=$(printf '%s\n' "$_rbr" | while IFS= read -r _r; do
+		[ -n "$_r" ] || continue
+		printf '%s\n' "$_cur" | grep -qxF -- "$_r" && continue
+		printf '%s\n' "$_lst" | grep -qxF -- "$(eb_norm "$_r")" && echo "$_r"
+	done)
+	if [ -z "$_left" ]; then
+		_rc=0
+		log "recovered: rollback_failed layout(s) [$_rl] dropped by the operator"
+		rm -rf "${S:?}/rbfail"
+		finish
+	else
+		_rc=1
+		say "recovered: ebtables didn't take every rule of [$_rl] out; kept: run '$D/ts.sh recovered' again"
+	fi
 	lock_drop
 	run_deferred
 	exit "$_rc"
@@ -1085,7 +1142,11 @@ teardown)
 	fi
 	# still under the apply lock, so no change starts between the check and the rule removal; the operator's teardown
 	# is also the explicit end of a rollback_failed layout
-	[ -f "$S/want" ] && want_put '/^iso /d;/^ap /d;/^vid /d;/^wap /d;/^wmp$/d;/^wx$/d'
+	if [ -f "$S/want" ] && ! want_put '/^iso /d;/^ap /d;/^vid /d;/^wap /d;/^wmp$/d;/^wx$/d'; then
+		lock_drop
+		log "teardown: the wanted layout could not be changed; nothing removed, try again"
+		exit 1
+	fi
 	rm -rf "${S:?}/rbfail"
 	eb_remove
 	# the apply below reads the generation itself, so a request that found the lock taken meanwhile is covered

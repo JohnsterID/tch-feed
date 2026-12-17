@@ -46,4 +46,5 @@
   subshell of the handler it kept netifd's arguments, the interface configuration with `private_key`, in a command
   line any account can read); it is signalled or stopped only when its command line is that interface's retry. A
   generated private key reaches `uci` on standard input, not on a command line. `postinst` stops a retry that the
-  previous handler started and sets its interface up again.
+  previous handler started and sets its interface up again; it takes a recorded PID as that retry only when the
+  process is root's and its command line is that interface's retry.

@@ -13,6 +13,9 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     i=${f##*/}; i=${i%.retry.pid}
     read -r pid < "$f"
     case "$pid" in ''|*[!0-9]*) continue ;; esac
+    # the retry ran as root (netifd's child): a PID that now belongs to another user is not it, whatever its arguments
+    # (the real uid from status: /proc/PID itself is root's for any process that made itself non-dumpable)
+    [ "$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "/proc/$pid/status" 2>/dev/null)" = 0 ] || continue
     case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
       *"wireguard.sh wireguard setup $i "*)
         kill "$pid" 2>/dev/null || continue
