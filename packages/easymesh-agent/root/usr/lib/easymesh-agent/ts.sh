@@ -344,6 +344,24 @@ run_deferred() {
 	schedule
 }
 
+# forget_retry: boot-guard records of a failed restore that ts.sh has read but couldn't drop ($S/forget, an id a line)
+# are dropped now; those that still can't be stay listed. Kept apart from the transaction's record, so a cleanup error
+# holds up nothing else.
+forget_retry() {
+	[ -s "$S/forget" ] || return 0
+	_fl=""
+	while read -r _fi; do
+		[ -n "$_fi" ] || continue
+		"$AR" forget "$_fi" >/dev/null 2>&1 || _fl="$_fl$_fi
+"
+	done <"$S/forget"
+	if [ -n "$_fl" ]; then
+		printf '%s' "$_fl" >"$S/forget.tmp" && mv -f "$S/forget.tmp" "$S/forget"
+	else
+		rm -f "$S/forget"
+	fi
+}
+
 # A transaction is pending from its admission until apply-rollback is done with it (its record in $S, its token in
 # $R/pending). Until then EM_TS holds the isolation rules of both layouts, the applied one and the pending one, and no
 # other apply starts. A manual-confirm transaction whose deadline passed was restored by
@@ -351,6 +369,7 @@ run_deferred() {
 # record that, drop the token and keep the applied layout's rules alone. rollback_failed leaves the running state
 # unknown: both rule sets stay (the pending layout's through $S/rbfail).
 reconcile_pending() {
+	forget_retry
 	_ptok=""
 	if [ -f "$S/armed.id" ]; then
 		read -r _pid <"$S/armed.id"
@@ -414,8 +433,12 @@ reconcile_pending() {
 		# both layouts' rules in now (after a boot the filter table is empty), before the record goes
 		eb_sync "$S/applied" || { log "apply: $_pid: the isolation rules of both layouts could not be installed; kept pending"; return 0; }
 		pending_drop
-		# the boot guard's lasting record of a failed restore, if any: recorded here now
-		"$AR" forget "$_pid" >/dev/null 2>&1
+		# the boot guard's lasting record of a failed restore, if any: recorded here now (one that can't be removed yet
+		# is retried by the next check)
+		if ! "$AR" forget "$_pid" >/dev/null 2>&1; then
+			printf '%s\n' "$_pid" >>"$S/forget"
+			log "apply: $_pid: the boot guard's record of it could not be removed; the next check tries again"
+		fi
 		setlast "rollback_failed $_pid (${_tl}the isolation rules of both layouts stay: check the running state, then" \
 			"'$D/ts.sh recovered', or tear down)" ;;
 	lost_saved)
@@ -641,7 +664,10 @@ finish() {
 			"'$D/ts.sh recovered' or a teardown"
 		return 0
 	fi
-	[ -d "$S/pre" ] || { rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred"; rmdir "$S/want.lock" "$S" 2>/dev/null; return 0; }
+	# a boot-guard record still to be dropped gets a last try (the list goes with the state directory)
+	forget_retry
+	[ -d "$S/pre" ] || { rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred" "$S/forget" \
+		"$S/forget.tmp"; rmdir "$S/want.lock" "$S" 2>/dev/null; return 0; }
 	_kept=""
 	for _p in $PKGS_ALL; do
 		cmp -s "/etc/config/$_p" "$S/pre/$_p" && continue
@@ -656,8 +682,8 @@ finish() {
 	else
 		log "finish: TS removed; network firewall dhcp wireless are the pre-TS files again"
 	fi
-	rm -rf "${S:?}/pre" && rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred" &&
-		rmdir "$S/want.lock" "$S" 2>/dev/null
+	rm -rf "${S:?}/pre" && rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred" \
+		"$S/forget" "$S/forget.tmp" && rmdir "$S/want.lock" "$S" 2>/dev/null
 	return 0
 }
 

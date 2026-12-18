@@ -1040,7 +1040,8 @@ network.ts_20.force_link='1'"""
                   "cp-hook", "cp-hook.run", "eb-list-fail", "eb-del-seen", "rm-fail-rbfail", "mv-fail-boot", "b-running",
                   "awk-hook", "awk-hook.run", "hrc", "cp-cut", "cp-admit-hook", "cp-admit-hook.run", "uci-hold", "uci-held", "mv-cut", "killed", "h1",
                   "mv-fail-boot-all", "mv-fail-state", "cut-timer-stall", "timer-stalled", "timer-go", "uci-batch-block",
-                  "uci-batch-ready", "uci-revert-fail"):
+                  "uci-batch-ready", "uci-revert-fail", "claim-stall", "claim-stalled", "claim-go", "uci-revert-stall",
+                  "revert-stalled", "revert-go", "rm-fail-pkgs", "rm-fail-forget", "a1.out", "a2.out", "b.out"):
             if os.path.exists(w(n)):
                 os.remove(w(n))
         for n, t in SHIMS.items():
@@ -1413,6 +1414,8 @@ network.ts_20.force_link='1'"""
     # killed, until /tmp/w/timer-go) and mv (apply-rollback can't write a transaction's state: /tmp/w/mv-fail-state)
     RSHIMS = {
         "sbin/uci": ("#!/bin/sh\nif [ \"$1\" = revert ] && [ -f /tmp/w/uci-revert-fail ]; then echo 'uci: I/O error' >&2; exit 1; fi\n"
+                     "if [ \"$1\" = revert ] && [ -f /tmp/w/uci-revert-stall ]; then rm -f /tmp/w/uci-revert-stall; touch /tmp/w/revert-stalled; "
+                     "n=0; while [ ! -f /tmp/w/revert-go ] && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; fi\n"
                      "if [ \"$1\" = batch ] && [ -f /tmp/w/uci-batch-block ]; then rm -f /tmp/w/uci-batch-block; /sbin/uci.real \"$@\"; "
                      "touch /tmp/w/uci-batch-ready; while [ -f /tmp/w/uci-batch-ready ]; do sleep 1; done; exit 0; fi\n"
                      "exec /sbin/uci.real \"$@\"\n"),
@@ -1422,6 +1425,17 @@ network.ts_20.force_link='1'"""
                         "exec /bin/busybox cut \"$@\"\n"),
         "bin/mv": ("#!/bin/sh\nif [ -f /tmp/w/mv-fail-state ]; then case \"$1\" in /tmp/apply-rollback/*/state.tmp) exit 1 ;; esac; fi\n"
                    "exec /bin/busybox mv \"$@\"\n"),
+        # round 8: the timer stalls just before it takes its claim (its worker killed), until /tmp/w/claim-go
+        "bin/mkdir": ("#!/bin/sh\nif [ -f /tmp/w/claim-stall ]; then case \"$1 $(tr '\\0' ' ' </proc/$PPID/cmdline 2>/dev/null)\" in */timer.claim*' _timer '*)\n"
+                      "rm -f /tmp/w/claim-stall; d=${1%/timer.claim}; kill -9 $(cat $d/worker.pid) 2>/dev/null; touch /tmp/w/claim-stalled; "
+                      "n=0; while [ ! -f /tmp/w/claim-go ] && [ $n -lt 400 ]; do sleep 1; n=$((n+1)); done ;; esac; fi\n"
+                      "exec /bin/busybox mkdir \"$@\"\n"),
+        # round 8: the boot guard's pkgs (rm-fail-pkgs) or a whole guard directory (rm-fail-forget) can't be removed
+        "bin/rm": ("#!/bin/sh\nif [ -f /tmp/w/rm-fail-pkgs ]; then k=''; f=0; for a; do case \"$a\" in /etc/apply-rollback/*/pkgs) f=1 ;; *) k=\"$k $a\" ;; esac; done\n"
+                   "  if [ $f = 1 ]; then /bin/busybox rm $k; echo 'rm: cannot remove pkgs: I/O error' >&2; exit 1; fi; fi\n"
+                   "if [ -f /tmp/w/rm-fail-forget ] && [ \"$1\" = -rf ]; then case \"$2\" in /etc/apply-rollback/ts-*) case \"${2#/etc/apply-rollback/}\" in */*) ;; *)\n"
+                   "  echo \"rm: cannot remove '$2': I/O error\" >&2; exit 1 ;; esac ;; esac; fi\n"
+                   "exec /bin/busybox rm \"$@\"\n"),
     }
     rsaved = {}
     for rel, text in RSHIMS.items():
@@ -1676,12 +1690,13 @@ network.ts_20.force_link='1'"""
     rc, o = sh(SETUP + T60 + RA + ARS + "cp /tmp/w/admit-hold.sh /tmp/w/cp-admit-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
                "i=$(cat /etc/easymesh-agent/ts/armed.id); kill -9 $(cat /tmp/apply-rollback/$i/worker.pid); sleep 1; "
                "rm -f /tmp/w/uci-hold; touch /tmp/w/mv-fail-state; " + OLD + TS + "status >/dev/null; rm -f /tmp/w/mv-fail-state; "
-               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); " + TS + "status >/dev/null; "
+               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); "
+               "[ \"$(cat /tmp/apply-rollback/lock/id 2>/dev/null)\" = \"$i\" ] && echo lock1=held; " + TS + "status >/dev/null; "
                "echo st2=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); ls -d /tmp/apply-rollback/lock 2>&1",
                timeout=400)
-    rep.check("apply-rollback abort: when refused_aborted can't be written, abort fails (ts.sh keeps its record); the "
-              "next abort gives it up",
-              "st1=created armed=1" in o and "st2=refused_aborted armed=0" in o and "lock: No such file" in o,
+    rep.check("apply-rollback abort: when refused_aborted can't be written, abort fails (ts.sh keeps its record) and keeps "
+              "apply-rollback's lock; the next abort gives it up",
+              "st1=created armed=1" in o and "lock1=held" in o and "st2=refused_aborted armed=0" in o and "lock: No such file" in o,
               o + rd("log")[-2000:])
     # X5 (ts.sh:393): a BSS moves from VID 20 to 30, the power goes after the confirm and before ts.sh saved the
     # layout and its held options: after the boot the move is confirmed (the plan checks the admitted held options)
@@ -1694,6 +1709,119 @@ network.ts_20.force_link='1'"""
               "boot, and a reload refuses nothing",
               "net1=ts_20" in o and "st0=confirmed" in o and "net=ts_30" in o and re.search(r"^confirmed ts-", o, re.M)
               and "rollback_failed=" not in o and "changed outside TS" not in o, o + rd("log")[-2500:])
+    # --- review round 8 (each case reproduced on the code before the fix)
+    STATE = "ars $i"
+    # Y1 (apply-rollback.sh:1055, major): X2 without start-stop-daemon (setsid or nohup detach: no timer.ssd.pid): the
+    # timer claimed, stalls before its PID; abort must not give the transaction up while it runs
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "export AR_DETACH=nohup; touch /tmp/w/cut-timer-stall; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); ls /tmp/w/timer-stalled; echo st0=$(ars $i) tpid=$(ls /tmp/apply-rollback/$i/timer.pid 2>/dev/null | wc -l); "
+               + OLD + TS + "status >/dev/null; echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); "
+               "grep -o 'detach mode=nohup: [^ ]* _timer' /tmp/apply-rollback/$i/log; "
+               "uci set wireless.wl0_1.ssid=after-abort; uci commit wireless; touch /tmp/w/timer-go; sleep 5; "
+               # past the timer's deadline (60 s from when it got going)
+               "arw $i 'rolled_back rollback_failed confirmed'; echo ssid=$(uci -q get wireless.wl0_1.ssid)", timeout=500)
+    rep.check("apply-rollback abort (no start-stop-daemon): a timer that claimed and hasn't written its PID keeps the "
+              "transaction (abort refuses), or restores nothing after abort",
+              "timer-stalled" in o and "st0=staged tpid=0" in o and "detach mode=nohup:" in o
+              and ("armed=1" in o or "ssid=after-abort\n" in o) and not ("st1=refused_aborted" in o and "ssid=after-abort\n" not in o),
+              o + rd("log")[-2500:])
+    # Y2 (apply-rollback.sh:941, minor): a TERM reaches the timer before it has taken its claim, after abort took it:
+    # the timer must not restore over the given-up transaction
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "touch /tmp/w/claim-stall; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); n=0; while [ ! -f /tmp/w/claim-stalled ] && [ $n -lt 30 ]; do sleep 1; n=$((n+1)); done; "
+               "ls /tmp/w/claim-stalled; echo st0=$(ars $i); " + OLD + TS + "status >/dev/null; echo st1=$(ars $i); "
+               "uci set wireless.wl0_1.ssid=after-abort; uci commit wireless; kill -TERM $(cat /tmp/apply-rollback/$i/timer.ssd.pid); "
+               "touch /tmp/w/claim-go; sleep 6; echo st2=$(ars $i) ssid=$(uci -q get wireless.wl0_1.ssid)", timeout=400)
+    rep.check("apply-rollback timer: a TERM before its claim, the transaction given up by abort: nothing restored",
+              "claim-stalled" in o and "st1=refused_aborted" in o and "st2=refused_aborted ssid=after-abort" in o,
+              o + rd("log")[-2500:])
+    # Y3 (apply-rollback.sh:112, minor): abort can't write refused_aborted locally: the USB copy of the state doesn't
+    # say refused_aborted either
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "mkdir -p /tmp/w/usb/stick; export AR_USB_GLOB='/tmp/w/usb/*'; "
+               "cp /tmp/w/admit-hold.sh /tmp/w/cp-admit-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); kill -9 $(cat /tmp/apply-rollback/$i/worker.pid); sleep 1; "
+               "rm -f /tmp/w/uci-hold; touch /tmp/w/mv-fail-state; " + OLD + TS + "status >/dev/null; rm -f /tmp/w/mv-fail-state; "
+               "echo st1=$(ars $i) usb1=$(cat /tmp/w/usb/stick/apply-rollback/$i/state); " + TS + "status >/dev/null; "
+               "echo st2=$(ars $i) usb2=$(cat /tmp/w/usb/stick/apply-rollback/$i/state); rm -rf /tmp/w/usb", timeout=400)
+    rep.check("apply-rollback: a state that can't be written locally isn't published on the USB copy",
+              "st1=created usb1=created" in o and "st2=refused_aborted usb2=refused_aborted" in o, o + rd("log")[-2000:])
+    # Y4 (apply-rollback.sh:1084, minor): two aborts of one transaction: the second reads 'created' with the staging
+    # marker and stalls before its revert; the first gives it up and lets the lock go; the next transaction stages
+    # wireless: the second abort's revert must not undo that transaction's staging
+    fresh3()
+    open(w("b.batch"), "w").write("set wireless.wl0_1.ssid=B8\n")
+    open(w("b.reload"), "w").write("sleep 1\n")
+    rc, o = sh(SETUP + T60 + RA + ARS + "touch /tmp/w/uci-batch-block; ( " + M + "isolate_ap add 1 20 2 wl0_1 ) & ap=$!; "
+               "n=0; while [ ! -f /tmp/w/uci-batch-ready ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); kill -9 $(cat /tmp/apply-rollback/$i/worker.pid); rm -f /tmp/w/uci-batch-ready; "
+               "wait $ap; echo st0=$(ars $i); touch /tmp/w/uci-revert-stall; "
+               "( " + REAL_AR + " abort $i >/tmp/w/a2.out 2>&1; echo a2rc=$? >>/tmp/w/a2.out ) & "
+               "n=0; while [ ! -f /tmp/w/revert-stalled ] && [ $n -lt 30 ]; do sleep 1; n=$((n+1)); done; ls /tmp/w/revert-stalled; "
+               "( " + REAL_AR + " abort $i >/tmp/w/a1.out 2>&1; echo a1rc=$? >>/tmp/w/a1.out ) & "
+               "n=0; while ! grep -q a1rc /tmp/w/a1.out 2>/dev/null && [ $n -lt 12 ]; do sleep 1; n=$((n+1)); done; "
+               "touch /tmp/w/uci-batch-block; ( AR_USB_GLOB=/nonexistent/* " + REAL_AR + " start -i ts-b8 -p wireless -b /tmp/w/b.batch "
+               "-r /tmp/w/b.reload -t 60 -u none -g 0 >/tmp/w/b.out 2>&1 ) & "
+               "n=0; while [ ! -f /tmp/w/uci-batch-ready ] && ! grep -q state= /tmp/w/b.out 2>/dev/null && [ $n -lt 40 ]; do sleep 1; n=$((n+1)); done; "
+               "touch /tmp/w/revert-go; n=0; while ! { grep -q a2rc /tmp/w/a2.out && grep -q a1rc /tmp/w/a1.out; } 2>/dev/null && [ $n -lt 40 ]; do "
+               "sleep 1; n=$((n+1)); done; rm -f /tmp/w/uci-batch-ready /tmp/w/uci-batch-block; "
+               "arw ts-b8 'reloaded confirmed failed_batch rolled_back rollback_failed refused_busy'; "
+               "echo a=$(ars $i); cat /tmp/w/a1.out /tmp/w/a2.out /tmp/w/b.out; " + REAL_AR + " rollback-now ts-b8 >/dev/null 2>&1; "
+               "arw ts-b8 'rolled_back rollback_failed refused_busy failed_batch'", timeout=500)
+    rep.check("apply-rollback abort: a second abort of a given-up transaction doesn't revert the next transaction's staging",
+              "revert-stalled" in o and "a=refused_aborted" in o and "ts-b8=failed_batch" not in o
+              and re.search(r"^ts-b8=(reloaded|refused_busy)$", o, re.M), o + rd("log")[-2500:])
+    # Y5 (apply-rollback.sh:492, minor): the boot guard's restore fails and its pkgs can't be removed (the record isn't
+    # made); at the next boot the change must not read as confirmed (the guard restores it then)
+    fresh3()
+    n5 = sh(NET)[1].strip()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "echo st0=$(ars $i); for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do "
+               "kill -9 $(cat $f) 2>/dev/null; done; sleep 1; touch /tmp/w/mv-fail-boot-all /tmp/w/rm-fail-pkgs; " + BOOT + "echo st1=$(ars $i); "
+               "rm -f /tmp/w/mv-fail-boot-all /tmp/w/rm-fail-pkgs; " + BOOT + "echo st2=$(ars $i) net=$(" + NET + "); " + LASTL + "; "
+               # no guard of it left for a later check's boot
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=300)
+    rep.check("apply-rollback boot guard: a failed restore whose record can't be made isn't read as confirmed after the "
+              "next boot (the guard and its hook stay; that boot restores the files)",
+              "st0=reloaded" in o and "st1=rollback_failed" in o and not re.search(r"^confirmed ", o, re.M)
+              and n5 and ("net=%s\n" % n5) in o and "st2=rolled_back_at_boot" in o, o + rd("log")[-2500:])
+    # Y6 (ts.sh:418, minor): the boot guard's record can't be removed when ts.sh first reads rollback_failed: a later
+    # status removes it
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-all; " + BOOT + "rm -f /tmp/w/mv-fail-boot-all; " + BOOT +
+               "touch /tmp/w/rm-fail-forget; " + LASTL + "; echo rec1=$(ls -d /etc/apply-rollback/$i 2>/dev/null | wc -l); "
+               "rm -f /tmp/w/rm-fail-forget; " + TS + "status >/dev/null; echo rec2=$(ls -d /etc/apply-rollback/$i 2>/dev/null | wc -l); "
+               + LASTL, timeout=300)
+    rep.check("ts: a boot guard record that can't be removed at the first read is removed by a later status",
+              "rec1=1" in o and "rec2=0" in o and "rollback_failed=" in o, o + rd("log")[-2000:])
+    # Y7 (independent review): a guard missing one of its backups (a removal cut short) restores nothing at the boot,
+    # not the packages whose backups are left; the transaction is rollback_failed with its record
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; w0=$(sha256sum < /etc/config/wireless); rm -f /etc/apply-rollback/$i/network.raw; " + BOOT +
+               "echo st1=$(ars $i) wsame=$([ \"$(sha256sum < /etc/config/wireless)\" = \"$w0\" ] && echo y) "
+               "rec=$([ -d /etc/apply-rollback/$i ] && [ ! -e /etc/apply-rollback/$i/pkgs ] && echo y); "
+               "tail -n 1 /etc/apply-rollback/boot-guard.log; rm -rf /etc/apply-rollback/$i", timeout=300)
+    rep.check("apply-rollback boot guard: a guard missing a backup restores no package at all (rollback_failed, recorded)",
+              "st1=rollback_failed wsame=y rec=y" in o and "backup missing" in o, o + rd("log")[-2000:])
+    # Y8 (independent review): abort reverts staging only under apply-rollback's lock: held by another transaction it
+    # refuses and reverts nothing; once the lock is free it takes it for the revert and lets it go
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "touch /tmp/w/uci-batch-block; ( " + M + "isolate_ap add 1 20 2 wl0_1 ) & ap=$!; "
+               "n=0; while [ ! -f /tmp/w/uci-batch-ready ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); kill -9 $(cat /tmp/apply-rollback/$i/worker.pid); rm -f /tmp/w/uci-batch-ready; "
+               "wait $ap; echo other > /tmp/apply-rollback/lock/id; " + REAL_AR + " abort $i >/dev/null 2>&1; echo rc1=$? st1=$(ars $i) "
+               "changes1=$(uci changes | wc -l); rm -rf /tmp/apply-rollback/lock; " + REAL_AR + " abort $i >/dev/null 2>&1; "
+               "echo rc2=$? st2=$(ars $i) changes2=$(uci changes | wc -l); ls -d /tmp/apply-rollback/lock 2>&1", timeout=400)
+    rep.check("apply-rollback abort: another transaction's lock: refused, nothing reverted; a free lock is taken for the "
+              "revert and let go",
+              re.search(r"^rc1=3 st1=created changes1=[1-9]", o, re.M) and "rc2=0 st2=refused_aborted changes2=0" in o
+              and "lock: No such file" in o, o + rd("log")[-2000:])
     for rel in RSHIMS:
         f = p.path(rel)
         os.remove(f)

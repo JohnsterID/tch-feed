@@ -50,7 +50,14 @@ outside edit). `abort` and the dead-man timer each claim the transaction (`timer
 timer started by a worker that died restores nothing once abort has succeeded; abort fails, and keeps the
 transaction, when a revert fails, something is still staged or its result can't be written. A boot guard that could
 not restore a change keeps its directory, without its backups, as a lasting record: after a further reboot `status`
-still says `rollback_failed` (ts.sh drops the record with `forget` once it has read it), also on a full overlay.
+still says `rollback_failed` (ts.sh drops the record with `forget` once it has read it, and tries again at its next
+check when that fails), also on a full overlay; when even its `pkgs` can't be removed, the guard and its boot hook stay
+whole and the next boot tries the restore again. A guard missing any of its backups (a removal cut short) restores
+nothing; guards are removed by a rename out of the hook's sight first. `abort` knows a timer
+that claimed first by its command line (with any detach method, before it has written its PID), runs once at a time
+per transaction (`flock`), and reverts staging only under apply-rollback's lock; the timer rolls back on TERM/INT only
+after its claim, and restores nothing once the transaction was given up before its commit (aborted, or a failed
+backup, staging, guard or arm). The USB copy of a transaction's state follows the local state, never ahead of it.
 `lost_live` and `rollback_failed` put both layouts' rules in at once, and keep their record when they can't.
 `ts.sh links` re-syncs the rules under the apply lock when they are due (with a change on its way, the apply syncs
 them). The lock files stay in `/var/lock`, also when the package is removed. A teardown

@@ -60,3 +60,11 @@
   still have no endpoint on the link it served, and sets the interface up again instead when that retry was stopped
   between its down and its up, or when a peer whose `endpoint_host` is a name has an endpoint without a host route
   (with `nohostroute` not 1; a dial-in peer's learned endpoint is never routed and doesn't count).
+- `2026.12.15-1` (review round 8): the postinst reads every peer section (one without a public key, or disabled, is
+  skipped as the handler skips it) and hands over only rows the configuration still asks for (the same key, name,
+  port and keepalive), so a link this handler set up again since doesn't get back an endpoint taken out of it; a row
+  the configuration no longer asks for has the interface set up again from its configuration. A setup of the previous
+  handler still running under netifd is waited for (up to 15 s) before the rest. When
+  `/tmp/wireguard` isn't root's own directory (another account made it first, or a link), its files aren't read: the
+  previous handler's retries are found by their command line (root's, orphaned, that interface's setup), stopped, and
+  their interfaces set up again.

@@ -512,7 +512,10 @@ POSTINST_DRIVER = r"""
 mkdir -p /tmp/run
 [ -n "$NOLINK" ] || { mkdir -p /sys/class/net/wg0; echo 11 > /sys/class/net/wg0/ifindex; : > /tmp/.link-wg0; }
 printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0
-mkdir -m 0700 /tmp/wireguard; echo "P1 peer.example:51820 25" > /tmp/wireguard/wg0.pending
+# MODE=unsafe: /tmp/wireguard is another user's link to a directory of theirs (the handler before 2026.12.15-1 used
+# it all the same), so its PID and pending files can't be trusted
+if [ "$MODE" = unsafe ]; then mkdir -m 0700 /tmp/wgx; ln -s wgx /tmp/wireguard; else mkdir -m 0700 /tmp/wireguard; fi
+echo "P1 peer.example:51820 25" > /tmp/wireguard/wg0.pending
 # the literal endpoint's host route (netifd's host dependency, nohostroute 0); the next link gets ifindex 12
 [ "$NHR" = 1 ] || echo 198.51.100.7 > /tmp/.routes; echo 11 > /tmp/.ifindex
 # MODE=short: the previous retry had just resolved P3 (its endpoint set, no host route yet) and published the
@@ -526,6 +529,8 @@ mkdir -m 0700 /tmp/wireguard; echo "P1 peer.example:51820 25" > /tmp/wireguard/w
 ( cd /lib/netifd/proto && ./wireguard.sh wireguard setup wg0 '{"private_key":"PRIVKEY","listen_port":51820}' wg0 >/dev/null 2>&1; touch /tmp/.setup-done ) &
 n=0; while [ ! -f /tmp/.setup-done ] && [ $n -lt 4 ]; do sleep 1; n=$((n+1)); done
 HOOK
+# MODE=keyless: as short, with a peer section without a public key (the handler skips it) before the others
+[ "$MODE" = keyless ] && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P3 203.0.113.9:51822 -" > /tmp/.wgstate-wg0
 # MODE=empty: the previous retry had just resolved its last name (P1 set, nothing pending), and had yet to set the
 # interface up again for its host route
 [ "$MODE" = empty ] && { : > /tmp/wireguard/wg0.pending; printf '%s\n' "P1 203.0.113.5:51820 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0; }
@@ -537,10 +542,17 @@ trap 'rm -f /tmp/wireguard/wg0.retry.pid; ubus call network.interface down "{ \"
 sleep 60 & wait
 LEG
 	sh /tmp/legacy.sh ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
+elif [ "$MODE" = unsafe ]; then
+	# orphaned, as the previous handler's retry is once its setup has returned
+	( sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 & echo $! > /tmp/.oldpid )
 else
 	sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
 fi
-old=$!; echo $old > /tmp/wireguard/wg0.retry.pid
+old=$!; [ "$MODE" = unsafe ] && old=$(cat /tmp/.oldpid); echo $old > /tmp/wireguard/wg0.retry.pid
+# MODE=successor: once this handler is installed and before its postinst runs, netifd sets wg0 up again under it
+# (link 12), its configuration now with P1 as a dial-in peer (its endpoint_host removed): no retry of its own
+[ "$MODE" = successor ] && { ./wireguard.sh wireguard setup wg0 '{"private_key":"PRIVKEY","listen_port":51820}' wg0 >/dev/null 2>&1
+	echo "--- successor set up: ifindex $(cat /sys/class/net/wg0/ifindex)" >> /tmp/rec.log; }
 # MODE=hup: the installer's terminal hangs up while opkg goes on (the whole process group gets SIGHUP)
 [ "$MODE" = hup ] && trap 'echo "--- the installer got SIGHUP" >> /tmp/rec.log' HUP
 sh /tmp/postinst > /tmp/postinst.out 2>&1; echo "--- postinst rc=$?" >> /tmp/rec.log
@@ -558,7 +570,7 @@ p=$(cat /var/run/wireguard-netifd/wg0.retry.pid 2>/dev/null)
 if [ -n "$p" ] && [ -d /proc/$p ]; then
 	echo "--- new retry running: $(tr '\0' ' ' < /proc/$p/cmdline)" >> /tmp/rec.log
 	sed 's/^/  pending: /' /var/run/wireguard-netifd/wg0.pending >> /tmp/rec.log
-	case "$MODE" in short|race) sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log; exit 0 ;; esac
+	case "$MODE" in short|race|keyless|successor) sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log; exit 0 ;; esac
 	echo "--- resolvable now" >> /tmp/rec.log
 	echo "peer.example 203.0.113.5" > /tmp/.resolve; kill -USR1 $p
 	n=0; while [ -d /proc/$p ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done
@@ -577,15 +589,20 @@ def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink
     shutil.copy(handler, os.path.join(netifd, "proto", "wireguard.sh"))
     os.chmod(os.path.join(netifd, "proto", "wireguard.sh"), 0o755)
     shutil.copy(postinst, os.path.join(tmp, "postinst"))
+    open(os.path.join(tmp, "driver.sh"), "w").write(POSTINST_DRIVER.replace("PRIVKEY", K["if"][0]))
     with open(os.path.join(etc, "network"), "w") as f:
-        # the peers' configuration (the default modes model the retry's state alone)
+        # the peers' configuration (the postinst hands over only the rows it still asks for)
         p1 = peer("k1", public_key="P1", allowed_ips=["10.99.0.2/32"], endpoint_host="new.example" if mode == "race"
                   else "peer.example", endpoint_port="51820", persistent_keepalive="25")
         p2 = peer("k2", public_key="P2", allowed_ips=["10.99.0.3/32"], endpoint_host="198.51.100.7", endpoint_port="51820")
         peers = {"race": [p1, p2],
                  "short": [p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
                                         endpoint_port="51822")],
-                 "roam": [p1, p2, peer("k4", public_key="P4", allowed_ips=["10.99.0.5/32"])]}.get(mode, [])
+                 "roam": [p1, p2, peer("k4", public_key="P4", allowed_ips=["10.99.0.5/32"])],
+                 "keyless": [peer("k0", allowed_ips=["10.99.0.9/32"], endpoint_host="nokey.example", endpoint_port="51829"),
+                             p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
+                                          endpoint_port="51822")],
+                 "successor": [peer("k1", public_key="P1", allowed_ips=["10.99.0.2/32"]), p2]}.get(mode, [p1, p2])
         f.write(uci([LAN, wg0(addresses=["10.99.0.1/24"], nohostroute=nohostroute)] + peers))
     stubs = os.path.join(workdir, "stubs")
     os.makedirs(stubs)
@@ -601,8 +618,7 @@ def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink
                         "--ro-bind", os.path.join(stubs, "kmodloader"), "/sbin/kmodloader",
                         "--chdir", "/lib/netifd/proto", "--clearenv",
                         "--setenv", "PATH", "/usr/sbin:/usr/bin:/sbin:/bin", "--setenv", "NOLINK", "1" if nolink else "",
-                        "--setenv", "MODE", mode, "--setenv", "NHR", nohostroute, "--", "/bin/sh", "-c",
-                        POSTINST_DRIVER.replace("PRIVKEY", K["if"][0])],
+                        "--setenv", "MODE", mode, "--setenv", "NHR", nohostroute, "--", "/bin/sh", "/tmp/driver.sh"],
                        capture_output=True, text=True, timeout=180)
     log = os.path.join(tmp, "rec.log")
     return open(log).read().splitlines() if os.path.exists(log) else ["(no recording) " + p.stderr]
@@ -636,6 +652,24 @@ def postinst_checks(nohostroute, rec, mode=""):
                  not cyc(before)),
                 ("the pending peer is handed over", any(l.startswith("--- new retry running: ") for l in rec)
                  and "  pending: P1 peer.example:51820 25" in rec)]
+    if mode == "keyless":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("a peer section without a public key before the others doesn't end the scan: the name the previous "
+                 "retry had just resolved (no host route yet) is found, the interface set up again (down, up)",
+                 last[-2:] == ["down", "up"])]
+    if mode == "unsafe":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("/tmp/wireguard is another user's link: the previous handler's retry (its command line holds the key) is "
+                 "stopped all the same", "--- legacy retry alive" not in rec),
+                ("its files not trusted: the interface is set up again (down, up), which resolves its names afresh",
+                 last[-2:] == ["down", "up"] and not any(l.startswith("--- new retry running") for l in rec))]
+    if mode == "successor":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
+                ("the link was set up again under this handler with P1 now a dial-in peer: the previous retry's row for P1 "
+                 "is not handed over (P1 keeps no endpoint); the interface is set up again from its configuration",
+                 "--- successor set up: ifindex 12" in rec and not any(l.startswith("--- new retry running") for l in rec)
+                 and "  wgstate: P1 - -" in rec and last[-2:] == ["down", "up"])]
     if mode == "downcut":
         return [("postinst rc 0", "--- postinst rc=0" in rec),
                 ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
@@ -721,7 +755,8 @@ def main():
         report.append("")
     postinst = o.postinst or os.path.join(os.path.dirname(os.path.realpath(o.handler)), "../../../../postinst")
     pi = {}
-    for key in ("1", "0", "nolink", "1-hup", "empty-1", "empty-0", "short-0", "downcut-0", "race-1", "roam-0"):
+    for key in ("1", "0", "nolink", "1-hup", "empty-1", "empty-0", "short-0", "downcut-0", "race-1", "roam-0",
+                "keyless-0", "unsafe-1", "successor-1"):
         name = ("postinst-legacy-" + key) if not key[0].isdigit() and key != "nolink" else ("postinst-legacy-retry-nohostroute-" + key)
         if o.only and name != o.only:
             continue
@@ -747,7 +782,7 @@ def main():
             fails += not good
             print(f"  {'ok  ' if good else 'FAIL'} {desc}")
     for key, (nhr, mode, rec) in pi.items():
-        print(("postinst-legacy-" + key) if mode in ("empty", "short", "downcut", "race", "roam") else ("postinst-legacy-retry-nohostroute-" + key))
+        print(("postinst-legacy-" + key) if mode in ("empty", "short", "downcut", "race", "roam", "keyless", "unsafe", "successor") else ("postinst-legacy-retry-nohostroute-" + key))
         for desc, good in postinst_checks(nhr, rec, mode):
             total += 1
             fails += not good
