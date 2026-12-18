@@ -7,16 +7,42 @@
 # included) on its command line, and its files in /tmp/wireguard: stop it, and hand the peers it was still waiting for
 # to this handler's retry (in a session of its own, as netifd's child is). That retry does what the previous one would
 # have done once a name resolves: the endpoint set in place (nohostroute 1), or the interface set up again for the
-# endpoint's host route; the upgrade itself takes no tunnel down. Only when that can't be done (no wg, no link, no run
-# directory of our own) is the interface set up again now, which resolves its names afresh.
+# endpoint's host route; the upgrade itself takes no tunnel down. The interface is set up again now instead (which
+# resolves its names afresh) when that can't be done (no wg, no link, no run directory of our own), and when the
+# previous retry owed it: it was stopped while setting the interface up again (its PID file goes first), or, with
+# nohostroute not 1, a peer's endpoint has no host route (a name it had just resolved).
 d=/tmp/wireguard
 H=/lib/netifd/proto/wireguard.sh
-# handoff IF PENDING: this handler's retry takes over the pending peers of IF (its setup's own launch, see $H)
+# routes_owed IF: 0 when a peer of IF whose endpoint_host is a name (only those can have been resolved by the previous
+# retry) has an endpoint without a host route (netifd's host dependency: ADDR/32 or /128). Peers with a literal
+# endpoint got theirs at the setup, if at all, and a dial-in peer's endpoint is learned, never routed.
+routes_owed() {
+  [ -x /usr/bin/wg ] || return 1
+  j=0; ks=" "
+  while k=$(uci -q get "network.@wireguard_$1[$j].public_key"); do
+    case "$(uci -q get "network.@wireguard_$1[$j].endpoint_host")" in
+      ''|*:*) ;;
+      *[!0-9.]*) ks="$ks$k " ;;
+    esac
+    j=$((j + 1))
+  done
+  for a in $(wg show "$1" endpoints 2>/dev/null | while IFS='	' read -r k e; do
+      case "$ks" in *" $k "*) [ "$e" != "(none)" ] && [ -n "$e" ] && echo "$e" ;; esac
+    done); do
+    a=${a%:*}; a=${a#[}; a=${a%]}
+    case "$a" in
+      *:*) [ -n "$(ip -6 route show table all exact "$a/128" 2>/dev/null)" ] || return 0 ;;
+      *) [ -n "$(ip -4 route show table all exact "$a/32" 2>/dev/null)" ] || return 0 ;;
+    esac
+  done
+  return 1
+}
+# handoff IF PENDING IFINDEX: this handler's retry takes over the pending peers of IF (its setup's own launch, see $H),
+# under IF's lock (no setup or teardown of it meanwhile). IFINDEX is the link the previous retry served: a newer one
+# is a setup's since, whose own retry has the peers it didn't resolve. Only peers still without an endpoint go over.
 handoff() {
   [ -x /usr/bin/wg ] || return 1
   [ -f "$H" ] || return 1
-  x=$(cat "/sys/class/net/$1/ifindex" 2>/dev/null)
-  case "$x" in ''|*[!0-9]*) return 1 ;; esac
   n=$(uci -q get "network.$1.nohostroute")
   (
     # shellcheck disable=SC2034 # read by the handler it sources
@@ -24,18 +50,27 @@ handoff() {
     # shellcheck source=/dev/null
     . "$H" || exit 1
     wireguard_rundir || exit 1
+    wireguard_lock "$1"
+    x=$(cat "/sys/class/net/$1/ifindex" 2>/dev/null)
+    case "$x" in ''|*[!0-9]*) exit 1 ;; esac
+    [ "$x" = "$3" ] || exit 0
     # netifd may have set the interface up again under this handler already: its own retry has the peers then
     if [ -f "$WG_RUN/$1.retry.pid" ]; then
       read -r p < "$WG_RUN/$1.retry.pid"
       [ -n "$p" ] && wireguard_is_retry "$p" "$1" && exit 0
     fi
-    cp "$2" "$WG_RUN/$1.pending" || exit 1
+    cp "$2" "$WG_RUN/$1.pending.handoff" || exit 1
+    wg show "$1" endpoints 2>/dev/null | awk -F'\t' '$2 == "(none)" { print $1 }' > "$WG_RUN/$1.pending.none" || exit 1
+    awk 'NR == FNR { n[$1] = 1; next } ($1 in n)' "$WG_RUN/$1.pending.none" "$WG_RUN/$1.pending.handoff" \
+      > "$WG_RUN/$1.pending" || exit 1
+    rm -f "$WG_RUN/$1.pending.handoff" "$WG_RUN/$1.pending.none"
+    [ -s "$WG_RUN/$1.pending" ] || { rm -f "$WG_RUN/$1.pending"; exit 0; }
     # in a session of its own (as netifd's child is outside any terminal): not opkg's process group, which a hangup of
     # the installer's terminal or a ^C while opkg goes on would end, the retry with it
     rm -f "$WG_RUN/$1.retry.pid"
     # shellcheck disable=SC2016 # expanded by the retry's shell
     INCLUDE_ONLY=1 start-stop-daemon -S -b -m -p "$WG_RUN/$1.retry.pid" -x /bin/sh -- \
-      -c '. "$4" && wireguard_retry_endpoints "$1" "$2" "$3"' "$WG_RETRY" "$1" "$x" "$n" "$H" || exit 1
+      -c '. "$4" && wireguard_retry_endpoints "$1" "$2" "$3"' "$WG_RETRY" "$1" "$x" "$n" "$H" 7>&- || exit 1
   )
 }
 if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
@@ -47,18 +82,28 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     # the retry ran as root (netifd's child): a PID that now belongs to another user is not it, whatever its arguments
     # (the real uid from status: /proc/PID itself is root's for any process that made itself non-dumpable)
     [ "$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "/proc/$pid/status" 2>/dev/null)" = 0 ] || continue
-    case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
+    case "$(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline")" in
       *"wireguard.sh wireguard setup $i "*)
+        x=$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)
         kill "$pid" 2>/dev/null || continue
+        # its TERM trap ends it once the command it is in returns (a ubus call, a resolution)
+        k=0
+        while kill -0 "$pid" 2>/dev/null && [ "$k" -lt 10 ]; do sleep 1; k=$((k + 1)); done
+        h=$(uci -q get "network.$i.nohostroute")
         p="$d/$i.pending"
-        # nothing pending: with nohostroute 1 nothing is left to do; otherwise it may have just resolved a name and not
-        # yet set the interface up again for the endpoint's host route, which is done here
-        if [ -s "$p" ] && [ ! -L "$p" ]; then
-          if handoff "$i" "$p"; then
+        # (its PID file goes alone just before it sets the interface up again; at its normal end, with the pending list)
+        if [ ! -f "$f" ] && [ -e "$p" ]; then
+          echo "wireguard: $i: the previous handler's retry was stopped while setting the interface up again"
+        elif [ "$h" != 1 ] && routes_owed "$i"; then
+          echo "wireguard: $i: a peer endpoint the previous handler's retry had resolved has no host route yet"
+        elif [ -s "$p" ] && [ ! -L "$p" ]; then
+          if handoff "$i" "$p" "$x"; then
             echo "wireguard: $i: this handler's background retry took over the peer endpoints the previous one was retrying"
             continue
           fi
-        elif [ "$(uci -q get "network.$i.nohostroute")" = 1 ]; then
+        # nothing pending: with nohostroute 1 nothing is left to do; otherwise it may have just resolved a name and not
+        # yet set the interface up again for the endpoint's host route, which is done here
+        elif [ "$h" = 1 ]; then
           continue
         fi
         echo "wireguard: restarting $i, whose peer endpoint the previous handler was still retrying"

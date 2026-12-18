@@ -386,15 +386,20 @@ reconcile_pending() {
 	# on, nothing of it runs. When they are its layout (the confirm saved it already, or the plan of it finds nothing
 	# to change), it was confirmed. Otherwise the files are neither (changed since): both layouts' rules stay, as
 	# after a rollback_failed
+	# (The plan checks the foreign options against those the admission's plan holds, armed.foreign: the change may
+	# itself have moved one, which the last confirmed record, foreign, doesn't know yet. Its outputs go to a directory
+	# of their own, so $R/foreign stays the last plan's.)
 	if [ -z "$_pst" ] && [ -f "$S/armed.sums" ] && ! ( cd /etc/config && sha256sum -c "$S/armed.sums" ) >/dev/null 2>&1; then
 		_pst=lost_live
+		_lf=""
+		[ -f "$S/armed.foreign" ] && _lf="$S/armed.foreign"
 		if cmp -s "$S/armed.want" "$S/applied" 2>/dev/null; then
 			_pst=lost_saved
-		elif mkdir -p "$R" && [ "$(TS_PLAN_WANT="$S/armed.want" lua "$D/ts-plan.lua" plan "$S" "$R/lost.batch" \
-			"$R/lost.reload" 2>/dev/null | sed -n 's/^changes //p')" = 0 ]; then
+		elif mkdir -p "$R/lost" && [ "$(TS_PLAN_WANT="$S/armed.want" TS_PLAN_FOREIGN="$_lf" lua "$D/ts-plan.lua" plan "$S" \
+			"$R/lost/batch" "$R/lost/reload" 2>/dev/null | sed -n 's/^changes //p')" = 0 ]; then
 			_pst=lost_saved
 		fi
-		rm -f "$R/lost.batch" "$R/lost.reload"
+		rm -rf "${R:?}/lost"
 	fi
 	# the token lives in tmpfs: a service restart (the init script empties $R), a reboot or a package upgrade loses it,
 	# and the change can't be confirmed; it rolls back at its deadline
@@ -406,7 +411,11 @@ reconcile_pending() {
 		confirmed_tail "$_pid" "confirmed $_pid" ;;
 	rollback_failed)
 		rbfail_keep "$_pid" || { log "apply: $_pid's layout could not be kept in $S/rbfail; kept pending"; return 0; }
+		# both layouts' rules in now (after a boot the filter table is empty), before the record goes
+		eb_sync "$S/applied" || { log "apply: $_pid: the isolation rules of both layouts could not be installed; kept pending"; return 0; }
 		pending_drop
+		# the boot guard's lasting record of a failed restore, if any: recorded here now
+		"$AR" forget "$_pid" >/dev/null 2>&1
 		setlast "rollback_failed $_pid (${_tl}the isolation rules of both layouts stay: check the running state, then" \
 			"'$D/ts.sh recovered', or tear down)" ;;
 	lost_saved)
@@ -414,6 +423,7 @@ reconcile_pending() {
 	lost_live)
 		rbfail_keep "$_pid" || { log "apply: $_pid's layout could not be kept in $S/rbfail; kept pending"; return 0; }
 		_lp=$(sed 's/^[0-9a-f]*  //' "$S/armed.sums" | tr '\n' ' ')
+		eb_sync "$S/applied" || { log "apply: $_pid: the isolation rules of both layouts could not be installed; kept pending"; return 0; }
 		pending_drop
 		setlast "rollback_failed $_pid (apply-rollback's record of it is gone, a reboot, and [${_lp% }] are neither the" \
 			"files it was admitted on nor its layout: changed since; the isolation rules of both layouts stay: '$D/ts.sh" \

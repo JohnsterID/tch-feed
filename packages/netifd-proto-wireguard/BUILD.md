@@ -53,3 +53,10 @@
   `nohostroute` isn't 1 (the previous retry may have resolved a name and not yet added its host route), is the
   interface set up again at once. It takes a recorded PID as that retry only when the process is root's
   and its command line is that interface's retry.
+- `2026.12.15-1` (review round 7): the setup and teardown of an interface, and the postinst's handoff, take turns under
+  a lock of its own (`flock`, `/var/run/wireguard-netifd/IF.lock`; the teardown waits at most 3 s, inside netifd's
+  teardown timeout, a setup 30 s; every background process is started without it), so a setup during the upgrade
+  keeps its pending peers and retry. The postinst waits for the previous retry to end, hands over only the peers that
+  still have no endpoint on the link it served, and sets the interface up again instead when that retry was stopped
+  between its down and its up, or when a peer whose `endpoint_host` is a name has an endpoint without a host route
+  (with `nohostroute` not 1; a dial-in peer's learned endpoint is never routed and doesn't count).

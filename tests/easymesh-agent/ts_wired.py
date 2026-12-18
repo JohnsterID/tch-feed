@@ -998,6 +998,8 @@ network.ts_20.force_link='1'"""
               'if [ -f /tmp/w/mv-stall ] && [ "$2" = /etc/easymesh-agent/ts/want ]; then rm -f /tmp/w/mv-stall; sleep 15; fi\n'
               # the boot guard's restore of network fails (/tmp/w/mv-fail-boot)
               'if [ -f /tmp/w/mv-fail-boot ] && [ "$2" = /etc/config/network ]; then case "$1" in */.network.ar-boot) exit 1 ;; esac; fi\n'
+              # every restore of the boot guard fails (/tmp/w/mv-fail-boot-all: a full or read-only overlay)
+              'if [ -f /tmp/w/mv-fail-boot-all ]; then case "$1" in /etc/config/.*.ar-boot) exit 1 ;; esac; fi\n'
               # a power cut just after a confirm saved the layout (/tmp/w/mv-cut): ts.sh is killed there
               'if [ -f /tmp/w/mv-cut ] && [ "$2" = /etc/easymesh-agent/ts/applied ]; then rm -f /tmp/w/mv-cut; /bin/mv "$@"; '
               'kill -9 $PPID; exit 1; fi\n'
@@ -1036,7 +1038,9 @@ network.ts_20.force_link='1'"""
                   "cp-fail-applied", "mv-race", "mv-race.sh", "ar-failbackup", "mv-stall", "cp-fail-foreign", "ssd-fail",
                   "ar-cancel-hook", "ar-cancel-hook.run", "eb-del-fail", "fc-fail", "ar-fail", "flock-fail-at", "flock-n",
                   "cp-hook", "cp-hook.run", "eb-list-fail", "eb-del-seen", "rm-fail-rbfail", "mv-fail-boot", "b-running",
-                  "awk-hook", "awk-hook.run", "hrc", "cp-cut", "cp-admit-hook", "cp-admit-hook.run", "uci-hold", "uci-held", "mv-cut", "killed", "h1"):
+                  "awk-hook", "awk-hook.run", "hrc", "cp-cut", "cp-admit-hook", "cp-admit-hook.run", "uci-hold", "uci-held", "mv-cut", "killed", "h1",
+                  "mv-fail-boot-all", "mv-fail-state", "cut-timer-stall", "timer-stalled", "timer-go", "uci-batch-block",
+                  "uci-batch-ready", "uci-revert-fail"):
             if os.path.exists(w(n)):
                 os.remove(w(n))
         for n, t in SHIMS.items():
@@ -1353,8 +1357,10 @@ network.ts_20.force_link='1'"""
               re.search(r"^i2=ts-", o, re.M) and "/etc/easymesh-agent/ts/pre\n" in o and "/etc/easymesh-agent/ts/deferred\n" in o
               and "ts: No such file" in o and not files_equal_pre(), o + str(files_equal_pre()) + rd("log")[-1500:])
     # V6 (architecture, apply-rollback.sh boot guard): a power cut inside the window, and the boot guard's restore of a
-    # file fails: not reported as rolled back (the state is rollback_failed). The guard goes all the same: kept, it
-    # would put the old bytes back at a later boot over everything confirmed since (review of the fix)
+    # file fails: not reported as rolled back (the state is rollback_failed). The guard's backups go all the same: kept,
+    # they would put the old bytes back at a later boot over everything confirmed since (review of the fix); its
+    # directory stays as a lasting record of the failure (review round 7), which 'status' reads after a further
+    # reboot and 'forget' drops
     fresh3()
     open(p.path("etc/init.d/tsfake"), "w").write("#!/bin/sh\nexit 0\n")
     os.chmod(p.path("etc/init.d/tsfake"), 0o755)
@@ -1369,12 +1375,15 @@ network.ts_20.force_link='1'"""
                "grep -q '^state=reloaded' && break; sleep 1; n=$((n+1)); done; echo tsv6=$(uci -q get network.lan.tsv6); "
                "for f in /tmp/apply-rollback/ts-dboot/timer.pid /tmp/apply-rollback/ts-dboot/worker.pid; do "
                "kill -9 $(cat $f) 2>/dev/null; done; sleep 1; rm -rf /tmp/apply-rollback; touch /tmp/w/mv-fail-boot; "
-               + BOOT.format(n=1) + "/bin/rm -f /tmp/w/mv-fail-boot", timeout=200)
+               + BOOT.format(n=1) + "/bin/rm -f /tmp/w/mv-fail-boot; d=/etc/apply-rollback/ts-dboot; "
+               "[ -d $d ] && [ ! -e $d/pkgs ] && ! ls $d/*.raw >/dev/null 2>&1 && echo record=kept; rm -rf /tmp/apply-rollback; "
+               "echo st2=$(" + REAL_AR + " status ts-dboot | sed -n 's/^state=//p'); " + REAL_AR + " forget ts-dboot >/dev/null; "
+               "echo left=$(ls -d $d 2>/dev/null | wc -l)", timeout=200)
     os.remove(p.path("etc/init.d/tsfake"))
-    rep.check("apply-rollback boot guard: a restore that fails at boot is rollback_failed (logged), and neither the "
-              "guard nor the hook stays for a later boot",
+    rep.check("apply-rollback boot guard: a restore that fails at boot is rollback_failed (logged); neither its backups "
+              "nor the hook stay for a later boot, its record does until 'forget'",
               "tsv6=1" in o and "st1=rollback_failed" in o and "tsv61=1" in o and "99-apply-rollback: No such file" in o
-              and "ts-dboot: No such file" in o and o.rstrip().endswith("1"), o)
+              and re.search(r"^1$", o, re.M) and "record=kept" in o and "st2=rollback_failed" in o and "left=0" in o, o)
     # --- review round 6 (each case reproduced on the code before the fix)
     RA = "export EASYMESH_TS_AR=" + REAL_AR + " AR_USB_GLOB=/nonexistent/*; "
     T60 = "uci set easymesh_agent.main.ts_timeout=60; uci commit easymesh_agent; "
@@ -1383,10 +1392,13 @@ network.ts_20.force_link='1'"""
            "n=$((n+1)); done; echo $1=$s; }; ")
     # the admission is 400 s old (the start gave up at 60 s; the cutoff is 300 s)
     OLD = "a=/etc/easymesh-agent/ts/armed.at; echo $(( $(cat $a) - 400 )) > $a; "
-    # a power cut: tmpfs is gone, the stock S10boot sources the boot hook (if any), uptime starts again
+    # a power cut: tmpfs is gone, the stock S10boot sources the boot hook (if any), uptime starts again, and the bridge
+    # filter table is the boot's (the stock FORWARD rule alone, no EM_TS), so a check after it sees only the rules a
+    # TS command installed since
     CUT = ("rm -rf /tmp/apply-rollback /var/run/easymesh-agent; [ -f /etc/uci-defaults/99-apply-rollback ] && "
            "( cd /etc/uci-defaults && ( . ./99-apply-rollback ) && rm -f 99-apply-rollback ); "
-           "a=/etc/easymesh-agent/ts/armed.at; [ -f $a ] && echo $(( $(cat $a) + 100000 )) > $a; ")
+           "a=/etc/easymesh-agent/ts/armed.at; [ -f $a ] && echo $(( $(cat $a) + 100000 )) > $a; "
+           "rm -f /tmp/w/eb/EM_TS /tmp/w/eb/EM_TS.policy; echo '-p 0x888e -j DROP' > /tmp/w/eb/FORWARD; ")
     NET = "uci -q get wireless.wl0_1.network"
     net0 = sh(NET)[1].strip()
     # another process holds wireless's uci lock as the transaction is admitted (the stock uci waits for it: an
@@ -1396,6 +1408,31 @@ network.ts_20.force_link='1'"""
         "touch /tmp/w/uci-hold\n( exec 7>>/etc/config/wireless; flock -x 7; touch /tmp/w/uci-held; "
         "while [ -f /tmp/w/uci-hold ]; do sleep 1; done ) >/dev/null 2>&1 &\n"
         "n=0; while [ ! -f /tmp/w/uci-held ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done\n")
+    # shims in the root itself for rounds 6 and 7 only (apply-rollback sets its own PATH): uci (a staging that stops at a
+    # known point; a revert that fails), cut (the timer's first cut, its deadline: stalled there with its worker
+    # killed, until /tmp/w/timer-go) and mv (apply-rollback can't write a transaction's state: /tmp/w/mv-fail-state)
+    RSHIMS = {
+        "sbin/uci": ("#!/bin/sh\nif [ \"$1\" = revert ] && [ -f /tmp/w/uci-revert-fail ]; then echo 'uci: I/O error' >&2; exit 1; fi\n"
+                     "if [ \"$1\" = batch ] && [ -f /tmp/w/uci-batch-block ]; then rm -f /tmp/w/uci-batch-block; /sbin/uci.real \"$@\"; "
+                     "touch /tmp/w/uci-batch-ready; while [ -f /tmp/w/uci-batch-ready ]; do sleep 1; done; exit 0; fi\n"
+                     "exec /sbin/uci.real \"$@\"\n"),
+        "usr/bin/cut": ("#!/bin/sh\nif [ -f /tmp/w/cut-timer-stall ]; then case \"$(tr '\\0' ' ' </proc/$PPID/cmdline 2>/dev/null)\" in *' _timer '*)\n"
+                        "rm -f /tmp/w/cut-timer-stall; d=$(tr '\\0' '\\n' </proc/$PPID/cmdline | tail -n 1); kill -9 $(cat $d/worker.pid) 2>/dev/null; "
+                        "touch /tmp/w/timer-stalled; n=0; while [ ! -f /tmp/w/timer-go ] && [ $n -lt 400 ]; do sleep 1; n=$((n+1)); done ;; esac; fi\n"
+                        "exec /bin/busybox cut \"$@\"\n"),
+        "bin/mv": ("#!/bin/sh\nif [ -f /tmp/w/mv-fail-state ]; then case \"$1\" in /tmp/apply-rollback/*/state.tmp) exit 1 ;; esac; fi\n"
+                   "exec /bin/busybox mv \"$@\"\n"),
+    }
+    rsaved = {}
+    for rel, text in RSHIMS.items():
+        f = p.path(rel)
+        if os.path.islink(f):
+            rsaved[rel] = os.readlink(f)
+            os.remove(f)
+        else:
+            os.rename(f, f + ".real")
+        open(f, "w").write(text)
+        os.chmod(f, 0o755)
     # W1 (architecture, major): the worker stalls past the 300 s cutoff and then goes on: the layout it brings up has
     # its isolation rules
     fresh3()
@@ -1460,23 +1497,6 @@ network.ts_20.force_link='1'"""
               "the next change goes through",
               "st1=refused_aborted armed=0" in o and "lock: No such file" in o and re.search(r"^confirmed ts-", o, re.M)
               and ("net=%s\n" % net0) not in o, o + rd("log")[-2500:])
-    # W1f: the worker dies once its 'uci batch' has staged something, the state still created: given up at the
-    # cutoff with the staging reverted (a later plan would otherwise take the staged layout as the files'), and the
-    # next change goes through
-    fresh3()
-    rc, o = sh(SETUP + T60 + RA + ARS + "rm -rf /tmp/.uci; mkdir -p /tmp/.uci; "
-               "( while :; do for f in /tmp/.uci/*; do [ -s \"$f\" ] && break 2; done; done; "
-               "for f in /tmp/apply-rollback/ts-*/worker.pid; do kill -9 $(cat $f); done; echo killed > /tmp/w/killed ) & "
-               + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); cat /tmp/w/killed; "
-               "echo st0=$(ars $i); echo changes0=$(uci changes | wc -l); " + OLD + TS + "status >/dev/null; "
-               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); "
-               "ls -d /tmp/apply-rollback/lock 2>&1; echo changes1=$(uci changes | wc -l); "
-               + M + "reload; echo net=$(" + NET + "); " + TS + "status | sed -n '/^--- last/,+1p'", timeout=400)
-    rep.check("ts: a worker that died with its staging half done is given up at the cutoff, the staging reverted, and "
-              "the next change goes through",
-              "killed" in o and re.search(r"^st0=(created|staged)$", o, re.M) and not re.search(r"^changes0=0$", o, re.M)
-              and "st1=refused_aborted armed=0" in o and "lock: No such file" in o and "changes1=0" in o
-              and re.search(r"^confirmed ts-", o, re.M) and ("net=%s\n" % net0) not in o, o + rd("log")[-2500:])
     # W1g: the dead worker's PID now belongs to another process: it doesn't count as the worker
     fresh3()
     rc, o = sh(SETUP + T60 + RA + ARS + "cp /tmp/w/admit-hold.sh /tmp/w/cp-admit-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
@@ -1591,6 +1611,96 @@ network.ts_20.force_link='1'"""
     took = re.search(r"took=(\d+)", o)
     rep.check("ts: 'links' during an apply with a change on its way doesn't wait for the apply lock and succeeds",
               "WANT-DIFFERS" in o and "lrc=0" in o and took and int(took.group(1)) <= 10, o)
+    # --- review round 7 (each case reproduced on the code before the fix)
+    BOOT = CUT
+    LASTL = TS + "status | sed -n '/^--- last/,+1p;/^rollback_failed=/p;/^pending=/p'"
+    # X1 (architecture, major): a manual change pending, the boot guard's restore fails at the boot (the change's
+    # files stay), and the power goes again before ts.sh has looked: not taken as confirmed; both layouts' rules
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "echo st0=$(ars $i); for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do "
+               "kill -9 $(cat $f) 2>/dev/null; done; sleep 1; touch /tmp/w/mv-fail-boot-all; " + BOOT + "echo st1=$(ars $i); "
+               "rm -f /tmp/w/mv-fail-boot-all; " + BOOT + "echo net=$(" + NET + "); "
+               # the boot guard's record (its directory, left without pkgs or backups), then dropped by ts.sh (forget)
+               "[ -d /etc/apply-rollback/$i ] && [ ! -e /etc/apply-rollback/$i/pkgs ] && ! ls /etc/apply-rollback/$i/*.raw "
+               ">/dev/null 2>&1 && echo rec=kept; " + LASTL + "; echo rec2=$(ls -d /etc/apply-rollback/$i 2>/dev/null | wc -l); "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.x1", timeout=300)
+    live = re.search(r"^net=(\S+)$", o, re.M)
+    rep.check("ts: the boot guard's restore failed, then a second power cut before ts.sh looked: the change is not "
+              "taken as confirmed; both layouts' rules; the boot guard's record is dropped once ts.sh has read it",
+              "st0=reloaded" in o and "st1=rollback_failed" in o and live and live.group(1) != net0
+              and "rec=kept" in o and "rec2=0" in o and not re.search(r"^confirmed ", o, re.M) and "rollback_failed=" in o and WL0("x1")
+              and all(l in eb("x1") for l in eb("before")) and eb("before"), o + "\nx1 %s\n" % eb("x1") + rd("log")[-2500:])
+    # X1b: the same with a single boot (apply-rollback's record says rollback_failed): both layouts' rules are in at
+    # once, not only at the next sync
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-all; " + BOOT + "rm -f /tmp/w/mv-fail-boot-all; echo st1=$(ars $i); "
+               + LASTL + "; cp /tmp/w/eb/EM_TS /tmp/w/eb.x1b", timeout=300)
+    rep.check("ts: the boot guard's restore failed: after the boot the first status puts both layouts' rules in",
+              "st1=rollback_failed" in o and "rollback_failed=" in o and WL0("x1b")
+              and all(l in eb("x1b") for l in eb("before")), o + "\nx1b %s\n" % eb("x1b") + rd("log")[-2000:])
+    # X2 (apply-rollback.sh:1015): the worker dies after it launched the timer and before the timer wrote its PID;
+    # abort (at the cutoff) must not report success while that timer can still restore the files: a change made
+    # after the abort stays
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "touch /tmp/w/cut-timer-stall; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); ls /tmp/w/timer-stalled; echo st0=$(ars $i) tpid=$(ls /tmp/apply-rollback/$i/timer.pid 2>/dev/null | wc -l); "
+               + OLD + TS + "status >/dev/null; echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); "
+               "uci set wireless.wl0_1.ssid=after-abort; uci commit wireless; touch /tmp/w/timer-go; sleep 5; "
+               "arw $i 'rolled_back rollback_failed confirmed'; echo ssid=$(uci -q get wireless.wl0_1.ssid)", timeout=500)
+    rep.check("apply-rollback abort: a timer that hadn't written its PID yet restores nothing after abort succeeded",
+              "timer-stalled" in o and "st0=staged tpid=0" in o
+              and ("armed=1" in o or "ssid=after-abort\n" in o), o + rd("log")[-2500:])
+    # X3 (apply-rollback.sh:1026; it replaces W1f, whose watcher of /tmp/.uci raced the worker, ts_wired.py:1469):
+    # the worker dies with its staging done (the uci shim stops it right after its 'uci batch', the state still
+    # created), and abort's revert fails: abort fails and keeps the transaction; once the revert works, it is given up
+    # with nothing staged and apply-rollback's lock let go, and the next change goes through
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "touch /tmp/w/uci-batch-block; ( " + M + "isolate_ap add 1 20 2 wl0_1 ) & ap=$!; "
+               "n=0; while [ ! -f /tmp/w/uci-batch-ready ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); kill -9 $(cat /tmp/apply-rollback/$i/worker.pid); rm -f /tmp/w/uci-batch-ready; "
+               "wait $ap; echo st0=$(ars $i) changes0=$(uci changes | wc -l); touch /tmp/w/uci-revert-fail; " + OLD + TS + "status >/dev/null; "
+               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l) changes1=$(uci changes | wc -l); "
+               "rm -f /tmp/w/uci-revert-fail; " + TS + "status >/dev/null; "
+               "echo st2=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l) changes2=$(uci changes | wc -l); "
+               "ls -d /tmp/apply-rollback/lock 2>&1; " + M + "reload; echo net=$(" + NET + "); " + LASTL, timeout=400)
+    rep.check("apply-rollback abort: a revert that fails keeps the transaction (abort fails); once it works, nothing is "
+              "left staged and the next change goes through",
+              re.search(r"^st0=created changes0=[1-9]", o, re.M) and re.search(r"^st1=created armed=1 changes1=[1-9]", o, re.M)
+              and "st2=refused_aborted armed=0 changes2=0" in o and "lock: No such file" in o and re.search(r"^confirmed ts-", o, re.M)
+              and ("net=%s\n" % net0) not in o, o + rd("log")[-2500:])
+    # X4 (apply-rollback.sh:1029): abort can't write refused_aborted: it fails and keeps its lock; the next try works
+    fresh3()
+    rc, o = sh(SETUP + T60 + RA + ARS + "cp /tmp/w/admit-hold.sh /tmp/w/cp-admit-hook; " + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); kill -9 $(cat /tmp/apply-rollback/$i/worker.pid); sleep 1; "
+               "rm -f /tmp/w/uci-hold; touch /tmp/w/mv-fail-state; " + OLD + TS + "status >/dev/null; rm -f /tmp/w/mv-fail-state; "
+               "echo st1=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); " + TS + "status >/dev/null; "
+               "echo st2=$(ars $i) armed=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l); ls -d /tmp/apply-rollback/lock 2>&1",
+               timeout=400)
+    rep.check("apply-rollback abort: when refused_aborted can't be written, abort fails (ts.sh keeps its record); the "
+              "next abort gives it up",
+              "st1=created armed=1" in o and "st2=refused_aborted armed=0" in o and "lock: No such file" in o,
+              o + rd("log")[-2000:])
+    # X5 (ts.sh:393): a BSS moves from VID 20 to 30, the power goes after the confirm and before ts.sh saved the
+    # layout and its held options: after the boot the move is confirmed (the plan checks the admitted held options)
+    fresh3()
+    rc, o = sh(SETUP + M + "create 30; " + M + "keep 1 20 30; " + M + "reload; echo net1=$(uci -q get wireless.wl1_1.network); "
+               + T60 + RA + ARS + "touch /tmp/w/cp-cut; " + TS + "isolate_ap add 1 30 5 wl1_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "echo st0=$(ars $i); " + BOOT + "echo net=$(uci -q get wireless.wl1_1.network); " + LASTL + "; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.x5; " + TS + "reload; " + LASTL, timeout=400)
+    rep.check("ts: a confirmed move of a BSS between VIDs, power lost before the layout was saved: confirmed after the "
+              "boot, and a reload refuses nothing",
+              "net1=ts_20" in o and "st0=confirmed" in o and "net=ts_30" in o and re.search(r"^confirmed ts-", o, re.M)
+              and "rollback_failed=" not in o and "changed outside TS" not in o, o + rd("log")[-2500:])
+    for rel in RSHIMS:
+        f = p.path(rel)
+        os.remove(f)
+        if rel in rsaved:
+            os.symlink(rsaved[rel], f)
+        else:
+            os.rename(f + ".real", f)
     for n in SHIMS:
         os.remove(w("bin/" + n))
     fresh3()

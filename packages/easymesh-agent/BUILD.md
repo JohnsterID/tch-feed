@@ -44,7 +44,14 @@ worker that hasn't started (it then never applies the change) or undoes one that
 change pending with both rule sets. A recorded PID counts as the worker or timer only with its command line. The
 record also holds the SHA-256 of the files the change was admitted on: when apply-rollback's own record is gone after
 a reboot and no boot guard restored the change (a confirm cut short by a power loss), files that are the change's
-layout finish it as confirmed, and files that are neither keep both layouts' rules, as after a `rollback_failed`.
+layout finish it as confirmed, and files that are neither keep both layouts' rules, as after a `rollback_failed`
+(checked against the held options the change was admitted with, so a confirmed move of a BSS doesn't read as an
+outside edit). `abort` and the dead-man timer each claim the transaction (`timer.claim`) and the first decides, so a
+timer started by a worker that died restores nothing once abort has succeeded; abort fails, and keeps the
+transaction, when a revert fails, something is still staged or its result can't be written. A boot guard that could
+not restore a change keeps its directory, without its backups, as a lasting record: after a further reboot `status`
+still says `rollback_failed` (ts.sh drops the record with `forget` once it has read it), also on a full overlay.
+`lost_live` and `rollback_failed` put both layouts' rules in at once, and keep their record when they can't.
 `ts.sh links` re-syncs the rules under the apply lock when they are due (with a change on its way, the apply syncs
 them). The lock files stay in `/var/lock`, also when the package is removed. A teardown
 holds the apply lock until its rules are removed. Writers of the wanted layout take turns under

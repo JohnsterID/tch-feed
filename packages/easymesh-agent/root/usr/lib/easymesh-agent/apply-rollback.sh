@@ -26,7 +26,10 @@
 # the raw backup in /etc/apply-rollback/<id>/ plus /etc/uci-defaults/
 # 99-apply-rollback. The stock S10boot sources every uci-defaults file before
 # S20network starts, so an unconfirmed change is reverted at the next boot.
-# Cancel and rollback both remove the guard. `-g 0` disables it.
+# Cancel and rollback both remove the guard. `-g 0` disables it. A restore that
+# fails at the boot leaves the guard's directory without its backups (which frees
+# their space, so the record fits on a full overlay) as a lasting record: `status`
+# still says rollback_failed after a further reboot (until `forget`).
 #
 # It never touches flash banks, /proc/banktable, mtd, passwords or keys: batch
 # lines that name a password/key-like option are refused, and reload lines are
@@ -44,6 +47,8 @@
 #   apply-rollback.sh rollback-now ID           restore now
 #   apply-rollback.sh unlock ID                 clear a stale lock (no live process)
 #   apply-rollback.sh abort ID                  give up a transaction whose worker never got going
+#   apply-rollback.sh forget ID                 drop the boot guard's lasting record of a failed restore
+#                                               (its directory, left without pkgs or backups)
 #
 # Exit codes: 0 ok, 2 usage/invalid input, 3 refused (busy, dirty, id reused),
 # 4 batch failed (nothing committed), 5 other failure, 6 too late (rolled back).
@@ -101,10 +106,13 @@ say() { printf '%s\n' "$*"; }
 
 die() { say "error=$2" >&2; exit "$1"; }
 
+# set_state STATE: 1 when the state file could not be written (the old state stays)
 set_state() {
-	printf '%s\n' "$1" >"$DIR/state.tmp" && mv "$DIR/state.tmp" "$DIR/state"
+	_ss=0
+	{ printf '%s\n' "$1" >"$DIR/state.tmp" && mv "$DIR/state.tmp" "$DIR/state"; } || _ss=1
 	[ -n "$USBD" ] && printf '%s\n' "$1" >"$USBD/state" 2>/dev/null
-	log "state=$1"
+	if [ "$_ss" -eq 0 ]; then log "state=$1"; else log "state=$1 could not be written"; fi
+	return "$_ss"
 }
 
 get_state() { cat "$1/state" 2>/dev/null || printf 'none\n'; }
@@ -134,7 +142,8 @@ lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 
 valid_id() {
 	case "$1" in
-	''|*[!A-Za-z0-9._-]*|.*|-*|lock|bin|in) return 1 ;;
+	# boot-guard.log and *.tmp are names in the boot guard's directory
+	''|*[!A-Za-z0-9._-]*|.*|-*|lock|bin|in|boot-guard.log|*.tmp) return 1 ;;
 	esac
 	[ "${#1}" -le 48 ]
 }
@@ -477,8 +486,15 @@ for _d in "\$_g"/*; do
 	mkdir -p "/tmp/apply-rollback/\$_id"
 	if [ -n "\$_bad" ]; then
 		echo rollback_failed >"/tmp/apply-rollback/\$_id/state"
+		# lasting, unlike tmpfs: a further reboot before anyone looked must not read as a change kept. The guard's
+		# directory stays as the record, without its backups and pkgs (a later boot restores nothing from it); removing
+		# them first frees the space a full overlay lacked
+		rm -f "\$_d"/*.raw "\$_d/pkgs"
+		echo rollback_failed >"\$_d/failed" 2>/dev/null
+		sync
 		echo "\$(date) boot guard could not restore [\${_bad# }] for \$_id: the change may run; check it" >>"\$_g/boot-guard.log"
 		logger -t apply-rollback "boot guard could not restore [\${_bad# }] for \$_id" 2>/dev/null
+		continue
 	else
 		echo rolled_back_at_boot >"/tmp/apply-rollback/\$_id/state"
 		echo "\$(date) boot guard restored [\$(tr '\n' ' ' <"\$_d/pkgs")] for \$_id" >>"\$_g/boot-guard.log"
@@ -503,12 +519,20 @@ install_guard() {
 	log "boot guard installed: $GUARD_DIR/$ID + $HOOK"
 }
 
+# guards_left: 0 when a guard the boot hook would restore remains (a record of a failed restore has no pkgs and
+# needs no hook)
+guards_left() {
+	for _e in "$GUARD_DIR"/*; do
+		[ -f "$_e/pkgs" ] && return 0
+	done
+	return 1
+}
+
 remove_guard() {
 	[ "${GUARD:-0}" = 1 ] || return 0
 	rm -rf "${GUARD_DIR:?}/${ID:?}" "${GUARD_DIR:?}/${ID:?}.tmp"
 	# Only drop the hook when no other guarded transaction remains.
-	_left=$(ls "$GUARD_DIR" 2>/dev/null | grep -v '^boot-guard.log$')
-	[ -n "$_left" ] || rm -f "$HOOK"
+	guards_left || rm -f "$HOOK"
 	rmdir "$GUARD_DIR" 2>/dev/null
 	sync
 	log "boot guard removed"
@@ -911,6 +935,13 @@ cmd_timer() {
 	trap '' HUP PIPE
 	# Being told to stop is not a confirmation: fail closed.
 	trap 'do_rollback "timer got a TERM/INT signal"; exit 0' TERM INT
+	# abort may have given the transaction up after its worker died, before this timer got going: whichever of the two
+	# takes the timer's claim first decides. Taken before the PID is written, so a worker never commits under a timer
+	# that could still lose it.
+	if ! mkdir "$DIR/timer.claim" 2>/dev/null; then
+		log "timer: the transaction was given up before this timer started (abort); nothing done"
+		exit 0
+	fi
 	_dl=$(( $(now_up) + TIMEOUT ))
 	printf '%s\n' "$_dl" >"$DIR/deadline"
 	printf '%s\n' "$$" >"$DIR/timer.pid"
@@ -952,6 +983,15 @@ open_id() {
 }
 
 cmd_status() {
+	# after a reboot (tmpfs gone), a transaction whose boot-guard restore failed is known from its lasting record: its
+	# guard directory without pkgs (a guard is only ever renamed into place with them)
+	if valid_id "${1:-}" && [ ! -d "$ROOT/$1" ] && [ -d "$GUARD_DIR/$1" ] && [ ! -f "$GUARD_DIR/$1/pkgs" ]; then
+		say "id=$1"
+		say "state=rollback_failed"
+		say "boot_guard=none"
+		say "note=the boot guard could not restore it at an earlier boot ($GUARD_DIR/$1)"
+		exit 0
+	fi
 	open_id "${1:-}"
 	say "id=$ID"
 	say "state=$(get_state "$DIR")"
@@ -1012,24 +1052,63 @@ cmd_abort() {
 	# fence off a worker that hasn't started; a worker of a helper from before the claim never claims, so the checks
 	# below apply whether or not this claim was the first
 	mkdir "$DIR/claim" 2>/dev/null
-	if alive_as "$(pid_of "$DIR/worker.pid")" _worker || alive_as "$(pid_of "$DIR/timer.pid")" _timer; then
+	if alive_as "$(pid_of "$DIR/worker.pid")" _worker; then
 		say "state=$(get_state "$DIR")"
-		die 3 "the worker or the timer is running"
+		die 3 "the worker is running"
+	fi
+	# The worker launches no timer any more. One it launched may not have got going yet: taking the timer's claim
+	# first stops it for good (it exits at its start). A timer that claimed first may not have written its PID yet: it
+	# gets 5 s. A helper from before that claim has a timer that never claims: then its PID files decide (the
+	# start-stop-daemon one is written before the timer runs at all).
+	_tw=0
+	if mkdir "$DIR/timer.claim" 2>/dev/null; then
+		grep -q 'timer\.claim' "$DIR/apply-rollback.sh" 2>/dev/null || _tw=1
+	else
+		_tw=1
+		_i=0
+		while [ ! -s "$DIR/timer.pid" ] && [ "$_i" -lt 5 ]; do sleep 1; _i=$((_i + 1)); done
+	fi
+	if [ "$_tw" = 1 ] && { alive_as "$(pid_of "$DIR/timer.pid")" _timer || alive_as "$(pid_of "$DIR/timer.ssd.pid")" _timer; }; then
+		say "state=$(get_state "$DIR")"
+		die 3 "the timer is running"
 	fi
 	_s=$(get_state "$DIR")
 	case "$_s" in
 	created | staged) ;;
 	*) say "state=$_s"; die 3 "the worker went past staging" ;;
 	esac
-	# a worker that reached its 'uci batch' (the marker) may have staged all or part of it with the state still created
+	# a worker that reached its 'uci batch' (the marker) may have staged all or part of it with the state still created;
+	# every package is reverted, and the transaction is given up only once none has anything staged
 	if [ -e "$DIR/staging" ] || [ "$_s" = staged ]; then
-		for _p in $PKGS; do uci revert "$_p" >/dev/null 2>&1; done
+		_rv=0
+		for _p in $PKGS; do uci revert "$_p" >/dev/null 2>>"$DIR/log" || _rv=1; done
+		for _p in $PKGS; do [ -z "$(uci changes "$_p" 2>/dev/null)" ] || _rv=1; done
+		if [ "$_rv" -ne 0 ]; then
+			log "abort: the staging could not be reverted; kept (run abort again)"
+			say "state=$_s"
+			die 5 "the staging could not be reverted"
+		fi
 	fi
 	{ [ -d "$GUARD_DIR/$ID" ] || [ -d "$GUARD_DIR/$ID.tmp" ]; } && remove_guard
-	set_state refused_aborted
+	if ! set_state refused_aborted; then
+		say "state=$_s"
+		die 5 "refused_aborted could not be recorded; kept (run abort again)"
+	fi
 	release_lock
 	log "abort: the worker ended at $_s (or never started), before anything was committed; given up"
 	say "state=refused_aborted"
+}
+
+# forget ID: drop the lasting record of a boot-guard restore that failed (once its caller has recorded the outcome)
+cmd_forget() {
+	valid_id "${1:-}" || die 2 "bad ID"
+	# only a record: a guard that still holds its backups is not this command's
+	if [ -d "$GUARD_DIR/$1" ] && [ ! -f "$GUARD_DIR/$1/pkgs" ]; then
+		# the hook stays: forget takes no lock, so a transaction may be installing its guard, and a hook with no guard
+		# to restore does nothing at the next boot, which removes it
+		rm -rf "${GUARD_DIR:?}/$1" || die 5 "$GUARD_DIR/$1 could not be removed"
+	fi
+	say "forgotten=$1"
 }
 
 cmd_unlock() {
@@ -1051,7 +1130,8 @@ cancel) shift; cmd_cancel "$@" ;;
 rollback-now) shift; cmd_rollback_now "$@" ;;
 unlock) shift; cmd_unlock "$@" ;;
 abort) shift; cmd_abort "$@" ;;
+forget) shift; cmd_forget "$@" ;;
 _worker) shift; cmd_worker "$@" ;;
 _timer) shift; cmd_timer "$@" ;;
-*) say "usage: $0 preflight|check|start|status|cancel|rollback-now|unlock|abort ..." >&2; exit 2 ;;
+*) say "usage: $0 preflight|check|start|status|cancel|rollback-now|unlock|abort|forget ..." >&2; exit 2 ;;
 esac

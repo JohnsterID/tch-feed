@@ -217,7 +217,9 @@ end
 -- had moved the SSID back into).
 local held, held_out, released_ssid, released = {}, {}, {}, {}
 do
-  local f = io.open(sdir .. "/foreign")
+  -- TS_PLAN_FOREIGN: another record of them (ts.sh's recovery passes the admitted transaction's; unset or empty: this one)
+  local fp = os.getenv("TS_PLAN_FOREIGN")
+  local f = io.open((fp and fp ~= "") and fp or (sdir .. "/foreign"))
   if f then
     for l in f:lines() do local k, v = l:match("^([^\t]+)\t(.*)$"); if k then held[k] = v end end
     f:close()
