@@ -91,7 +91,15 @@ build_inside() {
      >> build-info.txt)
 }
 
+private_dir() {  # the documented directories are under /tmp: they must be ours and closed to other accounts
+  if [ ! -O "$1" ] || [ -n "$(find "$1" -maxdepth 0 -perm /go+w)" ]; then
+    echo "$1 is not owned by $(id -un) or is writable by its group or other accounts" >&2; exit 2
+  fi
+}
+
 check_inputs() {
+  # no links: Docker mounts these directories, and a link would resolve elsewhere in the container than here
+  [ -z "$(find "$CACHE/debs" "$CACHE/dl" "$CACHE/openwrt" -type l)" ] || { echo "links in $CACHE" >&2; exit 2; }
   (cd "$CACHE" && sha256sum --quiet -c "$MANIFEST") || { echo "input hash mismatch (see $MANIFEST)" >&2; exit 2; }
   local listed present
   listed="$(grep -c ' debs/' "$MANIFEST")"
@@ -144,6 +152,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$CACHE" ] || { echo "usage: $0 fetch --cache DIR | $0 build --cache DIR --work WORK --out OUT [--container-path P] [--install]" >&2; exit 64; }
 mkdir -p "$CACHE"; CACHE="$(cd "$CACHE" && pwd)"
+private_dir "$CACHE"
 case "$cmd" in
   fetch) fetch; exit;;
   build) ;;
@@ -157,6 +166,7 @@ PATCHES="$CACHE/openwrt/$OPENWRT_COMMIT/patches"
   || { echo "unlisted patch in $PATCHES" >&2; exit 2; }
 mkdir -p "$WORK" "$OUT"
 WORK="$(cd "$WORK" && pwd)"; OUT="$(cd "$OUT" && pwd)"
+private_dir "$WORK"; private_dir "$OUT"
 [ -z "$(ls -A "$WORK")" ] || { echo "WORK must be empty: $WORK" >&2; exit 64; }
 
 docker run --rm --network none \
@@ -165,8 +175,11 @@ docker run --rm --network none \
   -v "$WORK:$CPATH_IN" -v "$OUT:/out" \
   "$IMAGE" /bin/bash /script/build-openssl-shared.sh --inside "${JOBS:-8}" "$(id -u)" "$(id -g)"
 cat "$OUT/build-info.txt"
-got_c="$(sha256sum "$OUT/libcrypto.so.1.1" | cut -d' ' -f1)"
-got_s="$(sha256sum "$OUT/libssl.so.1.1" | cut -d' ' -f1)"
+# check and install a private copy, so what is installed is what was checked
+snap="$(mktemp -d)"; trap 'rm -rf "$snap"' EXIT
+cp "$OUT/libcrypto.so.1.1" "$OUT/libssl.so.1.1" "$snap/"
+got_c="$(sha256sum "$snap/libcrypto.so.1.1" | cut -d' ' -f1)"
+got_s="$(sha256sum "$snap/libssl.so.1.1" | cut -d' ' -f1)"
 if [ "$got_c" != "$PIN_LIBCRYPTO" ] || [ "$got_s" != "$PIN_LIBSSL" ]; then
   echo "built libraries differ from the pins (libcrypto $got_c, libssl $got_s)" >&2
   exit 1
@@ -175,6 +188,6 @@ echo "matches the pins"
 if [ "$INSTALL" = 1 ]; then
   dest="$REPO/packages/libopenssl1.1-upgrade/root/usr/lib/libopenssl1.1-upgrade"
   mkdir -p "$dest"
-  install -m 644 "$OUT/libcrypto.so.1.1" "$OUT/libssl.so.1.1" "$dest/"
+  install -m 644 "$snap/libcrypto.so.1.1" "$snap/libssl.so.1.1" "$dest/"
   echo "installed into $dest"
 fi

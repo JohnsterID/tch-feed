@@ -1,10 +1,10 @@
 Package: easymesh-agent
-Version: 2026.12.13-2
+Version: 2026.12.15-1
 Architecture: arm_cortex-a9
 Depends: wifimngr-tch (>= 2026.12.10-1)
 Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
 Source: packages/easymesh-agent; the daemons from IOPSYS ieee1905, map-agent and map-controller with easymesh/patches (scripts/build-easymesh.py)
-SourceDateEpoch: 1797120000
+SourceDateEpoch: 1797292800
 License: GPL-3.0-or-later AND BSD-3-Clause AND BSD-2-Clause AND ISC AND LGPL-2.1-only AND LGPL-2.1-or-later AND MIT AND OpenSSL AND SSLeay
 Section: net
 Priority: optional

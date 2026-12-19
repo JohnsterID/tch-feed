@@ -19,12 +19,26 @@
 #    whose name doesn't resolve is added without an endpoint (it can still connect in), and a background
 #    retry (back-off 5 s to 60 s, woken by /etc/hotplug.d/iface/90-wireguard-endpoints when another interface
 #    comes up) sets the endpoint once it resolves, then sets the interface up again so the endpoint gets its
-#    host route, as when the name resolves at setup. IP literal endpoints are applied as before.
+#    host route, as when the name resolves at setup. IP literal endpoints are applied as before;
+#  - runtime files (the setconf file with the keys, pending endpoints, the retry's PID) are kept in
+#    /var/run/wireguard-netifd (not wg's UAPI socket directory /var/run/wireguard), a directory of root's own
+#    (0700) that the handler checks before use, not in the world-writable /tmp: another local user (the stock
+#    nginx and dnsmasq run as non-root users) can't make the directory or put files or links in it first; the
+#    retry's PID is only trusted for this interface's own retry; a generated private_key goes to uci on
+#    stdin, not on a command line;
+#  - the background retry is a new shell that sources this file (INCLUDE_ONLY) and gets the interface name,
+#    its ifindex and nohostroute as arguments: netifd passes the interface's configuration, private_key
+#    included, as an argument of the handler, and a subshell would keep it in /proc/PID/cmdline, which any
+#    local user can read, for as long as a name doesn't resolve;
+#  - the setup and teardown of an interface hold its lock (wireguard_lock), which the package's postinst takes
+#    too when it hands a previous handler's pending peers to this handler's retry.
 # The UCI schema is otherwise the upstream one: interface options private_key, listen_port, addresses,
 # mtu, fwmark, ip6prefix, nohostroute, tunlink; wireguard_<interface> peer sections with public_key,
 # preshared_key, allowed_ips, route_allowed_ips, endpoint_host, endpoint_port, persistent_keepalive, disabled.
 
 WG=/usr/bin/wg
+WG_RUN=/var/run/wireguard-netifd
+WG_RETRY=wireguard-endpoint-retry	# the retry's $0, which its PID file is checked against
 if [ ! -x $WG ]; then
 	logger -t "wireguard" "error: missing wireguard-tools (${WG})"
 	exit 0
@@ -60,15 +74,51 @@ wireguard_endpoint_is_literal() {
 	return 0
 }
 
+# Makes sure $WG_RUN is a directory of our own (not a link, nobody else's, mode 0700) before anything in it is
+# read or written. /var/run is root's (0755), so this is a backstop: one that is not ours is moved aside and made again.
+wireguard_rundir() {
+	mkdir -m 0700 "${WG_RUN}" 2>/dev/null
+	if [ -L "${WG_RUN}" ] || [ ! -d "${WG_RUN}" ] || [ ! -O "${WG_RUN}" ]; then
+		logger -t wireguard -p daemon.warn "${WG_RUN} is not a directory of our own; moved aside"
+		mv -f "${WG_RUN}" "${WG_RUN}.unsafe.$$" 2>/dev/null
+		mkdir -m 0700 "${WG_RUN}" 2>/dev/null
+		if [ -L "${WG_RUN}" ] || [ ! -d "${WG_RUN}" ] || [ ! -O "${WG_RUN}" ]; then
+			logger -t wireguard -p daemon.err "cannot make ${WG_RUN} a directory of our own"
+			return 1
+		fi
+	fi
+	chmod 0700 "${WG_RUN}"
+}
+
+# Takes interface $1's lock (descriptor 7, in $WG_RUN, which wireguard_rundir checked first) for as long as this
+# process runs: its setup, its teardown and the postinst's handoff of a previous handler's peers then don't write its
+# pending list or retry PID at the same time. Every background process is started without it (7>&-): the retry, and
+# the name lookups, which outlive a setup netifd kills. Without flock, or after $2 s (default 30; the teardown waits 3,
+# inside netifd's teardown timeout), it goes on without the lock (logged).
+wireguard_lock() {
+	command -v flock >/dev/null 2>&1 || return 0
+	command exec 7>>"${WG_RUN}/$1.lock" || return 0
+	flock -w "${2:-30}" 7 || logger -t wireguard -p daemon.warn "$1: its lock was held for ${2:-30} s; going on without it"
+	return 0
+}
+
+# True if PID $1 is the background endpoint retry of interface $2 (see proto_wireguard_setup).
+wireguard_is_retry() {
+	case "$(tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline")" in
+		*" ${WG_RETRY} $2 "*) return 0 ;;
+	esac
+	return 1
+}
+
 # Stops a background endpoint retry of interface $1 (by the PID it recorded) and forgets its peers.
 wireguard_stop_retry() {
-	local pidfile="/tmp/wireguard/$1.retry.pid" pid
+	local pidfile="${WG_RUN}/$1.retry.pid" pid
 	if [ -f "${pidfile}" ]; then
 		read -r pid < "${pidfile}"
-		[ -n "${pid}" ] && grep -q wireguard.sh "/proc/${pid}/cmdline" 2>/dev/null && kill "${pid}" 2>/dev/null
+		[ -n "${pid}" ] && wireguard_is_retry "${pid}" "$1" && kill "${pid}" 2>/dev/null
 		rm -f "${pidfile}"
 	fi
-	rm -f "/tmp/wireguard/$1.pending" "/tmp/wireguard/$1.pending.new"
+	rm -f "${WG_RUN}/$1.pending" "${WG_RUN}/$1.pending.new"
 }
 
 # Applies the endpoint names deferred by proto_wireguard_setup_peer, all peers in parallel, one
@@ -85,7 +135,7 @@ wireguard_resolve_endpoints() {
 				echo "${key} ${endpoint} ${keepalive}" >> "${wg_pending}"
 				logger -t wireguard -p daemon.warn "${config}: endpoint ${endpoint} of peer ${key} doesn't resolve now; peer added without it, retrying in the background"
 			fi
-		) &
+		) 7>&- &
 	done < "${wg_eps}"
 	wait
 }
@@ -94,7 +144,7 @@ wireguard_resolve_endpoints() {
 # SIGUSR1 from the iface hotplug hook retries at once) until all resolve or the link is replaced.
 wireguard_retry_endpoints() {
 	local config="$1" ifindex="$2" nohostroute="$3"
-	local pending="/tmp/wireguard/${config}.pending" pidfile="/tmp/wireguard/${config}.retry.pid"
+	local pending="${WG_RUN}/${config}.pending" pidfile="${WG_RUN}/${config}.retry.pid"
 	local delay=5 now=0 sleeper="" resolved key endpoint keepalive
 	trap 'now=1; [ -n "${sleeper}" ] && kill "${sleeper}" 2>/dev/null' USR1
 	trap '[ -n "${sleeper}" ] && kill "${sleeper}" 2>/dev/null; exit 0' TERM
@@ -257,8 +307,11 @@ ensure_key_is_generated() {
 		oldmask="$(umask)"
 		umask 077
 		private_key="$("${WG}" genkey)"
-		uci -q set network."$1".private_key="$private_key" && \
-			uci -q commit network
+		# on stdin (a here-document is a pipe in ash), so the key never shows in a process's arguments
+		uci -q batch <<-EOF
+			set network.$1.private_key='${private_key}'
+			commit network
+		EOF
 		umask "$oldmask"
 	fi
 	return 0
@@ -266,7 +319,7 @@ ensure_key_is_generated() {
 
 proto_wireguard_setup() {
 	local config="$1"
-	local wg_dir="/tmp/wireguard"
+	local wg_dir="${WG_RUN}"
 	local wg_cfg="${wg_dir}/${config}"
 	local wg_eps="${wg_dir}/${config}.endpoints"
 	local wg_pending="${wg_dir}/${config}.pending"
@@ -295,6 +348,12 @@ proto_wireguard_setup() {
 	config_get ipv6 "${config}" "ipv6" 1
 	config_get log_level "${config}" "log_level"
 
+	if ! wireguard_rundir; then
+		proto_notify_error "${config}" NO_RUNTIME_DIR
+		proto_setup_failed "${config}"
+		exit 1
+	fi
+	wireguard_lock "${config}"
 	wireguard_stop_retry "${config}"
 	ip link del dev "${config}" 2>/dev/null
 
@@ -325,7 +384,6 @@ proto_wireguard_setup() {
 	proto_init_update "${config}" 1
 
 	umask 077
-	mkdir -p "${wg_dir}"
 	rm -f "${wg_eps}"
 	echo "[Interface]" > "${wg_cfg}"
 	echo "PrivateKey=${private_key}" >> "${wg_cfg}"
@@ -390,15 +448,19 @@ proto_wireguard_setup() {
 	proto_send_update "${config}"
 
 	if [ -s "${wg_pending}" ]; then
-		wireguard_retry_endpoints "${config}" "$(cat "/sys/class/net/${config}/ifindex" 2>/dev/null)" \
-			"${nohostroute}" </dev/null >/dev/null 2>&1 &
+		# a new shell, not a subshell: the handler's own arguments hold the private key (see the header)
+		local self="$0"
+		case "${self}" in /*) ;; *) self="${PWD}/${self#./}" ;; esac
+		INCLUDE_ONLY=1 /bin/sh -c '. "$4" && wireguard_retry_endpoints "$1" "$2" "$3"' "${WG_RETRY}" "${config}" \
+			"$(cat "/sys/class/net/${config}/ifindex" 2>/dev/null)" "${nohostroute}" "${self}" \
+			</dev/null >/dev/null 2>&1 7>&- &
 		echo $! > "${wg_dir}/${config}.retry.pid"
 	fi
 }
 
 proto_wireguard_teardown() {
 	local config="$1"
-	wireguard_stop_retry "${config}"
+	wireguard_rundir && wireguard_lock "${config}" 3 && wireguard_stop_retry "${config}"
 	ip link del dev "${config}" >/dev/null 2>&1
 }
 

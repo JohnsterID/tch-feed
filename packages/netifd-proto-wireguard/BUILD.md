@@ -7,14 +7,14 @@
   (`postinst`, `prerm`, the iface hotplug hook) are GPL-3.0-or-later.
 - Not based on `openwrt-25.12`: that version uses `wg syncconf` from stdin, `renew_handler` and `peer_detect`,
   which netifd 2020-03-26 (stock 20.3.c) doesn't have.
-- Target (stock 20.3.c MR21.1, VBNT-V and VCNT-A imports): netifd `2020-03-26-a250e254-1`, BusyBox 1.31.1,
-  `ip-full` 5.5.0 (`/sbin/ip`), `uci` 2020-01-27-e8d83732, `kmodloader` as `modprobe`/`insmod`, `/lib/netifd/netifd-proto.sh` sha256
-  `4a24e374…` (identical in both imports). The stock `uci` has no `-t`, so upstream's `private_key generate`
+- Target (stock 20.3.c MR21.1, VBNT-V and VCNT-A imports): netifd `2020-03-26-a250e254-1`, BusyBox 1.31.1, `ip-full`
+  5.5.0 (`/sbin/ip`), `uci` 2020-01-27-e8d83732, `kmodloader` as `modprobe`/`insmod`, `/lib/netifd/netifd-proto.sh`
+  sha256 `4a24e374…` (identical in both imports). The stock `uci` has no `-t`, so upstream's `private_key generate`
   fails there; this version commits the generated key only when no other network changes are staged.
 - Endpoint names (2026.10.11-2): upstream passes `Endpoint=<name>:<port>` to `wg setconf`, and wg retries a name
   that doesn't resolve 15 times with back-off (`WG_ENDPOINT_RESOLUTION_RETRIES`), about 155 s when DNS doesn't
-  answer, then fails the whole interface (OpenWrt issue #24511, open; openwrt-25.12 and main's ucode handler
-  behave the same). This version applies names after `setconf`, one attempt per peer
+  answer, then fails the whole interface (OpenWrt issue #24511; openwrt-25.12 behaves the same, main's ucode handler
+  leaves such an endpoint out since 18 November 2026). This version applies names after `setconf`, one attempt per peer
   (`WG_ENDPOINT_RESOLUTION_RETRIES=0`), adds a peer whose name fails without its endpoint and retries it in
   the background; `etc/hotplug.d/iface/90-wireguard-endpoints` (GPL-3.0-or-later) wakes the retry when another
   interface comes up. Details in the handler's header. OpenWrt's `wireguard_watchdog` (cron re-resolution of
@@ -33,9 +33,38 @@
   with scripted name resolution, `ubus`, `modprobe`, `logger`; compares with upstream's handler) and
   `tests/wireguard-tools/run.sh --handler` (the handler with the real ARM `wg` against wireguard-go, names through
   wg's own resolver).
-- `2026.12.12-1` ships the same files as `2026.10.11-3`; the control file gained `Maintainer` with an address, `Source` and
-  `SourceDateEpoch`.
-- `2026.12.14-1`: the handler declares `enabled` to netifd. netifd compares only declared options on a `network reload`, so
-  `option enabled '0'` had no effect on a running tunnel: peers that were connected stayed connected until the next
-  `ifdown` or boot (found with tch-gui-unhide's page, whose "enabled" switch does just that). OpenWrt's handler has no such
-  option.
+- `2026.12.12-1` ships the same files as `2026.10.11-3`; the control file gained `Maintainer` with an address, `Source`
+  and `SourceDateEpoch`.
+- `2026.12.14-1`: the handler declares `enabled` to netifd. netifd compares only declared options on a `network reload`,
+  so `option enabled '0'` had no effect on a running tunnel: peers that were connected stayed connected until the next
+  `ifdown` or boot (found with tch-gui-unhide's page, whose "enabled" switch does just that). OpenWrt's handler has no
+  such option.
+- `2026.12.15-1`: the handler's runtime files (the `wg setconf` file with the keys, the retry PID and endpoint lists)
+  are in `/var/run/wireguard-netifd`, a directory that must be root's own with mode 0700 (anything else there is
+  moved aside and logged), instead of `/tmp/wireguard`, which another account could create first. The background
+  endpoint retry is a new shell with only the interface name, its ifindex and `nohostroute` as arguments (as a
+  subshell of the handler it kept netifd's arguments, the interface configuration with `private_key`, in a command
+  line any account can read); it is signalled or stopped only when its command line is that interface's retry. A
+  generated private key reaches `uci` on standard input, not on a command line. `postinst` stops a retry that the
+  previous handler started and hands the peers it was still waiting for to this handler's retry (in a session of its
+  own, so a hangup of the installer's terminal doesn't end it), which then does what the previous one would have done
+  once a name resolves (the endpoint set in place with `nohostroute 1`, the interface set up again for its host route
+  otherwise), so the upgrade takes no tunnel down; only when that can't be done, or when nothing was pending and
+  `nohostroute` isn't 1 (the previous retry may have resolved a name and not yet added its host route), is the
+  interface set up again at once. It takes a recorded PID as that retry only when the process is root's
+  and its command line is that interface's retry.
+- `2026.12.15-1` (review round 7): the setup and teardown of an interface, and the postinst's handoff, take turns under
+  a lock of its own (`flock`, `/var/run/wireguard-netifd/IF.lock`; the teardown waits at most 3 s, inside netifd's
+  teardown timeout, a setup 30 s; every background process is started without it), so a setup during the upgrade
+  keeps its pending peers and retry. The postinst waits for the previous retry to end, hands over only the peers that
+  still have no endpoint on the link it served, and sets the interface up again instead when that retry was stopped
+  between its down and its up, or when a peer whose `endpoint_host` is a name has an endpoint without a host route
+  (with `nohostroute` not 1; a dial-in peer's learned endpoint is never routed and doesn't count).
+- `2026.12.15-1` (review round 8): the postinst reads every peer section (one without a public key, or disabled, is
+  skipped as the handler skips it) and hands over only rows the configuration still asks for (the same key, name,
+  port and keepalive), so a link this handler set up again since doesn't get back an endpoint taken out of it; a row
+  the configuration no longer asks for has the interface set up again from its configuration. A setup of the previous
+  handler still running under netifd is waited for (up to 15 s) before the rest. When
+  `/tmp/wireguard` isn't root's own directory (another account made it first, or a link), its files aren't read: the
+  previous handler's retries are found by their command line (root's, orphaned, that interface's setup), stopped, and
+  their interfaces set up again.

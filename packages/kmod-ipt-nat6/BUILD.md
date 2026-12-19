@@ -36,8 +36,8 @@ SNAT, DNAT and NETMAP for IPv6, but has no SNPT/DNPT, so `ip6t_NPT` has no users
   `nf_conn` overlay below. `--install` copies the modules only when all five match their pins; `--no-ct-overlay`
   builds with the public header for comparison and never installs. `--stock-modules` (optional, repeatable) runs
   the twin check below against a stock root's modules; the build refuses a mismatch.
-- Module sha256 (pinned in `build-kmod.py`, gcc 13.3.0-6ubuntu2~24.04): the modules that ran on a DJA0231 MR21.1 on
-  25 Nov 2026, reproduced byte for byte by this target (rebuilt from another work tree):
+- Module sha256 (pinned in `build-kmod.py`, gcc 13.3.0-6ubuntu2~24.04): the modules that ran on a DJA0231 MR21.1,
+  reproduced byte for byte by this target (rebuilt from another work tree):
 
   | Module | sha256 | `depends=` | Imports |
   |---|---|---|---|
@@ -72,20 +72,20 @@ offset only one side uses.
 | DJA0231 VCNT-A MR21.1 (`…dd8ba54e…`) | 38 (17, 8, 9, 4) | 0 |
 | DJA0230 VBNT-V MR21.1 (`…dd8ba54e…`) | 38 | 0 |
 | DJA0231 VCNT-A MR22.1 (`…7ccab18b…`) | 38 | 0 |
-| control: MR22.1, public header (`--no-ct-overlay`) | 38 | 3, all in `nf_nat_masquerade_ipv4` (`bcm_nat_help`, `device_cmp`, `nf_nat_masquerade_ipv4`): stock 212, built 208 |
+| control: MR22.1, public header (`--no-ct-overlay`) | 38 | 3 (below) |
 
-Without the overlay only `nf_nat_masquerade_ipv6` changes bytes; the other four are identical with and without it.
+The control's three differences are all in `nf_nat_masquerade_ipv4` (`bcm_nat_help`, `device_cmp`,
+`nf_nat_masquerade_ipv4`): stock 212, built 208. Without the overlay only `nf_nat_masquerade_ipv6` changes bytes; the
+other four are identical with and without it.
 
 **MR22.1.** The stock modules that define, use or sit next to `struct nf_conn` are byte-identical in the three roots
 (sha256 prefixes): `nf_conntrack` `391ae20c06c5`, `nf_conntrack_ipv6` `37ea8a00189a`, `nf_conntrack_netlink`
-`792c2bd3b2d0`, `nf_defrag_ipv6` `19983b6d63d5`, `nf_nat` `1282993dc514`, `xt_connmark` `9b7f257b82e3` (it reads
-the two marks at 204 and 208), `xt_nat` `6b917c2e19eb`, `ip6_tables` `8775862d8ada`, `xt_SKIPLOG` `af4fd4325a9a`, and
-the four twins (`nf_nat_ipv4` `8daace538d6e`, `nf_nat_masquerade_ipv4` `6f6b7381aba1`, `iptable_nat`
-`848c85623b66`, `ipt_MASQUERADE` `2df1b0904328`). The two kernels' export tables are identical, and the
-function-level comparison of the two kernel images (`docs/building.md`) found one layout change, in `struct
-user_struct`, which none of these modules uses. So the gate accepts both pins, as for the other kmods. The hardware
-runs below were on MR21.1. On 12 December 2026 a DJA0231 on MR22.1 ran the same modules: no client packet on the WAN in
-12,448 tunnelled ones, 156 of 156 ICMPv6 errors translated back, about 105 Mbit/s of TCP, a reboot and the removal.
+`792c2bd3b2d0`, `nf_defrag_ipv6` `19983b6d63d5`, `nf_nat` `1282993dc514`, `xt_connmark` `9b7f257b82e3` (it reads the two
+marks at 204 and 208), `xt_nat` `6b917c2e19eb`, `ip6_tables` `8775862d8ada`, `xt_SKIPLOG` `af4fd4325a9a`, and the four
+twins (`nf_nat_ipv4` `8daace538d6e`, `nf_nat_masquerade_ipv4` `6f6b7381aba1`, `iptable_nat` `848c85623b66`,
+`ipt_MASQUERADE` `2df1b0904328`). The two kernels' export tables are identical, and the function-level comparison of the
+two kernel images (`docs/building.md`) found one layout change, in `struct user_struct`, which none of these modules
+uses. So the gate accepts both pins, as for the other kmods. The same modules also ran on a DJA0231 on MR22.1.
 
 ## Autoload
 
@@ -117,8 +117,8 @@ of the tree exports is in a loaded one):
 - with a digit-prefixed name (`43-ipt-nat6`), `nf_nat_ipv6` and `nf_nat_masquerade_ipv6` are tried before `nf_nat` is
   in (a failed insert, "Unknown symbol" in the kernel log) and load in a retry.
 
-On the router (the DJA0231 reboot run below): all five in `lsmod` after a boot, no `failed to insert` from
-kmodloader in `logread`, no `Unknown symbol` in `dmesg`.
+On a DJA0231 after a boot: all five in `lsmod`, no `failed to insert` from kmodloader in `logread`, no `Unknown
+symbol` in `dmesg`.
 
 ## Install, upgrade, removal
 
@@ -177,37 +177,20 @@ four sources are compiled unchanged.
 without its leading newline, prerm never cutting, `-D -f ipv6`, a preinst accepting any kernel, forward unload order,
 no duplicate check) each fail 1 to 9 checks.
 
-Hardware, a DJA0231 VCNT-A MR21.1 on 25 Nov 2026, with odhcpd relay mode for LAN
-IPv6 and a WireGuard client tunnel (one LAN client's IPv6 policy-routed into it):
-- the same module bytes loaded by hand first: UDP and TCP (80.8 and 108 Mbit/s) translated to the tunnel address;
-  ICMPv6 port unreachables and two Packet Too Big messages from beyond the tunnel reached the client translated,
-  inner header included, and its route cache took the MTU (so 0001's RELATED path is fine);
-- the ipk (`8dd527c4…`): install loaded all five (`nat` table, no unknown symbol) and appended the include; the
-  README's step 2 run as written (rc 0, the rule in `zone_vpnz_postrouting`); two `firewall restart`s with a busy
-  NATed flow: it resumed after 2.66 s each time, translated (without the include it had stayed broken); a reboot
-  with a 50/s probe: kmodloader loaded the five with no failure, fw3's start built the nat chains with the rule, no
-  client packet on the WAN during the boot, the probe NATed through the tunnel once it was up;
-- removal after the README roll back: `ip6table_nat` and `nf_nat_ipv6` stayed loaded (said so), the others
-  unloaded; `/etc/config/firewall` sha256 and `uci show firewall` equal to before the install.
-On a DJA0230 (MR21.1, 12 December 2026): installed, a masquerade rule out of `kmod-wl-sta`'s Wi-Fi uplink (conntrack shows
-the rewrite; 10.6 Mbit/s up, 11.7 down, the uplink's own speed), the router's IPv6 internet access unaffected, removed
-with the nat table emptied first: all five modules unloaded, the firewall file as before. No reboot there.
-
 ## Limits
 
 - The vendor `ip6_forward()` (`CONFIG_BCM_KF_IP`) drops forwarded IPv6 with a ULA source or destination when the
   input or output device is a WAN device (`IFF_WANDEV`: Ethernet WAN ports, PPP, xDSL, mobile), before the FORWARD
   hook, so no counter moves. A ULA LAN can't be NATed or prefix-translated onto the WAN. A WireGuard tunnel is not a
   WAN device.
-- NATed IPv6 runs in Linux, not the flow cache: about 80–110 Mbit/s TCP on a DJA0231 (104 on the LAN rig, 80.8 and
-  108 through WireGuard; 124 only with the flow cache disabled) against about 255 Mbit/s for
-  routed IPv6 (which keeps the flow cache).
+- NATed IPv6 runs in Linux, not the flow cache: about 80–110 Mbit/s TCP on a DJA0231 (124 only with the flow cache
+  disabled) against about 255 Mbit/s for routed IPv6 (which keeps the flow cache).
 - NPT: `ip6t_NPT` is built and patched, but the stock `ip6tables` has no SNPT/DNPT target and fw3 has no NPT option;
   it was not run. NETMAP (stateful, stock userspace) covers a 1:1 prefix map.
 - After the install, each firewall reload prints 14 `Can't find target '…_rule'` warnings until the next firewall
-  start (restart or boot): fw3 makes its custom nat chains only at a start (seen on the DJA0231; harmless).
+  start (restart or boot): fw3 makes its custom nat chains only at a start (seen on a DJA0231; harmless).
 - Flows already learned before NAT rules are added keep bypassing them until `conntrack -D -s ::/0` and
   `fcctl flush` (as for IPv4).
 
-`2026.12.14-1` ships the same modules as `2026.11.25-1`; `preinst` and `postinst` now keep the kernel from running `modprobe` while opkg unpacks
-([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).
+`2026.12.14-1` ships the same modules as `2026.11.25-1`; `preinst` and `postinst` now keep the kernel from running
+`modprobe` while opkg unpacks ([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).

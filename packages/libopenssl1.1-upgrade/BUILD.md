@@ -29,8 +29,8 @@
   differs from MR21.1's only in its "built on" date): SONAMEs, every version node and export kept, four exports
   added under `OPENSSL_1_1_1h`, no object size change, glibc needs up to `GLIBC_2.17` (stock libc: 2.27), libgcc
   linked statically. All 1,504 symbols the 56 stock consumers import resolve to the same symbol and version.
-- Package (`SOURCE_DATE_EPOCH=1796688000`): `scripts/licence-notices.py write --dl DL --package libopenssl1.1-upgrade`, then
-  `scripts/ipkg-build.py packages/libopenssl1.1-upgrade OUT`.
+- Package (`SOURCE_DATE_EPOCH=1796688000`): `scripts/licence-notices.py write --dl DL --package libopenssl1.1-upgrade`,
+  then `scripts/ipkg-build.py packages/libopenssl1.1-upgrade OUT`.
 - Offline test: `tests/libopenssl1.1-upgrade/run.py --rootfs MR21.1-ROOTFS [--rootfs22 MR22.1-ROOTFS]`.
 
 ## Design
@@ -51,18 +51,19 @@
   libcrypto pin.
 - **1.1.1zj-jz2-1**: the libraries of the 1.1.1zj-jz2 release; the scripts are those of 1.1.1zj-jz1-5 apart from
   the version text and the libcrypto pin.
-- **1.1.1zj-jz1-5** (same libraries, scripts only; the 22 Nov 2026 review's O1-O5 and X1):
+- **1.1.1zj-jz1-5** (same libraries, scripts only):
   - `revert` lasts across boots and upgrades of the package (`/etc/libopenssl1.1-upgrade/reverted`) until `apply`,
     which binds again at the next boot;
   - `start` (`restart`, `reload`) while the pair is bound returns at once: it used to count the healthy boot as failed
     and drop its pending mark;
   - the pending mark and the failed count are read back; a boot that can't write them doesn't bind;
-  - a soak (`soak`, an hour after the bind; the check stays until then): a bound boot that ended in a crash or
-    watchdog reboot within it counts as failed, also after its confirmation, and only a boot that stays healthy that
-    long clears the count (a confirmation doesn't). At S00 (before S11warmboot) the reason is still in
-    `/proc/prozone/reboot` (1 CRASH, 13 WATCHDOG; PWR with a kernel panic record, read through a copy because the
-    proc file reports no size). Any process's crash in the soak counts; after it, none, so a crash loop slower than an hour isn't seen. The window closes at `soak` either way; an unhealthy bind keeps its count. `reset` while bound keeps this boot's marks. Not counted: a `watchdog-tch`
-    reboot after Transformer exited without a core (recorded as CLI);
+  - a soak (`soak`, an hour after the bind; the check stays until then): a bound boot that ended in a crash or watchdog
+    reboot within it counts as failed, also after its confirmation, and only a boot that stays healthy that long clears
+    the count (a confirmation doesn't). At S00 (before S11warmboot) the reason is still in `/proc/prozone/reboot` (1
+    CRASH, 13 WATCHDOG; PWR with a kernel panic record, read through a copy because the proc file reports no size). Any
+    process's crash in the soak counts; after it, none, so a crash loop slower than an hour isn't seen. The window
+    closes at `soak` either way; an unhealthy bind keeps its count. `reset` while bound keeps this boot's marks. Not
+    counted: a `watchdog-tch` reboot after Transformer exited without a core (recorded as CLI);
   - a stale `check.pid` is signalled only when its command line is the check;
   - the health check looks for the new libssl in nginx's own maps (any process used to pass);
   - removal says that the libraries stay bound until the next reboot when they can't be unmounted.

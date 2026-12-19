@@ -82,7 +82,11 @@ local batch_out, reload_out = arg[3], arg[4]
 -- wanted state
 local want = { vids = {}, vidset = {}, aps = {}, aporder = {} }
 do
-  local f = io.open(sdir .. "/want")
+  -- ts.sh passes the copy it took (TS_PLAN_WANT), so the batch and the isolation rules come from the same layout; a
+  -- copy that can't be read is an error, not an empty layout (which plans the removal of TS)
+  local wp = os.getenv("TS_PLAN_WANT")
+  local f = io.open(wp or (sdir .. "/want"))
+  if not f and wp then io.stderr:write("cannot read the wanted layout " .. wp .. "\n"); os.exit(2) end
   if f then
     for l in f:lines() do
       local k, a, b, c = l:match("^(%S+)%s*(%S*)%s*(%S*)%s*(%S*)$")
@@ -213,7 +217,9 @@ end
 -- had moved the SSID back into).
 local held, held_out, released_ssid, released = {}, {}, {}, {}
 do
-  local f = io.open(sdir .. "/foreign")
+  -- TS_PLAN_FOREIGN: another record of them (ts.sh's recovery passes the admitted transaction's; unset or empty: this one)
+  local fp = os.getenv("TS_PLAN_FOREIGN")
+  local f = io.open((fp and fp ~= "") and fp or (sdir .. "/foreign"))
   if f then
     for l in f:lines() do local k, v = l:match("^([^\t]+)\t(.*)$"); if k then held[k] = v end end
     f:close()

@@ -2,21 +2,15 @@
 
 [tch-feed](../README.md): supported firmware, the keyring and the package list.
 
-Tested on a DJA0231 (MR21.1) with a WireGuard client's IPv6 through the tunnel: the package installed from the
-ipk, step 2 run as written, a reboot (all five modules loaded at boot, the NAT rule in place, no client packet on
-the WAN during the boot), `firewall restart` with a busy flow (it resumed after about 3 s), and the roll back below.
-On MR22.1 (DJA0231, 12 December 2026) the install, step 2, a reboot and the removal were run the same way. On a DJA0230
-(12 December 2026, without a reboot) it was installed, a masquerade rule carried a LAN host's IPv6 out of a Wi-Fi uplink, and
-it was removed; the router's own IPv6 internet access kept working.
-
 `kmod-ipt-nat6` adds the ip6tables `nat` table that no 20.3.c image has: IPv6 masquerade, SNAT and DNAT (the stock
 `ip6tables` and fw3 already know them). Use it for IPv6 through a VPN tunnel that gives the router one IPv6 address
-(a WireGuard client, as in step 5 of the [WireGuard guide](wireguard.md), or a commercial VPN): the LAN's IPv6 leaves through the tunnel with
-the tunnel's address. It is not for a router behind another router that won't delegate a prefix: there, odhcpd's
-relay mode (`ra`, `dhcpv6` and `ndp` set to `relay` on the upstream and the LAN, the upstream as `master`) gives LAN
-clients addresses from the upstream's prefix with no NAT at all.
+(a WireGuard client, as in step 5 of the [WireGuard guide](wireguard.md), or a commercial VPN): the LAN's IPv6
+leaves through the tunnel with the tunnel's address. It is not for a router behind another router that won't delegate
+a prefix: there, odhcpd's relay mode (`ra`, `dhcpv6` and `ndp` set to `relay` on the upstream and the LAN, the
+upstream as `master`) gives LAN clients addresses from the upstream's prefix with no NAT at all.
 
-**Before you start.** 20.3.c MR21.1 or DJA0231 MR22.1, and the [keyring](../README.md#the-keyring-once). The tunnel must carry IPv6: an IPv6 address on its interface and an IPv6 route into it.
+**Before you start.** 20.3.c MR21.1 or DJA0231 MR22.1, and the [keyring](../README.md#the-keyring-once). The tunnel
+must carry IPv6: an IPv6 address on its interface and an IPv6 route into it.
 
 1. **Install**: `tch-opkg install kmod-ipt-nat6` loads the five modules (at boot too, from
    `/etc/modules.d/ipt-nat6`) and adds the fw3 include `firewall.kmod_ipt_nat6`. Check:
@@ -39,26 +33,24 @@ clients addresses from the upstream's prefix with no NAT at all.
    fcctl flush                                   # their open connections take the new rule
    ```
 
-   `src` is the egress zone: fw3 puts the rule in that zone's `zone_<zone>_postrouting` chain (checked with
-   `fw3 -6 print`). IPv6 connections that were open before the rule keep their old, untranslated path (and the flow
-   cache may keep it too) until their conntrack entries go: the last two lines delete only the NATed clients'
-   entries, so other LAN devices' routed IPv6 connections aren't disturbed (the WAN zone drops a packet from outside
-   that no longer matches an entry). Always give `-f ipv6` with `-s`: the stock conntrack ignores `-f ipv6` on its
-   own and would delete the IPv4 entries too. The include deletes all IPv6 entries (`-s ::/0`) after every firewall
-   start and restart, which flushes conntrack anyway: a restart rebuilds the IPv6 nat table last, and a busy flow
-   can slip through untranslated.
+   `src` is the egress zone: fw3 puts the rule in that zone's `zone_<zone>_postrouting` chain. IPv6 connections that
+   were open before the rule keep their old, untranslated path (and the flow cache may keep it too) until their
+   conntrack entries go: the last two lines delete only the NATed clients' entries, so other LAN devices' routed IPv6
+   connections aren't disturbed (the WAN zone drops a packet from outside that no longer matches an entry). Always give
+   `-f ipv6` with `-s`: the stock conntrack ignores `-f ipv6` on its own and would delete the IPv4 entries too. The
+   include deletes all IPv6 entries (`-s ::/0`) after every firewall start and restart, which flushes conntrack anyway:
+   a restart rebuilds the IPv6 nat table last, and a busy flow can slip through untranslated.
 
-   Example, the client of the WireGuard guide's step 5 with its IPv6 through the tunnel instead of rejected (the configuration that
-   was tested; the tunnel server must route the address below back into the tunnel): give the tunnel an IPv6
-   address and table (`uci add_list network.vpn.addresses='fd98::2/64'`, `uci set network.vpn.ip6table='150'`),
-   add `::/0` to the peer's `allowed_ips`, and add two `rule6` sections for each of the client's IPv6 addresses,
-   as step 5 does for IPv4: `src '<address>/128'`, `lookup '150'`, `priority '100'`, and the same source with
-   `action 'unreachable'` at `priority '101'` (the kill switch). Keep step 5's IPv6 REJECT rule: it is the
-   backstop for the moment of a `network reload`, when netifd deletes and re-adds every rule (one packet was
-   caught there in the test). In the step 5 hook, add `conntrack -D -f ipv6 -s <address>` for each address.
-   Then step 2 above with `src 'vpn'`. Measured: UDP and TCP translated to the tunnel address, TCP about
-   80–108 Mbit/s, ICMPv6 errors (port unreachable, Packet Too Big) back to the client translated; tunnel down:
-   unreachable, nothing on the WAN.
+   Example, the client of the WireGuard guide's step 5 with its IPv6 through the tunnel instead of rejected (the tunnel
+   server must route the address below back into the tunnel): give the tunnel an IPv6 address and table (`uci add_list
+   network.vpn.addresses='fd98::2/64'`, `uci set network.vpn.ip6table='150'`), add `::/0` to the peer's `allowed_ips`,
+   and add two `rule6` sections for each of the client's IPv6 addresses, as step 5 does for IPv4: `src '<address>/128'`,
+   `lookup '150'`, `priority '100'`, and the same source with `action 'unreachable'` at `priority '101'` (the kill
+   switch). Keep step 5's IPv6 REJECT rule: it is the backstop for the moment of a `network reload`, when netifd deletes
+   and re-adds every rule. In the step 5 hook, add `conntrack -D -f ipv6 -s <address>` for each address. Then step 2
+   above with `src 'vpn'`. UDP and TCP then leave with the tunnel address (TCP about 80–108 Mbit/s), ICMPv6 errors (port
+   unreachable, Packet Too Big) come back to the client translated, and with the tunnel down the client's IPv6 is
+   unreachable, with nothing on the WAN.
 
 **Limits.**
 - No ULA to the WAN: the vendor kernel drops forwarded IPv6 with a ULA source or destination on a WAN device

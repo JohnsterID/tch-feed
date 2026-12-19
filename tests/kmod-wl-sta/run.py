@@ -27,8 +27,8 @@ import pkgroot
 REPO = pkgroot.REPO
 NAME = "kmod-wl-sta"
 PKG = os.path.join(REPO, "packages", NAME)
-VERSION = "2026.12.14-1"
-MODVERSION = "2026.12.12-1"   # package revision 2 ships the same module
+VERSION = "2026.12.15-1"
+MODVERSION = "2026.12.15-1"
 KO = "lib/modules/4.1.52/wl_sta.ko"
 HASH = "usr/share/wl-sta/wl-sta.expected-sha256"
 PIN = "git_gitolite_openwrt__openwrt_broadcom_bcm963xx_5_02L_07_git-tch_bcm5_02L_07patch1-1-dd8ba54e40bfed7fbfc03841eba8fcc5"

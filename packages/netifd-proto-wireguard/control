@@ -1,11 +1,11 @@
 Package: netifd-proto-wireguard
-Version: 2026.12.14-1
+Version: 2026.12.15-1
 Architecture: all
 Depends: kmod-wireguard, wireguard-tools
 Conflicts: wireguard-go
 Maintainer: JohnsterID <69278611+JohnsterID@users.noreply.github.com>
 Source: https://github.com/openwrt/openwrt (openwrt-24.10, package/network/utils/wireguard-tools/files/wireguard.sh), adapted
-SourceDateEpoch: 1797206400
+SourceDateEpoch: 1797292800
 License: Apache-2.0 AND GPL-3.0-or-later
 Section: net
 Priority: optional

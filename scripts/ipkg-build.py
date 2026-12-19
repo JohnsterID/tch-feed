@@ -11,7 +11,7 @@ Usage: ipkg-build.py PKGDIR OUTDIR   (SOURCE_DATE_EPOCH sets every timestamp; de
 The .ipk is a gzip'd tar of ./debian-binary, ./control.tar.gz and ./data.tar.gz, owner root:root,
 entries sorted, so the same inputs give the same bytes.
 """
-import gzip, io, os, sys, tarfile
+import gzip, io, os, re, sys, tarfile
 
 EPOCH = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
 
@@ -64,6 +64,9 @@ def main(pkgdir, outdir):
     for f in ("Package", "Version", "Architecture"):
         if f not in fields:
             sys.exit(f"control lacks {f}")
+        # the three make the file name: one plain component each (Version may carry an epoch)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+~" + (":" if f == "Version" else "") + "-]*", fields[f]):
+            sys.exit(f"control: {f} {fields[f]!r} is not a plain name")
     data_entries, size = walk(os.path.join(pkgdir, "root"))
     control += f"Installed-Size: {size}\n"
     centries = [(info("./", 0o755, kind=tarfile.DIRTYPE), None)]

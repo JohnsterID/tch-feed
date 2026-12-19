@@ -7,7 +7,7 @@ The stock Ethernet and xDSL drivers receive in one kernel thread each (`bcmsw_rx
 whole network stack on CPU0. `packet-steering` sets receive packet steering (`rps_cpus`) on `eth0`–`eth4`, `ptm0` and
 the ATM netdev to every online CPU except the RX thread's, which is CPU1 on these routers.
 
-Measured on a DJA0231 (MR21.1, 21–22 November 2026; Mbit/s, one stream):
+Measured on a DJA0231 (MR21.1; Mbit/s, one stream):
 
 | Path | without | with |
 |---|---|---|
@@ -18,15 +18,17 @@ Measured on a DJA0231 (MR21.1, 21–22 November 2026; Mbit/s, one stream):
 | Runner-forwarded LAN–WAN, router-terminated TCP, bridged Wi-Fi | unchanged | unchanged |
 | kernel WireGuard, LAN to client | 134.2 | 130.8 (−2.5 to −6 %) |
 | UDP into one program on the router at 300 Mbit/s: loss | 5.7 % | 20 % |
-| OpenVPN 2.6 server on the router (ChaCha20-Poly1305 / AES-256-GCM, 1 MB send buffer), WAN to LAN | 78.9 / 51.6 | 67.1 / 45.8 (−15 / −11 %) |
+| OpenVPN 2.6 server, WAN to LAN (ChaCha20-Poly1305 / AES-256-GCM, 1 MB send buffer) | 78.9 / 51.6 | 67.1 / 45.8 (−15 / −11 %) |
 
 So it helps IPsec and anything else the router forwards in software, costs kernel WireGuard a few percent one way
 and a userspace VPN such as OpenVPN more (its one thread runs on CPU1, where the steered receive work then goes;
 pinning it to CPU0 is worse still), and hurts a single program receiving UDP on the router itself at more than
-~250 Mbit/s. That's why it's a
-separate package and not part of the IPsec packages. It is not the stock `network.globals.packet_steering` option,
-which uses every CPU (no gain when a flow lands on the RX thread's CPU) and reaches neither the Ethernet ports nor
-the xDSL netdevs.
+~250 Mbit/s. That's why it's a separate package and not part of the IPsec packages. It is not the stock
+`network.globals.packet_steering` option, which uses every CPU (no gain when a flow lands on the RX thread's CPU) and
+reaches neither the Ethernet ports nor the xDSL netdevs.
+
+**Before you start.** 20.3.c MR21.1 (DJA0230 or DJA0231) or DJA0231 MR22.1, and the
+[keyring](../README.md#the-keyring-once).
 
 1. **Install**: `tch-opkg install packet-steering`. It starts at once and at every boot (S20, after the stock S19
    pinning), and prints the masks and each port's value (`/etc/init.d/packet-steering status`).
@@ -37,5 +39,4 @@ the xDSL netdevs.
    it set and anything it left alone (for example, if the RX thread was not pinned).
 
 **Roll back**: `/etc/init.d/packet-steering stop` writes back the values it found, except where something else has
-changed a value since; `tch-opkg remove packet-steering` does the same and removes the boot link. Tested on a
-DJA0231 with MR21.1 and MR22.1. On a DJA0230 with MR21.1 too, with a reboot (14 December 2026).
+changed a value since; `tch-opkg remove packet-steering` does the same and removes the boot link.

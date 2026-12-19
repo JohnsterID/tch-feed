@@ -4,28 +4,28 @@
   - `0001-blog_skip-on-xmit-and-udp-receive.patch` keeps tunnel skbs off the Broadcom flow cache (without it,
     LAN-to-tunnel traffic can leave the WAN in clear while the flow cache is on);
   - `0002-compat-fallthrough-for-linux-4.1.patch` defines `fallthrough` for 4.1 (compat/siphash needs it).
-- Built out of tree against Broadcom's public BSP 5.02L.07p1 kernel tree (Linux 4.1.52) configured with the stock
-  kernel configuration (`kernel/stock-4.1.52.config`) and the padded-header overlay (`kernel/padded-headers.patch`), vermagic
+- Built out of tree against Broadcom's public BSP 5.02L.07p1 kernel tree (Linux 4.1.52) configured with the stock kernel
+  configuration (`kernel/stock-4.1.52.config`) and the padded-header overlay (`kernel/padded-headers.patch`), vermagic
   `4.1.52 SMP preempt mod_unload ARMv7`. The module file is not committed.
 - Reproducible build (`scripts/build-kmod.py`; inputs and every derived file are hash-checked):
 
   ```sh
   # inputs: the BSP tarball (482 MB, public) and the wireguard-linux-compat release tarball; the stock config is
-  # kernel/stock-4.1.52.config (optional cross-check on a router: zcat /proc/config.gz | sha256sum gives e317f9b5…)
+  # kernel/stock-4.1.52.config (optional cross-check on a router: zcat /proc/config.gz | sha256sum gives e317f9b5…);
+  # GitHub's .tar.gz of the wireguard-linux-compat release works as well as the .tar.xz
   wget https://download.iopsys.eu/iopsys/opensdk/bcmopen-SPHINX-dfc76b792313df765ce7462954899e673cd86d27.tar.gz
-  wget https://git.zx2c4.com/wireguard-linux-compat/snapshot/wireguard-linux-compat-1.0.20220627.tar.xz  # or GitHub's .tar.gz
+  wget https://git.zx2c4.com/wireguard-linux-compat/snapshot/wireguard-linux-compat-1.0.20220627.tar.xz
   scripts/build-kmod.py prepare --work /tmp/kbuild --bsp bcmopen-SPHINX-*.tar.gz
   scripts/build-kmod.py wireguard --work /tmp/kbuild --source wireguard-linux-compat-1.0.20220627.tar.xz --install
   ```
 
-  Host: Ubuntu 24.04 with `gcc-arm-linux-gnueabi` 13.3.0-6ubuntu2~24.04, make, perl, bc, patch, xz. `prepare`
-  takes about 10 s after extraction; the module build about 5 s.
-- `1.0.20220627-tch3` ships the same module as tch2. Only the control file changed: `Depends` also accepts the
-  DJA0231 MR22.1 kernel (`…7ccab18b…`), whose exports and structure layouts are identical to MR21.1's.
-  The module ran on a DJA0231 with it on 12 December 2026.
-  The control file also gained `Maintainer` with an address, `Source`, `SourceDateEpoch` (pack with
-  `SOURCE_DATE_EPOCH=1792022400`; ipk sha256 `f74e7c3c868871f7bdbb5cd0cb12ce140ea7ccf2902bf74ed0d184a872017b56`)
-  and `LicenseFiles`.
+  Host: Ubuntu 24.04 with `gcc-arm-linux-gnueabi` 13.3.0-6ubuntu2~24.04, make, perl, bc, patch, xz. `prepare` takes
+  about 10 s after extraction; the module build about 5 s.
+- `1.0.20220627-tch3` ships the same module as tch2. Only the control file changed: `Depends` also accepts the DJA0231
+  MR22.1 kernel (`…7ccab18b…`), whose exports and structure layouts are identical to MR21.1's. The module ran on a
+  DJA0231 on MR22.1 with it. The control file also gained `Maintainer` with an address, `Source`, `SourceDateEpoch`
+  (pack with `SOURCE_DATE_EPOCH=1792022400`; ipk sha256
+  `f74e7c3c868871f7bdbb5cd0cb12ce140ea7ccf2902bf74ed0d184a872017b56`) and `LicenseFiles`.
 - `1.0.20220627-tch4` ships the same module with its licence notice (`/usr/share/licenses/kmod-wireguard/`,
   `scripts/licence-notices.py`) and a `postrm` that removes that directory. Note: the package's `./lib/` entry sets
   `/lib` to 0755 on install, which changes MR22.1's (0775 in the firmware); removal leaves it 0755.
@@ -63,5 +63,5 @@
   kernel has no `CONFIG_KERNEL_MODE_NEON` (VFP is off), so the NEON paths are compiled out: the module has no
   `*_neon` symbol and no NEON instruction.
 
-`1.0.20220627-tch8` ships the same module as `1.0.20220627-tch7`; `preinst` and `postinst` now keep the kernel from running `modprobe` while opkg unpacks
-([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).
+`1.0.20220627-tch8` ships the same module as `1.0.20220627-tch7`; `preinst` and `postinst` now keep the kernel from
+running `modprobe` while opkg unpacks ([why](../../docs/building.md#installing-kernel-modules-on-a-running-router)).

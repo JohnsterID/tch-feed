@@ -34,6 +34,13 @@ GENKEY = "YF0gJtRbtj5eCgqJJ9Y0NUXF7mqf0cZEFLzBdg6mWXk="
 STUB_LOG = 'echo "$(basename "$0") $*" >> /tmp/rec.log\n'
 STUBS = {
     "ip": "#!/bin/sh\n" + 'echo "ip $*" >> /tmp/rec.log\n' + r'''
+# routes: /tmp/.routes lists the addresses that have a host route (as netifd's host dependency adds one:
+# "ADDR via 192.168.0.1 dev eth4 proto static metric 1"); `ip [-4|-6] route show [table all] [exact] ADDR[/LEN]`
+case " $* " in *" route show "*|*" route list "*)
+	for a; do l=$a; done; l=${l%/*}
+	grep -qxF -- "$l" /tmp/.routes 2>/dev/null && echo "$l via 192.168.0.1 dev eth4 proto static metric 1"
+	exit 0 ;;
+esac
 case "$1 $2" in
 "link add")
 	[ -e /tmp/.fail-link-add ] && { echo "RTNETLINK answers: Operation not supported" >&2; exit 2; }
@@ -62,7 +69,7 @@ exit 0
     # answer: after STALL s with wg's default retries (it stands for 15 retries with back-off, 155 s in the
     # qemu run), after LOOKUP s with WG_ENDPOINT_RESOLUTION_RETRIES=0 (one resolver timeout, about 5 s).
     "wg": "#!/bin/sh\n" + 'echo "wg $*$(case "$1" in set|setconf) echo " [retries=${WG_ENDPOINT_RESOLUTION_RETRIES-default}]";; esac)" >> /tmp/rec.log\n' + r'''
-STALL=4; LOOKUP=1
+STALL=4; LOOKUP=$(cat /tmp/.lookup 2>/dev/null || echo 1)
 resolve() {
 	case "$1" in \[*) echo "$1"; return 0 ;; esac
 	h=${1%:*}; p=${1##*:}
@@ -153,13 +160,16 @@ DRIVER = r'''
 mark() { echo "--- $* (+$(awk -v t0="$T0" '{ printf "%.1f", $1 - t0 }' /proc/uptime) s)" >> /tmp/rec.log; }
 snap() {
 	{ echo "--- state:"; sed 's/^/  wg /' /tmp/.wgstate-wg0 2>/dev/null
-	  for f in /tmp/wireguard/wg0.pending /tmp/wireguard/wg0.retry.pid; do [ -e "$f" ] && sed "s|^|  ${f##*/}: |" "$f"; done
-	  p=$(cat /tmp/wireguard/wg0.retry.pid 2>/dev/null); [ -n "$p" ] && [ -d "/proc/$p" ] && echo "  retry running"
+	  for f in /var/run/wireguard-netifd/wg0.pending /var/run/wireguard-netifd/wg0.retry.pid; do [ -e "$f" ] && sed "s|^|  ${f##*/}: |" "$f"; done
+	  p=$(cat /var/run/wireguard-netifd/wg0.retry.pid 2>/dev/null); [ -n "$p" ] && [ -d "/proc/$p" ] && echo "  retry running" &&
+	  case "$(tr '\0' ' ' < /proc/$p/cmdline)" in *private_key*) echo "  retry argv: has the interface config" ;;
+	    *" wireguard-endpoint-retry wg0 "*) echo "  retry argv: name, ifindex, nohostroute" ;; esac
 	  [ -d /sys/class/net/wg0 ] && echo "  link ifindex $(cat /sys/class/net/wg0/ifindex)"; } >> /tmp/rec.log
 }
 waitfor() { local n=$1; shift; while [ $n -gt 0 ]; do eval "$*" && return 0; sleep 1; n=$((n - 1)); done
 	echo "--- waitfor timed out: $*" >> /tmp/rec.log; return 1; }
 T0=$(cut -d' ' -f1 /proc/uptime)
+BEFORE
 ./wireguard.sh wireguard setup wg0 "$1" wg0
 rc=$?
 awk -v t0="$T0" -v rc=$rc '{ printf "%d %.2f\n", rc, $1 - t0 }' /proc/uptime > /tmp/.setup-time
@@ -225,15 +235,15 @@ CASES = [
                       "waitfor 12 'grep -q \"network.interface up\" /tmp/rec.log'; snap; mark done"}),
     ("name-resolves-later-nohostroute", [LAN, wg0(addresses=["10.99.0.1/24"], nohostroute="1"), NAMEPEER],
      False, {"after": "mark resolvable; echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; "
-                      "waitfor 12 '! [ -e /tmp/wireguard/wg0.retry.pid ]'; snap; mark done"}),
+                      "waitfor 12 '! [ -e /var/run/wireguard-netifd/wg0.retry.pid ]'; snap; mark done"}),
     ("name-hotplug-wake", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
      False, {"after": "mark resolvable; echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; "
                       "ACTION=ifup INTERFACE=wg0 sh /tmp/hook; ACTION=ifdown INTERFACE=wan sh /tmp/hook; sleep 1; "
                       "mark hotplug-wan; ACTION=ifup INTERFACE=wan sh /tmp/hook; "
                       "waitfor 12 'grep -q \"network.interface up\" /tmp/rec.log'; mark done"}),
     ("name-link-replaced", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
-     False, {"after": "p=$(cat /tmp/wireguard/wg0.retry.pid); echo 99 > /sys/class/net/wg0/ifindex; "
-                      "echo 'other pending' > /tmp/wireguard/wg0.pending; "
+     False, {"after": "p=$(cat /var/run/wireguard-netifd/wg0.retry.pid); echo 99 > /sys/class/net/wg0/ifindex; "
+                      "echo 'other pending' > /var/run/wireguard-netifd/wg0.pending; "
                       "echo 'vpn.example.net 203.0.113.5' > /tmp/.resolve; kill -USR1 $p; sleep 2; snap; "
                       "[ -d /proc/$p ] && echo '--- old retry still running' >> /tmp/rec.log"}),
     ("name-teardown-stops-retry", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
@@ -253,6 +263,34 @@ CASES = [
             "after": "sleep 1; snap; mark resolvable; echo 'bad2.example.net 198.51.100.9' >> /tmp/.resolve; "
                      "ACTION=ifup INTERFACE=wan sh /tmp/hook; waitfor 12 'grep -q \"network.interface up\" /tmp/rec.log'; "
                      "snap; mark done"}),
+    # Another local user's plants (the stock nginx and dnsmasq run as non-root users). A link in place of the runtime
+    # directory (at both the old /tmp/wireguard and /var/run/wireguard-netifd) to a directory holding a 0666 file under the
+    # key file's name, kept open: the handler moves the link aside, writes the keys only into a directory of its own,
+    # and nothing can be read through the open file.
+    ("rundir-link-planted", [LAN, wg0(addresses=["10.99.0.1/24"]), peer("p", public_key=K["p1"][1],
+                                                                        preshared_key=PSK, allowed_ips=["10.99.0.2/32"])],
+     False, {"before": "mkdir -p /tmp/evil && chmod 0777 /tmp/evil && : > /tmp/evil/wg0 && chmod 0666 /tmp/evil/wg0 && "
+                       "ln -s /tmp/evil /var/run/wireguard-netifd && ln -s /tmp/evil /tmp/wireguard && exec 9< /tmp/evil/wg0",
+             "after": "{ echo \"--- leaked: $(grep -c 'PrivateKey\\|PresharedKey' <&9)\"; "
+                      "echo \"--- rundir: $([ -L /var/run/wireguard-netifd ] && echo link || echo dir) $(ls -ldn /var/run/wireguard-netifd | cut -c1-10)\"; "
+                      "ls -d /var/run/wireguard-netifd.unsafe.* >/dev/null 2>&1 && echo '--- moved aside'; } >> /tmp/rec.log"}),
+    # A retry PID file naming another interface's retry: the setup of wg0 leaves that process alone.
+    ("retry-pid-other-interface", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
+     False, {"before": "sh -c 'sleep 30; :' wireguard-endpoint-retry wg1 7 0 /lib/netifd/proto/wireguard.sh "
+                       "</dev/null >/dev/null 2>&1 & echo $! > /tmp/.other; "
+                       "for d in /var/run/wireguard-netifd /tmp/wireguard; do mkdir -m 0700 $d; cp /tmp/.other $d/wg0.retry.pid; done",
+             "after": "o=$(cat /tmp/.other); [ -n \"$o\" ] && [ -d /proc/$o ] && echo '--- other handler alive' >> /tmp/rec.log; "
+                      "kill $o 2>/dev/null; snap"}),
+    # netifd aborts a setup that is resolving a name (SIGTERM to the handler shell, as proto-shell does on a teardown
+    # during setup), then runs the teardown, which it kills after 5 s: the name lookups the setup left behind must not
+    # hold the interface's lock (independent review of round 7)
+    ("teardown-after-aborted-setup", [LAN, wg0(addresses=["10.99.0.1/24"]), NAMEPEER],
+     False, {"before": "echo 8 > /tmp/.lookup; echo '0 0' > /tmp/.setup-time; "
+                       "./wireguard.sh wireguard setup wg0 \"$1\" wg0 & s=$!; sleep 2; mark abort-setup; kill -TERM $s; "
+                       "sleep 1; kill -KILL $s 2>/dev/null; mark teardown; "
+                       "timeout -s KILL 5 ./wireguard.sh wireguard teardown wg0 \"$1\" wg0; echo \"--- teardown rc=$?\" >> /tmp/rec.log; "
+                       "[ -e /tmp/.link-wg0 ] && echo '--- link still present after the teardown' >> /tmp/rec.log; "
+                       "ps w | grep -v grep | grep -q 'wg set' && echo '--- a lookup still runs' >> /tmp/rec.log; snap; exit 0"}),
 ]
 
 
@@ -261,6 +299,7 @@ def run_handler(rootfs, handler, usrbin, case, workdir):
     tmp, sysd, etc, netifd = (os.path.join(workdir, d) for d in ("tmp", "sys", "etc-config", "netifd"))
     for d in (tmp, sysd, etc):
         os.makedirs(d)
+    os.makedirs(os.path.join(tmp, "run"))  # /var/run (/var -> tmp in the stock root), made at boot on the router
     if flags.get("module", True):
         os.makedirs(os.path.join(sysd, "module", "wireguard"))
     if flags.get("fail_modprobe"):
@@ -298,7 +337,7 @@ def run_handler(rootfs, handler, usrbin, case, workdir):
             "--setenv", "PATH", "/usr/sbin:/usr/bin:/sbin:/bin", "--"]
     steps = {}
     log = os.path.join(tmp, "rec.log")
-    driver = DRIVER + flags.get("after", "") + "\nexit $rc\n"
+    driver = DRIVER.replace("BEFORE", flags.get("before", "")) + flags.get("after", "") + "\nexit $rc\n"
     for step, argv in (("dump", ["./wireguard.sh", "", "dump"]),
                        ("setup", ["/bin/sh", "-c", driver, "sh", data]),
                        ("teardown", ["./wireguard.sh", "wireguard", "teardown", "wg0", data, "wg0"])):
@@ -311,7 +350,9 @@ def run_handler(rootfs, handler, usrbin, case, workdir):
         if step == "setup":
             rc_t = open(os.path.join(tmp, ".setup-time")).read().split()
             steps[step]["handler_rc"], steps[step]["elapsed"] = int(rc_t[0]), float(rc_t[1])
-            steps[step]["leftover_wg_cfg"] = os.path.exists(os.path.join(tmp, "wireguard", "wg0"))
+            # the setconf file: upstream's /tmp/wireguard/wg0, this handler's /var/run/wireguard-netifd/wg0
+            steps[step]["leftover_wg_cfg"] = any(os.path.exists(os.path.join(tmp, *p, "wg0"))
+                                                 for p in (("wireguard",), ("run", "wireguard-netifd")))
             steps[step]["link_present_after"] = os.path.exists(os.path.join(tmp, ".link-wg0"))
     steps["teardown"]["link_present_after"] = os.path.exists(os.path.join(tmp, ".link-wg0"))
     steps["network_after"] = open(os.path.join(etc, "network")).read().splitlines()
@@ -325,7 +366,8 @@ def flat(steps):
         lines.append(f"## {s} rc={st['rc']}")
         lines += ["  stdout: " + l for l in st["stdout"]]
         lines += ["  stderr: " + l for l in st["stderr"]]
-        lines += st["recorded"]
+        # upstream keeps its runtime files in /tmp/wireguard, this handler in /var/run/wireguard-netifd
+        lines += [l.replace("/var/run/wireguard-netifd", "/tmp/wireguard") for l in st["recorded"]]
         for k in ("leftover_wg_cfg", "link_present_after"):
             if k in st:
                 lines.append(f"  {k}={st[k]}")
@@ -395,6 +437,8 @@ def checks(name, e, limit=2.5):
         c.append(("other peer unaffected", f"wg {p2} - -" in st))
         c.append(("pending lists the peer", f"wg0.pending: {p1} vpn.example.net:51820 25" in st))
         c.append(("background retry running", "retry running" in st))
+        c.append(("the retry's command line has no interface config (private_key), only its own arguments",
+                  "retry argv: name, ifindex, nohostroute" in st))
         c.append(("no host dependency", host_deps(rec) == []))
         if up:
             c.append(("upstream: setup fails", up["handler_rc"] != 0))
@@ -443,6 +487,310 @@ def checks(name, e, limit=2.5):
                   f"wg {p5} 198.51.100.9:51820 -" in st1 and any(l.startswith("ubus call network.interface up") for l in rec)))
         if up:
             c.append(("upstream: whole interface fails", up["handler_rc"] != 0))
+    if name == "rundir-link-planted":
+        c.append(("setup succeeds", o["handler_rc"] == 0))
+        c.append(("setconf read a file in the handler's own directory, mode 0600",
+                  any(l.startswith("wg setconf wg0 /var/run/wireguard-netifd/wg0 ") for l in rec) and "  mode -rw-------" in rec))
+        c.append(("nothing readable through the planted file", "--- leaked: 0" in rec))
+        c.append(("the link was moved aside, the directory is root's own 0700",
+                  "--- moved aside" in rec and "--- rundir: dir drwx------" in rec))
+        c.append(("the key file is gone after setconf", not o["leftover_wg_cfg"]))
+    if name == "teardown-after-aborted-setup":
+        c.append(("a lookup outlived the killed setup (the case reached its point)", "--- a lookup still runs" in rec))
+        c.append(("the teardown after it finishes in time and deletes the link",
+                  "--- teardown rc=0" in rec and "--- link still present after the teardown" not in rec))
+    if name == "retry-pid-other-interface":
+        c.append(("setup succeeds", o["handler_rc"] == 0))
+        c.append(("another interface's retry named by the PID file is left running", "--- other handler alive" in rec))
+    return c
+
+
+# The postinst over a previous handler's (before 2026.12.15-1) background endpoint retry: a subshell of the handler,
+# its command line holding the interface configuration, its files in /tmp/wireguard. wg0 has two peers: one working
+# (an IP literal endpoint), one whose name doesn't resolve yet. Returns the recording.
+POSTINST_DRIVER = r"""
+mkdir -p /tmp/run
+[ -n "$NOLINK" ] || { mkdir -p /sys/class/net/wg0; echo 11 > /sys/class/net/wg0/ifindex; : > /tmp/.link-wg0; }
+printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0
+# MODE=unsafe: /tmp/wireguard is another user's link to a directory of theirs (the handler before 2026.12.15-1 used
+# it all the same), so its PID and pending files can't be trusted
+if [ "$MODE" = unsafe ]; then mkdir -m 0700 /tmp/wgx; ln -s wgx /tmp/wireguard; else mkdir -m 0700 /tmp/wireguard; fi
+echo "P1 peer.example:51820 25" > /tmp/wireguard/wg0.pending
+# the literal endpoint's host route (netifd's host dependency, nohostroute 0); the next link gets ifindex 12
+[ "$NHR" = 1 ] || echo 198.51.100.7 > /tmp/.routes; echo 11 > /tmp/.ifindex
+# MODE=short: the previous retry had just resolved P3 (its endpoint set, no host route yet) and published the
+# shortened list (P1 still pending) when it was stopped, before it set the interface up again
+[ "$MODE" = short ] && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P3 203.0.113.9:51822 -" > /tmp/.wgstate-wg0
+# MODE=roam: P4 is a dial-in peer (no endpoint_host) whose endpoint wg learned from its packets: no host route, none owed
+[ "$MODE" = roam ] && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P4 203.0.113.50:41234 -" > /tmp/.wgstate-wg0
+# MODE=race: a setup of wg0 under this handler starts while the postinst hands the peers over (its copy of the
+# pending list: /tmp/.cp-hook, a cp shim), its configuration naming new.example for P1
+[ "$MODE" = race ] && cat > /tmp/.cp-hook <<'HOOK'
+( cd /lib/netifd/proto && ./wireguard.sh wireguard setup wg0 '{"private_key":"PRIVKEY","listen_port":51820}' wg0 >/dev/null 2>&1; touch /tmp/.setup-done ) &
+n=0; while [ ! -f /tmp/.setup-done ] && [ $n -lt 4 ]; do sleep 1; n=$((n+1)); done
+HOOK
+# MODE=keyless: as short, with a peer section without a public key (the handler skips it) before the others
+[ "$MODE" = keyless ] && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P3 203.0.113.9:51822 -" > /tmp/.wgstate-wg0
+# MODE=empty: the previous retry had just resolved its last name (P1 set, nothing pending), and had yet to set the
+# interface up again for its host route
+[ "$MODE" = empty ] && { : > /tmp/wireguard/wg0.pending; printf '%s\n' "P1 203.0.113.5:51820 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0; }
+if [ "$MODE" = downcut ]; then
+	# the previous retry is stopped as it sets the interface up again: its PID file removed, its 'down' sent, and its
+	# TERM trap ends it once that call returns, before its 'up'
+	cat > /tmp/legacy.sh <<'LEG'
+trap 'rm -f /tmp/wireguard/wg0.retry.pid; ubus call network.interface down "{ \"interface\": \"wg0\" }"; exit 0' TERM
+sleep 60 & wait
+LEG
+	sh /tmp/legacy.sh ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
+elif [ "$MODE" = unsafe ]; then
+	# orphaned, as the previous handler's retry is once its setup has returned
+	( sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 & echo $! > /tmp/.oldpid )
+else
+	sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
+fi
+old=$!; [ "$MODE" = unsafe ] && old=$(cat /tmp/.oldpid); echo $old > /tmp/wireguard/wg0.retry.pid
+# MODE=successor: once this handler is installed and before its postinst runs, netifd sets wg0 up again under it
+# (link 12), its configuration now with P1 as a dial-in peer (its endpoint_host removed): no retry of its own
+[ "$MODE" = successor ] && { ./wireguard.sh wireguard setup wg0 '{"private_key":"PRIVKEY","listen_port":51820}' wg0 >/dev/null 2>&1
+	echo "--- successor set up: ifindex $(cat /sys/class/net/wg0/ifindex)" >> /tmp/rec.log; }
+# MODE=wait: a setup of wg0 under the previous handler, netifd's child, still runs when the postinst starts (a name's
+# resolution: one wg lookup per name, in parallel, which gave up after 5 s on a DJA0231 with a DNS server that doesn't
+# answer); it ends only once the postinst waits for it (a 'sleep 1' of the postinst's, whose first is that wait: it saw
+# the setup; up to 60 s; a postinst that doesn't wait reaches a later one, after it looked at the retries),
+# then stops the previous retry and starts its own, the configuration on its command line, as that handler does. The
+# postinst waits for it (up to 15 s) before it looks at the retries
+if [ "$MODE" = wait ]; then
+	# /tmp/netifd: the host's static qemu-arm (copied in), so the process is named netifd as it runs this script
+	cat > /tmp/latesetup.sh <<'LATE'
+n=0
+while [ $n -lt 60 ]; do
+	for s in /proc/[0-9]*; do
+		case "$(tr '\0' ' ' < $s/cmdline 2>/dev/null)" in
+		# (under binfmt a command line starts with the interpreter's path)
+		*"sleep 1 ") pp=$(sed -n 's/^PPid:[[:space:]]*//p' $s/status 2>/dev/null)
+			case "$(tr '\0' ' ' < /proc/$pp/cmdline 2>/dev/null)" in *"sh /tmp/postinst ") n=60 ;; esac ;;
+		esac
+	done
+	[ $n -ge 60 ] || { sleep 1; n=$((n+1)); }
+done
+sleep 2
+kill $(cat /tmp/wireguard/wg0.retry.pid)
+( sh -c "sleep 120; :" ./wireguard.sh wireguard setup wg0 "{\"private_key\":\"KEY\"}" wg0 & echo $! > /tmp/wireguard/wg0.retry.pid; echo $! > /tmp/.lateretry )
+LATE
+	cat > /tmp/netifd.sh <<'NETIFD'
+sh /tmp/latesetup.sh ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
+echo $! > /tmp/.latesetup
+sleep 200
+NETIFD
+	/tmp/netifd /bin/sh /tmp/netifd.sh & nf=$!
+	n=0; while [ ! -f /tmp/.latesetup ] && [ $n -lt 10 ]; do sleep 1; n=$((n+1)); done; sleep 1
+	echo "--- setup running: $(pidof netifd | wc -w) netifd, its parent $([ "$(sed -n 's/^PPid:[[:space:]]*//p' /proc/$(cat /tmp/.latesetup)/status)" = "$(pidof netifd)" ] && echo netifd)" >> /tmp/rec.log
+fi
+# MODE=hup: the installer's terminal hangs up while opkg goes on (the whole process group gets SIGHUP)
+[ "$MODE" = hup ] && trap 'echo "--- the installer got SIGHUP" >> /tmp/rec.log' HUP
+sh /tmp/postinst > /tmp/postinst.out 2>&1; echo "--- postinst rc=$?" >> /tmp/rec.log
+[ "$MODE" = hup ] && { kill -HUP 0; sleep 1; }
+if [ "$MODE" = wait ]; then
+	kill -0 $(cat /tmp/.latesetup) 2>/dev/null && echo "--- setup still running" >> /tmp/rec.log
+	[ -f /tmp/.lateretry ] && kill -0 $(cat /tmp/.lateretry) 2>/dev/null && echo "--- its retry alive" >> /tmp/rec.log
+	for s in /proc/[0-9]*; do case "$(tr '\0' ' ' < $s/cmdline 2>/dev/null)" in *private_key*KEY*) echo "--- a process holds the key: $(tr '\0' ' ' < $s/cmdline)" >> /tmp/rec.log ;; esac; done
+	kill $nf 2>/dev/null
+fi
+sed 's/^/  out: /' /tmp/postinst.out >> /tmp/rec.log
+sleep 1
+# netifd acts on the last request: after a 'down' with no 'up' after it, its teardown deletes the link
+[ "$(grep -o 'network.interface [a-z]*' /tmp/rec.log | tail -n 1)" = "network.interface down" ] &&
+	{ rm -rf /sys/class/net/wg0 /tmp/.link-wg0; echo "--- netifd: wg0 torn down" >> /tmp/rec.log; }
+[ "$MODE" = race ] && { n=0; while [ ! -f /tmp/.setup-done ] && [ $n -lt 15 ]; do sleep 1; n=$((n+1)); done; sleep 1; }
+kill -0 $old 2>/dev/null && echo "--- legacy retry alive" >> /tmp/rec.log
+[ -e /tmp/wireguard ] && echo "--- /tmp/wireguard left" >> /tmp/rec.log
+echo "--- ifindex $(cat /sys/class/net/wg0/ifindex 2>/dev/null) link $([ -e /tmp/.link-wg0 ] && echo up || echo gone)" >> /tmp/rec.log
+p=$(cat /var/run/wireguard-netifd/wg0.retry.pid 2>/dev/null)
+if [ -n "$p" ] && [ -d /proc/$p ]; then
+	echo "--- new retry running: $(tr '\0' ' ' < /proc/$p/cmdline)" >> /tmp/rec.log
+	sed 's/^/  pending: /' /var/run/wireguard-netifd/wg0.pending >> /tmp/rec.log
+	case "$MODE" in short|race|keyless|successor) sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log; exit 0 ;; esac
+	echo "--- resolvable now" >> /tmp/rec.log
+	echo "peer.example 203.0.113.5" > /tmp/.resolve; kill -USR1 $p
+	n=0; while [ -d /proc/$p ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done
+	[ -d /proc/$p ] && echo "--- new retry still running" >> /tmp/rec.log
+fi
+sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log
+"""
+
+
+def static_elf(path):
+    """True for an ELF file without a program interpreter (statically linked, or static-pie)."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(64)
+            if h[:4] != b"\x7fELF" or h[4] != 2:
+                return False
+            phoff, phentsize, phnum = (int.from_bytes(h[32:40], "little"), int.from_bytes(h[54:56], "little"),
+                                       int.from_bytes(h[56:58], "little"))
+            f.seek(phoff)
+            ph = f.read(phentsize * phnum)
+        return not any(int.from_bytes(ph[i * phentsize:i * phentsize + 4], "little") == 3 for i in range(phnum))
+    except (OSError, IndexError):
+        return False
+
+
+def static_qemu_arm():
+    """A statically linked qemu-arm: qemu-arm-static, the qemu-arm binfmt handler's interpreter, or a static qemu-arm."""
+    cands = [shutil.which("qemu-arm-static"), "/usr/bin/qemu-arm-static"]
+    try:
+        for l in open("/proc/sys/fs/binfmt_misc/qemu-arm"):
+            if l.startswith("interpreter "):
+                cands.append(l.split(None, 1)[1].strip())
+    except OSError:
+        pass
+    cands.append(shutil.which("qemu-arm"))
+    for c in cands:
+        if c and os.path.isfile(c) and static_elf(os.path.realpath(c)):
+            return os.path.realpath(c)
+    return None
+
+
+def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink=False, mode=""):
+    tmp, sysd, etc, netifd = (os.path.join(workdir, d) for d in ("tmp", "sys", "etc-config", "netifd"))
+    for d in (tmp, sysd, etc):
+        os.makedirs(d)
+    os.makedirs(os.path.join(sysd, "module", "wireguard"))
+    shutil.copytree(os.path.join(rootfs, "lib/netifd"), netifd, symlinks=True)
+    shutil.copy(handler, os.path.join(netifd, "proto", "wireguard.sh"))
+    os.chmod(os.path.join(netifd, "proto", "wireguard.sh"), 0o755)
+    shutil.copy(postinst, os.path.join(tmp, "postinst"))
+    if mode == "wait":
+        # a process named netifd (its comm) running the ARM shell: the host's static qemu-arm under that name (it runs
+        # inside the sandbox, without the host's libraries: a dynamically linked qemu-arm can't)
+        qemu = static_qemu_arm()
+        if not qemu:
+            return ["(no recording) the wait case needs a statically linked qemu-arm on the host (qemu-arm-static, or the "
+                    "binfmt handler's interpreter)"]
+        shutil.copy(qemu, os.path.join(tmp, "netifd"))
+    open(os.path.join(tmp, "driver.sh"), "w").write(POSTINST_DRIVER.replace("PRIVKEY", K["if"][0]))
+    with open(os.path.join(etc, "network"), "w") as f:
+        # the peers' configuration (the postinst hands over only the rows it still asks for)
+        p1 = peer("k1", public_key="P1", allowed_ips=["10.99.0.2/32"], endpoint_host="new.example" if mode == "race"
+                  else "peer.example", endpoint_port="51820", persistent_keepalive="25")
+        p2 = peer("k2", public_key="P2", allowed_ips=["10.99.0.3/32"], endpoint_host="198.51.100.7", endpoint_port="51820")
+        peers = {"race": [p1, p2],
+                 "short": [p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
+                                        endpoint_port="51822")],
+                 "roam": [p1, p2, peer("k4", public_key="P4", allowed_ips=["10.99.0.5/32"])],
+                 "keyless": [peer("k0", allowed_ips=["10.99.0.9/32"], endpoint_host="nokey.example", endpoint_port="51829"),
+                             p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
+                                          endpoint_port="51822")],
+                 "successor": [peer("k1", public_key="P1", allowed_ips=["10.99.0.2/32"]), p2]}.get(mode, [p1, p2])
+        f.write(uci([LAN, wg0(addresses=["10.99.0.1/24"], nohostroute=nohostroute)] + peers))
+    stubs = os.path.join(workdir, "stubs")
+    os.makedirs(stubs)
+    for n in ("ip", "kmodloader", "ubus"):
+        open(os.path.join(stubs, n), "w").write(STUBS[n])
+        os.chmod(os.path.join(stubs, n), 0o755)
+    p = subprocess.run(["bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--die-with-parent", "--new-session",
+                        "--ro-bind", rootfs, "/", "--proc", "/proc", "--dev", "/dev",
+                        "--ro-bind", usrbin, "/usr/bin", "--ro-bind", netifd, "/lib/netifd",
+                        "--bind", etc, "/etc/config", "--bind", tmp, "/tmp", "--bind", sysd, "/sys",
+                        "--ro-bind", os.path.join(stubs, "ip"), "/usr/libexec/ip-full",
+                        "--ro-bind", os.path.join(stubs, "ubus"), "/bin/ubus",
+                        "--ro-bind", os.path.join(stubs, "kmodloader"), "/sbin/kmodloader",
+                        "--chdir", "/lib/netifd/proto", "--clearenv",
+                        "--setenv", "PATH", "/usr/sbin:/usr/bin:/sbin:/bin", "--setenv", "NOLINK", "1" if nolink else "",
+                        "--setenv", "MODE", mode, "--setenv", "NHR", nohostroute, "--", "/bin/sh", "/tmp/driver.sh"],
+                       capture_output=True, text=True, timeout=180)
+    log = os.path.join(tmp, "rec.log")
+    return open(log).read().splitlines() if os.path.exists(log) else ["(no recording) " + p.stderr]
+
+
+def postinst_checks(nohostroute, rec, mode=""):
+    before, _, after = "\n".join(rec).partition("--- resolvable now")
+    cyc = lambda t: "network.interface down" in t or "network.interface up" in t
+    if mode == "empty":
+        c = [("postinst rc 0", "--- postinst rc=0" in rec),
+             ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
+             ("nothing pending: no retry is started", not any(l.startswith("--- new retry running") for l in rec))]
+        if nohostroute == "1":
+            c.append(("nohostroute 1, nothing pending: the tunnel is left up (nothing left to do)",
+                      not cyc(before) and "--- ifindex 11 link up" in rec))
+        else:
+            c.append(("nohostroute 0, nothing pending: one down/up for the host route of the name the previous retry "
+                      "had just resolved", before.count("network.interface down") == 1
+                      and before.count("network.interface up") == 1))
+        return c
+    last = [l.split()[3] for l in rec if re.match(r"ubus call network.interface (down|up) ", l)]
+    if mode == "short":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
+                ("nohostroute 0, a name the previous retry had just resolved (no host route yet), another still pending: "
+                 "the interface is set up again at the upgrade (down, up), as the previous retry was about to",
+                 last[-2:] == ["down", "up"])]
+    if mode == "roam":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("a dial-in peer's learned endpoint has no host route (none is owed): no down/up at the upgrade",
+                 not cyc(before)),
+                ("the pending peer is handed over", any(l.startswith("--- new retry running: ") for l in rec)
+                 and "  pending: P1 peer.example:51820 25" in rec)]
+    if mode == "keyless":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("a peer section without a public key before the others doesn't end the scan: the name the previous "
+                 "retry had just resolved (no host route yet) is found, the interface set up again (down, up)",
+                 last[-2:] == ["down", "up"])]
+    if mode == "unsafe":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("/tmp/wireguard is another user's link: the previous handler's retry (its command line holds the key) is "
+                 "stopped all the same", "--- legacy retry alive" not in rec),
+                ("its files not trusted: the interface is set up again (down, up), which resolves its names afresh",
+                 last[-2:] == ["down", "up"] and not any(l.startswith("--- new retry running") for l in rec))]
+    if mode == "successor":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
+                ("the link was set up again under this handler with P1 now a dial-in peer: the previous retry's row for P1 "
+                 "is not handed over (P1 keeps no endpoint); the interface is set up again from its configuration",
+                 "--- successor set up: ifindex 12" in rec and not any(l.startswith("--- new retry running") for l in rec)
+                 and "  wgstate: P1 - -" in rec and last[-2:] == ["down", "up"])]
+    if mode == "wait":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("a setup under the previous handler (netifd's) was running as the postinst started",
+                 "--- setup running: 1 netifd, its parent netifd" in rec),
+                ("the postinst waited for it: the retry it started is the one stopped, and no process is left with the "
+                 "configuration (the key) on its command line",
+                 "--- postinst rc=0" in rec and "--- setup still running" not in rec and "--- its retry alive" not in rec
+                 and not any(l.startswith("--- a process holds the key") for l in rec)),
+                ("the pending peer is handed over to this handler's retry, the tunnel not taken down",
+                 any(l.startswith("--- new retry running: ") and "private_key" not in l for l in rec)
+                 and "  pending: P1 peer.example:51820 25" in rec and not any("network.interface down" in l for l in rec))]
+    if mode == "downcut":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
+                ("stopped between its 'down' and its 'up': the interface is set up again (the last request is 'up')",
+                 bool(last) and last[-1] == "up" and "--- netifd: wg0 torn down" not in rec)]
+    if mode == "race":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("a setup during the handoff: its configuration's endpoint is the one retried (new.example), by a retry "
+                 "of the new link", "  pending: P1 new.example:51820 25" in rec
+                 and any(l.startswith("--- new retry running: ") and "wireguard-endpoint-retry wg0 12 " in l for l in rec))]
+    if nohostroute == "nolink":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
+                ("no link to hand the peers to: the interface is set up again at once (down, up)",
+                 before.count("network.interface down") == 1 and before.count("network.interface up") == 1
+                 and not any(l.startswith("--- new retry running") for l in rec))]
+    c = [("postinst rc 0", "--- postinst rc=0" in rec),
+         ("the previous handler's retry (its command line holds the key) is stopped", "--- legacy retry alive" not in rec),
+         ("/tmp/wireguard is gone", "--- /tmp/wireguard left" not in rec),
+         ("the tunnel is not taken down and up by the upgrade (the working peer keeps its link)",
+          not cyc(before) and "--- ifindex 11 link up" in rec),
+         ("this handler's retry carries on with the pending peer, its command line without the configuration",
+          any(l.startswith("--- new retry running: ") and "wireguard-endpoint-retry wg0 11 %s " % nohostroute in l
+              and "private_key" not in l for l in rec) and "  pending: P1 peer.example:51820 25" in rec),
+         ("once the name resolves, the endpoint is set in place", "  wgstate: P1 203.0.113.5:51820 25" in rec
+          and "  wgstate: P2 198.51.100.7:51820 -" in rec and "--- new retry still running" not in rec)]
+    if nohostroute == "1":
+        c.append(("nohostroute 1: still no down/up after the name resolved (as the previous handler's retry)", not cyc(after)))
+    else:
+        c.append(("nohostroute 0: one down/up after the name resolved, for the endpoint's host route (as before)",
+                  after.count("network.interface down") == 1 and after.count("network.interface up") == 1))
     return c
 
 
@@ -454,6 +802,7 @@ def main():
     a.add_argument("--out", required=True)
     a.add_argument("--only")
     a.add_argument("--hook", help="the iface hotplug hook (default: next to the handler in the package root)")
+    a.add_argument("--postinst", help="the package's postinst (default: the package next to the handler's root)")
     o = a.parse_args()
     global HOOK
     HOOK = o.hook or os.path.join(os.path.dirname(os.path.realpath(o.handler)), "../../../etc/hotplug.d/iface/90-wireguard-endpoints")
@@ -465,7 +814,11 @@ def main():
     work = tempfile.mkdtemp(prefix="wgproto-")
     usrbin = os.path.join(work, "usrbin")
     shutil.copytree(os.path.join(rootfs, "usr/bin"), usrbin, symlinks=True)
-    for n in ("wg", "logger"):
+    # a cp that runs /tmp/.cp-hook (once, without the caller's descriptors 3-9) before a copy to wg0's pending list
+    STUBS["cp"] = ("#!/bin/sh\nfor a; do l=$a; done\nif [ -f /tmp/.cp-hook ]; then case \"$l\" in "
+                   "/var/run/wireguard-netifd/wg0.pending*) mv /tmp/.cp-hook /tmp/.cp-hook.run; sh /tmp/.cp-hook.run "
+                   "3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- ;; esac; fi\nexec /bin/cp \"$@\"\n")
+    for n in ("wg", "logger", "cp"):
         p = os.path.join(usrbin, n)
         if os.path.lexists(p):
             os.remove(p)
@@ -490,6 +843,19 @@ def main():
             report += ["  " + l for l in diff]
         results[name] = entry
         report.append("")
+    postinst = o.postinst or os.path.join(os.path.dirname(os.path.realpath(o.handler)), "../../../../postinst")
+    pi = {}
+    for key in ("1", "0", "nolink", "1-hup", "empty-1", "empty-0", "short-0", "downcut-0", "race-1", "roam-0",
+                "keyless-0", "unsafe-1", "successor-1", "wait-1"):
+        name = ("postinst-legacy-" + key) if not key[0].isdigit() and key != "nolink" else ("postinst-legacy-retry-nohostroute-" + key)
+        if o.only and name != o.only:
+            continue
+        nhr = key.rsplit("-", 1)[-1] if not key[0].isdigit() and key != "nolink" else key.split("-")[0]
+        mode = key.split("-")[0] if not key[0].isdigit() and key != "nolink" else ("hup" if key.endswith("hup") else "")
+        pi[key] = (nhr, mode, run_postinst(rootfs, o.handler, postinst, usrbin, "1" if nhr == "nolink" else nhr,
+                                           os.path.join(work, name), nolink=nhr == "nolink", mode=mode))
+        report.append(f"# {name}")
+        report += ["  " + l for l in pi[key][2]] + [""]
     json.dump(results, open(os.path.join(o.out, "results.json"), "w"), indent=1)
     open(os.path.join(o.out, "report.txt"), "w").write("\n".join(report) + "\n")
     shutil.rmtree(work)
@@ -502,6 +868,12 @@ def main():
               + (f" upstream_identical={e['identical_to_upstream']} (upstream rc={e['upstream']['setup']['handler_rc']}"
                  f" {e['upstream']['setup']['elapsed']:.2f} s)" if "identical_to_upstream" in e else ""))
         for desc, good in checks(n, e, limit):
+            total += 1
+            fails += not good
+            print(f"  {'ok  ' if good else 'FAIL'} {desc}")
+    for key, (nhr, mode, rec) in pi.items():
+        print(("postinst-legacy-" + key) if mode in ("empty", "short", "downcut", "race", "roam", "keyless", "unsafe", "successor", "wait") else ("postinst-legacy-retry-nohostroute-" + key))
+        for desc, good in postinst_checks(nhr, rec, mode):
             total += 1
             fails += not good
             print(f"  {'ok  ' if good else 'FAIL'} {desc}")
