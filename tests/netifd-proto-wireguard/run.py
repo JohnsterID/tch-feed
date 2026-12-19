@@ -555,12 +555,30 @@ old=$!; [ "$MODE" = unsafe ] && old=$(cat /tmp/.oldpid); echo $old > /tmp/wiregu
 	echo "--- successor set up: ifindex $(cat /sys/class/net/wg0/ifindex)" >> /tmp/rec.log; }
 # MODE=wait: a setup of wg0 under the previous handler, netifd's child, still runs when the postinst starts (a name's
 # resolution: one wg lookup per name, in parallel, which gave up after 5 s on a DJA0231 with a DNS server that doesn't
-# answer); 8 s on it stops the previous retry and starts its own, the configuration on its command line, as that
-# handler does. The postinst waits for it (up to 15 s) before it looks at the retries
+# answer); it ends only once the postinst waits for it (a 'sleep 1' of the postinst's, whose first is that wait: it saw
+# the setup; up to 60 s; a postinst that doesn't wait reaches a later one, after it looked at the retries),
+# then stops the previous retry and starts its own, the configuration on its command line, as that handler does. The
+# postinst waits for it (up to 15 s) before it looks at the retries
 if [ "$MODE" = wait ]; then
 	# /tmp/netifd: the host's static qemu-arm (copied in), so the process is named netifd as it runs this script
+	cat > /tmp/latesetup.sh <<'LATE'
+n=0
+while [ $n -lt 60 ]; do
+	for s in /proc/[0-9]*; do
+		case "$(tr '\0' ' ' < $s/cmdline 2>/dev/null)" in
+		# (under binfmt a command line starts with the interpreter's path)
+		*"sleep 1 ") pp=$(sed -n 's/^PPid:[[:space:]]*//p' $s/status 2>/dev/null)
+			case "$(tr '\0' ' ' < /proc/$pp/cmdline 2>/dev/null)" in *"sh /tmp/postinst ") n=60 ;; esac ;;
+		esac
+	done
+	[ $n -ge 60 ] || { sleep 1; n=$((n+1)); }
+done
+sleep 2
+kill $(cat /tmp/wireguard/wg0.retry.pid)
+( sh -c "sleep 120; :" ./wireguard.sh wireguard setup wg0 "{\"private_key\":\"KEY\"}" wg0 & echo $! > /tmp/wireguard/wg0.retry.pid; echo $! > /tmp/.lateretry )
+LATE
 	cat > /tmp/netifd.sh <<'NETIFD'
-sh -c 'sleep 8; kill $(cat /tmp/wireguard/wg0.retry.pid); ( sh -c "sleep 120; :" ./wireguard.sh wireguard setup wg0 "{\"private_key\":\"KEY\"}" wg0 & echo $! > /tmp/wireguard/wg0.retry.pid; echo $! > /tmp/.lateretry ); :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
+sh /tmp/latesetup.sh ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
 echo $! > /tmp/.latesetup
 sleep 200
 NETIFD
@@ -601,6 +619,38 @@ sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log
 """
 
 
+def static_elf(path):
+    """True for an ELF file without a program interpreter (statically linked, or static-pie)."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(64)
+            if h[:4] != b"\x7fELF" or h[4] != 2:
+                return False
+            phoff, phentsize, phnum = (int.from_bytes(h[32:40], "little"), int.from_bytes(h[54:56], "little"),
+                                       int.from_bytes(h[56:58], "little"))
+            f.seek(phoff)
+            ph = f.read(phentsize * phnum)
+        return not any(int.from_bytes(ph[i * phentsize:i * phentsize + 4], "little") == 3 for i in range(phnum))
+    except (OSError, IndexError):
+        return False
+
+
+def static_qemu_arm():
+    """A statically linked qemu-arm: qemu-arm-static, the qemu-arm binfmt handler's interpreter, or a static qemu-arm."""
+    cands = [shutil.which("qemu-arm-static"), "/usr/bin/qemu-arm-static"]
+    try:
+        for l in open("/proc/sys/fs/binfmt_misc/qemu-arm"):
+            if l.startswith("interpreter "):
+                cands.append(l.split(None, 1)[1].strip())
+    except OSError:
+        pass
+    cands.append(shutil.which("qemu-arm"))
+    for c in cands:
+        if c and os.path.isfile(c) and static_elf(os.path.realpath(c)):
+            return os.path.realpath(c)
+    return None
+
+
 def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink=False, mode=""):
     tmp, sysd, etc, netifd = (os.path.join(workdir, d) for d in ("tmp", "sys", "etc-config", "netifd"))
     for d in (tmp, sysd, etc):
@@ -611,8 +661,13 @@ def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink
     os.chmod(os.path.join(netifd, "proto", "wireguard.sh"), 0o755)
     shutil.copy(postinst, os.path.join(tmp, "postinst"))
     if mode == "wait":
-        # a process named netifd (its comm) running the ARM shell: the host's static qemu-arm under that name
-        shutil.copy(shutil.which("qemu-arm-static") or "/usr/bin/qemu-arm-static", os.path.join(tmp, "netifd"))
+        # a process named netifd (its comm) running the ARM shell: the host's static qemu-arm under that name (it runs
+        # inside the sandbox, without the host's libraries: a dynamically linked qemu-arm can't)
+        qemu = static_qemu_arm()
+        if not qemu:
+            return ["(no recording) the wait case needs a statically linked qemu-arm on the host (qemu-arm-static, or the "
+                    "binfmt handler's interpreter)"]
+        shutil.copy(qemu, os.path.join(tmp, "netifd"))
     open(os.path.join(tmp, "driver.sh"), "w").write(POSTINST_DRIVER.replace("PRIVKEY", K["if"][0]))
     with open(os.path.join(etc, "network"), "w") as f:
         # the peers' configuration (the postinst hands over only the rows it still asks for)
@@ -700,7 +755,7 @@ def postinst_checks(nohostroute, rec, mode=""):
                  "--- setup running: 1 netifd, its parent netifd" in rec),
                 ("the postinst waited for it: the retry it started is the one stopped, and no process is left with the "
                  "configuration (the key) on its command line",
-                 "--- setup still running" not in rec and "--- its retry alive" not in rec
+                 "--- postinst rc=0" in rec and "--- setup still running" not in rec and "--- its retry alive" not in rec
                  and not any(l.startswith("--- a process holds the key") for l in rec)),
                 ("the pending peer is handed over to this handler's retry, the tunnel not taken down",
                  any(l.startswith("--- new retry running: ") and "private_key" not in l for l in rec)

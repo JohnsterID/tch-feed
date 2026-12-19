@@ -114,7 +114,7 @@ want_put() {
 		flock -w 30 9 || { _fr=$?; log "want: no lock on $WLK (flock rc $_fr; 1: held for 30 s); '$cmd' not recorded"; exit 1; }
 		_wt="$S/want.tmp.$$"
 		_wrc=1
-		if : >"$_wt" && { [ ! -f "$S/want" ] || sed "$1" "$S/want" >"$_wt"; } &&
+		if true >"$_wt" && { [ ! -f "$S/want" ] || sed "$1" "$S/want" >"$_wt"; } &&
 			{ [ -z "${2:-}" ] || printf '%s\n' "$2" >>"$_wt"; } && mv "$_wt" "$S/want"; then
 			_wrc=0
 		fi
@@ -169,13 +169,16 @@ apply_loop() {
 		while [ $(( $(now_up) - $(cat "$R/stamp" 2>/dev/null || echo 0) )) -lt "$_settle" ]; do sleep 1; done
 		_gen=$(cat "$R/gen" 2>/dev/null)
 		apply_once; _rc=$?
+		[ "$_rc" = 3 ] && break
 		[ "$(cat "$R/gen" 2>/dev/null)" = "$_gen" ] && break
 		_pass=$((_pass + 1))
 	done
-	mkdir -p "$R" && printf '%s\n' "$_gen" >"$R/done"
+	# (3: a request deferred but not recorded stays undone)
+	[ "$_rc" = 3 ] || { mkdir -p "$R" && printf '%s\n' "$_gen" >"$R/done"; }
 	lock_rel
 	# a request that came in between the last check and the unlock found the lock held: take it now
-	[ "$(cat "$R/gen" 2>/dev/null)" = "$_gen" ] || [ "$_pass" -ge 5 ] || { apply_loop; return $?; }
+	[ "$_rc" = 3 ] || [ "$(cat "$R/gen" 2>/dev/null)" = "$_gen" ] || [ "$_pass" -ge 5 ] || { apply_loop; return $?; }
+	[ "$_rc" = 3 ] && return 1
 	return "$_rc"
 }
 
@@ -327,7 +330,13 @@ confirmed_tail() {
 		log "apply: $1 is confirmed, but its held options could not be saved; kept pending for the next check"
 		return 1
 	fi
-	setlast "$2"
+	# a boot guard apply-rollback couldn't remove would put the files from before this change back at the next boot
+	if "$AR" status "$1" 2>/dev/null | grep -qx 'boot_guard=armed'; then
+		setlast "$2 (its boot guard could not be removed: the next boot restores the files from before it, unless" \
+			"'$AR retire $1' gives the guard up first)"
+	else
+		setlast "$2"
+	fi
 	pending_drop
 	rm -f "$R/pending.want"
 	eb_sync
@@ -349,13 +358,21 @@ run_deferred() {
 # forget_retry: boot-guard records of a failed restore that ts.sh has read but couldn't drop ($FL, an id a line) are
 # dropped now; those that still can't be stay listed. Kept apart from the transaction's record, so a cleanup error
 # holds up nothing else, and outside $S, so a teardown (which removes $S) doesn't lose them: every status tries again.
+# The transaction still admitted keeps its record (its id is listed before the admission goes, and a check stopped in
+# between leaves both): the check reads it as rollback_failed first, and drops it after the admission.
 forget_retry() {
 	# the list an earlier version kept inside $S (a file): taken over
 	if [ -f "$S/forget" ]; then cat "$S/forget" >>"$FL" && rm -f "$S/forget" "$S/forget.tmp"; fi
 	[ -s "$FL" ] || return 0
 	_fl=""
+	_fa=$(armed_id)
 	while read -r _fi; do
 		[ -n "$_fi" ] || continue
+		if [ "$_fi" = "$_fa" ]; then
+			_fl="$_fl$_fi
+"
+			continue
+		fi
 		"$AR" forget "$_fi" >/dev/null 2>&1 || _fl="$_fl$_fi
 "
 	done <"$FL"
@@ -401,7 +418,15 @@ reconcile_pending() {
 	# anything was committed). A worker that runs, however late, keeps the transaction pending, with both layouts'
 	# rules: its layout can still come up.
 	if [ "$_age" -ge 300 ]; then
-		case "$_pst" in created | staged) "$AR" abort "$_pid" >/dev/null 2>&1 && _pst=gone_unstarted ;; esac
+		case "$_pst" in
+		created | staged)
+			"$AR" abort "$_pid" >/dev/null 2>&1; _arc=$?
+			[ "$_arc" = 0 ] && _pst=gone_unstarted
+			# 5: its staging is reverted, but its boot guard (or state) stays; it is pending until that is settled
+			[ "$_arc" != 5 ] || log "apply: the abort of $_pid failed ($AR status $_pid; a boot guard that stays:" \
+				"'$AR retire $_pid'); it stays pending"
+			;;
+		esac
 	fi
 	# apply-rollback doesn't know the id any more (its records are in tmpfs: a reboot), and no boot guard restored
 	# it (the guard's own record would say so): the guard was gone before the reboot, after a confirm or a rollback by
@@ -440,13 +465,13 @@ reconcile_pending() {
 		# that can't be listed keeps the transaction pending: this branch runs again at the next check), so neither a
 		# failed removal nor a power cut before the record goes loses it (until it goes, apply-rollback still says
 		# rollback_failed); removed after the admission, as one still listed is tried again at each check
-		if ! printf '%s\n' "$_pid" >>"$FL"; then
+		if ! { grep -Fqx -- "$_pid" "$FL" 2>/dev/null || printf '%s\n' "$_pid" >>"$FL"; }; then
 			log "apply: $_pid: the boot guard's record of it could not be listed in $FL; kept pending"
 			return 0
 		fi
 		pending_drop
 		forget_retry
-		[ ! -s "$FL" ] || ! grep -qx "$_pid" "$FL" ||
+		[ ! -s "$FL" ] || ! grep -Fqx -- "$_pid" "$FL" ||
 			log "apply: $_pid: the boot guard's record of it could not be removed; the next check tries again"
 		setlast "rollback_failed $_pid (${_tl}the isolation rules of both layouts stay: check the running state, then" \
 			"'$D/ts.sh recovered', or tear down)" ;;
@@ -489,7 +514,13 @@ apply_once() {
 	[ -d "$S" ] || { log "apply: no TS state; nothing to do"; return 0; }
 	reconcile_pending
 	if armed; then
-		: >"$S/deferred"
+		# a request that can't be recorded isn't counted as done (3): the next release of the apply lock starts it again
+		if ! true >"$S/deferred"; then
+			log "apply: $(armed_id) is not settled yet, and the request for the apply after it could not be recorded in" \
+				"$S/deferred; it is kept for the next try"
+			[ -f "$R/pending" ] || settle_later 15
+			return 3
+		fi
 		log "apply: $(armed_id) is not settled yet (a confirm, or apply-rollback's rollback);" \
 			"changes since wait for it"
 		# without its token (a restart) nothing else follows it
@@ -501,7 +532,7 @@ apply_once() {
 	if [ -f "$S/want" ]; then
 		cp "$S/want" "$R/next.want" || { setlast "failed the wanted layout could not be copied to $R; nothing applied"; return 1; }
 	else
-		: >"$R/next.want" || { setlast "failed $R/next.want could not be written; nothing applied"; return 1; }
+		true >"$R/next.want" || { setlast "failed $R/next.want could not be written; nothing applied"; return 1; }
 	fi
 	_out=$(TS_PLAN_WANT="$R/next.want" lua "$D/ts-plan.lua" plan "$S" "$R/batch" "$R/reload" 2>&1); _prc=$?
 	if [ "$_prc" -ne 0 ]; then
@@ -1167,7 +1198,15 @@ cleanup)
 	fi
 	reconcile_pending
 	if armed; then
-		: >"$S/deferred"
+		# the request has to outlast the pending change (the apply after it takes the rules out): one that can't be
+		# recorded fails, and the same cleanup again records it ('true', not ':': a failed redirection of the special
+		# builtin ':' ends a BusyBox ash script at once, so a check of it never runs)
+		if ! true >"$S/deferred"; then
+			log "cleanup: $(armed_id) is pending, and the request for the apply after it could not be recorded in" \
+				"$S/deferred: the isolation rules stay; run cleanup again"
+			lock_drop
+			exit 1
+		fi
 		log "cleanup: $(armed_id) is pending: the isolation rules stay until it is settled; the apply after it takes them out"
 		lock_drop
 		exit 0
