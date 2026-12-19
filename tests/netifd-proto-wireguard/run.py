@@ -553,10 +553,31 @@ old=$!; [ "$MODE" = unsafe ] && old=$(cat /tmp/.oldpid); echo $old > /tmp/wiregu
 # (link 12), its configuration now with P1 as a dial-in peer (its endpoint_host removed): no retry of its own
 [ "$MODE" = successor ] && { ./wireguard.sh wireguard setup wg0 '{"private_key":"PRIVKEY","listen_port":51820}' wg0 >/dev/null 2>&1
 	echo "--- successor set up: ifindex $(cat /sys/class/net/wg0/ifindex)" >> /tmp/rec.log; }
+# MODE=wait: a setup of wg0 under the previous handler, netifd's child, still runs when the postinst starts (a name's
+# resolution: one wg lookup per name, in parallel, which gave up after 5 s on a DJA0231 with a DNS server that doesn't
+# answer); 8 s on it stops the previous retry and starts its own, the configuration on its command line, as that
+# handler does. The postinst waits for it (up to 15 s) before it looks at the retries
+if [ "$MODE" = wait ]; then
+	# /tmp/netifd: the host's static qemu-arm (copied in), so the process is named netifd as it runs this script
+	cat > /tmp/netifd.sh <<'NETIFD'
+sh -c 'sleep 8; kill $(cat /tmp/wireguard/wg0.retry.pid); ( sh -c "sleep 120; :" ./wireguard.sh wireguard setup wg0 "{\"private_key\":\"KEY\"}" wg0 & echo $! > /tmp/wireguard/wg0.retry.pid; echo $! > /tmp/.lateretry ); :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
+echo $! > /tmp/.latesetup
+sleep 200
+NETIFD
+	/tmp/netifd /bin/sh /tmp/netifd.sh & nf=$!
+	n=0; while [ ! -f /tmp/.latesetup ] && [ $n -lt 10 ]; do sleep 1; n=$((n+1)); done; sleep 1
+	echo "--- setup running: $(pidof netifd | wc -w) netifd, its parent $([ "$(sed -n 's/^PPid:[[:space:]]*//p' /proc/$(cat /tmp/.latesetup)/status)" = "$(pidof netifd)" ] && echo netifd)" >> /tmp/rec.log
+fi
 # MODE=hup: the installer's terminal hangs up while opkg goes on (the whole process group gets SIGHUP)
 [ "$MODE" = hup ] && trap 'echo "--- the installer got SIGHUP" >> /tmp/rec.log' HUP
 sh /tmp/postinst > /tmp/postinst.out 2>&1; echo "--- postinst rc=$?" >> /tmp/rec.log
 [ "$MODE" = hup ] && { kill -HUP 0; sleep 1; }
+if [ "$MODE" = wait ]; then
+	kill -0 $(cat /tmp/.latesetup) 2>/dev/null && echo "--- setup still running" >> /tmp/rec.log
+	[ -f /tmp/.lateretry ] && kill -0 $(cat /tmp/.lateretry) 2>/dev/null && echo "--- its retry alive" >> /tmp/rec.log
+	for s in /proc/[0-9]*; do case "$(tr '\0' ' ' < $s/cmdline 2>/dev/null)" in *private_key*KEY*) echo "--- a process holds the key: $(tr '\0' ' ' < $s/cmdline)" >> /tmp/rec.log ;; esac; done
+	kill $nf 2>/dev/null
+fi
 sed 's/^/  out: /' /tmp/postinst.out >> /tmp/rec.log
 sleep 1
 # netifd acts on the last request: after a 'down' with no 'up' after it, its teardown deletes the link
@@ -589,6 +610,9 @@ def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink
     shutil.copy(handler, os.path.join(netifd, "proto", "wireguard.sh"))
     os.chmod(os.path.join(netifd, "proto", "wireguard.sh"), 0o755)
     shutil.copy(postinst, os.path.join(tmp, "postinst"))
+    if mode == "wait":
+        # a process named netifd (its comm) running the ARM shell: the host's static qemu-arm under that name
+        shutil.copy(shutil.which("qemu-arm-static") or "/usr/bin/qemu-arm-static", os.path.join(tmp, "netifd"))
     open(os.path.join(tmp, "driver.sh"), "w").write(POSTINST_DRIVER.replace("PRIVKEY", K["if"][0]))
     with open(os.path.join(etc, "network"), "w") as f:
         # the peers' configuration (the postinst hands over only the rows it still asks for)
@@ -670,6 +694,17 @@ def postinst_checks(nohostroute, rec, mode=""):
                  "is not handed over (P1 keeps no endpoint); the interface is set up again from its configuration",
                  "--- successor set up: ifindex 12" in rec and not any(l.startswith("--- new retry running") for l in rec)
                  and "  wgstate: P1 - -" in rec and last[-2:] == ["down", "up"])]
+    if mode == "wait":
+        return [("postinst rc 0", "--- postinst rc=0" in rec),
+                ("a setup under the previous handler (netifd's) was running as the postinst started",
+                 "--- setup running: 1 netifd, its parent netifd" in rec),
+                ("the postinst waited for it: the retry it started is the one stopped, and no process is left with the "
+                 "configuration (the key) on its command line",
+                 "--- setup still running" not in rec and "--- its retry alive" not in rec
+                 and not any(l.startswith("--- a process holds the key") for l in rec)),
+                ("the pending peer is handed over to this handler's retry, the tunnel not taken down",
+                 any(l.startswith("--- new retry running: ") and "private_key" not in l for l in rec)
+                 and "  pending: P1 peer.example:51820 25" in rec and not any("network.interface down" in l for l in rec))]
     if mode == "downcut":
         return [("postinst rc 0", "--- postinst rc=0" in rec),
                 ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
@@ -756,7 +791,7 @@ def main():
     postinst = o.postinst or os.path.join(os.path.dirname(os.path.realpath(o.handler)), "../../../../postinst")
     pi = {}
     for key in ("1", "0", "nolink", "1-hup", "empty-1", "empty-0", "short-0", "downcut-0", "race-1", "roam-0",
-                "keyless-0", "unsafe-1", "successor-1"):
+                "keyless-0", "unsafe-1", "successor-1", "wait-1"):
         name = ("postinst-legacy-" + key) if not key[0].isdigit() and key != "nolink" else ("postinst-legacy-retry-nohostroute-" + key)
         if o.only and name != o.only:
             continue
@@ -782,7 +817,7 @@ def main():
             fails += not good
             print(f"  {'ok  ' if good else 'FAIL'} {desc}")
     for key, (nhr, mode, rec) in pi.items():
-        print(("postinst-legacy-" + key) if mode in ("empty", "short", "downcut", "race", "roam", "keyless", "unsafe", "successor") else ("postinst-legacy-retry-nohostroute-" + key))
+        print(("postinst-legacy-" + key) if mode in ("empty", "short", "downcut", "race", "roam", "keyless", "unsafe", "successor", "wait") else ("postinst-legacy-retry-nohostroute-" + key))
         for desc, good in postinst_checks(nhr, rec, mode):
             total += 1
             fails += not good

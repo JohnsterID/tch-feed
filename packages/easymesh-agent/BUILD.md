@@ -57,7 +57,16 @@ nothing; guards are removed by a rename out of the hook's sight first. `abort` k
 that claimed first by its command line (with any detach method, before it has written its PID), runs once at a time
 per transaction (`flock`), and reverts staging only under apply-rollback's lock; the timer rolls back on TERM/INT only
 after its claim, and restores nothing once the transaction was given up before its commit (aborted, or a failed
-backup, staging, guard or arm). The USB copy of a transaction's state follows the local state, never ahead of it.
+backup, staging, guard or arm), also on a signal; a signal while it restores lets the restore finish. A guard that can
+still restore after a failed restore (its `pkgs` couldn't be removed at boot, or a runtime restore whose files didn't
+verify) is `rollback_retrying`, not settled: ts.sh keeps the change pending, a later change of the same packages is
+refused (`refused_guarded`) until a boot has restored them, `forget` keeps it (exit 3), and `retire ID` gives up such a
+guard (or one a power cut left without its transaction) for an operator who keeps the files as they are. A worker or
+abort that can't record itself as the lock's owner leaves no lock and changes nothing; a lock left by a transaction
+abort gave up is taken as stale by the next start. ts.sh lists a boot guard's record before it drops the transaction
+and removes it after, from a list (`ts.forget`) that outlives a teardown; `cleanup` doesn't wait for a running apply
+(the apply after it takes the rules out) and leaves a pending change's rules until it is settled. The USB copy of a
+transaction's state follows the local state, never ahead of it.
 `lost_live` and `rollback_failed` put both layouts' rules in at once, and keep their record when they can't.
 `ts.sh links` re-syncs the rules under the apply lock when they are due (with a change on its way, the apply syncs
 them). The lock files stay in `/var/lock`, also when the package is removed. A teardown

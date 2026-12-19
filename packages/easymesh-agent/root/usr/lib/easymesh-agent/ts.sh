@@ -19,7 +19,8 @@
 #                                       Wi-Fi backhaul isolation wishes (r2-ts-wifi-bh; <wds> = wds+ or a wdsR_B_N);
 #                                       with ts_wifi 0 (default) only logged
 #   link add|remove <dev>               a Wi-Fi backhaul link came or went (the net hotplug hook 75-easymesh-ts)
-#   cleanup                             remove our ebtables rules and the isolation wishes
+#   cleanup                             remove our ebtables rules and the isolation wishes (while a change is
+#                                       pending its rules stay; the apply after it takes them out)
 #   status | plan | teardown | confirm | links | recovered
 #                                       operator tools (teardown = cleanup + keep none + apply now; links = re-sync
 #                                       the Wi-Fi backhaul sub-interfaces; recovered = the running state was checked
@@ -46,6 +47,7 @@ R=${EASYMESH_TS_RUN:-/var/run/easymesh-agent/ts}
 LK=${EASYMESH_TS_LOCK:-/var/lock/easymesh-agent-ts.lock}   # the apply lock (outside $R: see lock_take)
 WLK=${EASYMESH_TS_WANT_LOCK:-/var/lock/easymesh-agent-ts-want.lock}   # the wanted layout's lock (see want_put)
 AR=${EASYMESH_TS_AR:-$D/apply-rollback.sh}
+FL=$S.forget   # boot-guard records still to be dropped (beside $S, which a teardown removes)
 EB=${EASYMESH_TS_EBTABLES:-ebtables}
 FC=${EASYMESH_TS_FCCTL:-fcctl}
 IPC=${EASYMESH_TS_IP:-ip}
@@ -195,7 +197,7 @@ ar_wait() {
 	_w=0
 	while [ "$_w" -lt "${2:-180}" ]; do
 		case "$(ar_state "$1")" in
-		confirmed | rolled_back* | rollback_failed | refused_* | failed_batch | failed_guard | failed_arm | failed_backup | invalid | '') return 0 ;;
+		confirmed | rolled_back* | rollback_failed | rollback_retrying | refused_* | failed_batch | failed_guard | failed_arm | failed_backup | invalid | '') return 0 ;;
 		esac
 		sleep 1; _w=$((_w + 1))
 	done
@@ -344,21 +346,23 @@ run_deferred() {
 	schedule
 }
 
-# forget_retry: boot-guard records of a failed restore that ts.sh has read but couldn't drop ($S/forget, an id a line)
-# are dropped now; those that still can't be stay listed. Kept apart from the transaction's record, so a cleanup error
-# holds up nothing else.
+# forget_retry: boot-guard records of a failed restore that ts.sh has read but couldn't drop ($FL, an id a line) are
+# dropped now; those that still can't be stay listed. Kept apart from the transaction's record, so a cleanup error
+# holds up nothing else, and outside $S, so a teardown (which removes $S) doesn't lose them: every status tries again.
 forget_retry() {
-	[ -s "$S/forget" ] || return 0
+	# the list an earlier version kept inside $S (a file): taken over
+	if [ -f "$S/forget" ]; then cat "$S/forget" >>"$FL" && rm -f "$S/forget" "$S/forget.tmp"; fi
+	[ -s "$FL" ] || return 0
 	_fl=""
 	while read -r _fi; do
 		[ -n "$_fi" ] || continue
 		"$AR" forget "$_fi" >/dev/null 2>&1 || _fl="$_fl$_fi
 "
-	done <"$S/forget"
+	done <"$FL"
 	if [ -n "$_fl" ]; then
-		printf '%s' "$_fl" >"$S/forget.tmp" && mv -f "$S/forget.tmp" "$S/forget"
+		printf '%s' "$_fl" >"$FL.tmp" && mv -f "$FL.tmp" "$FL"
 	else
-		rm -f "$S/forget"
+		rm -f "$FL"
 	fi
 }
 
@@ -432,13 +436,18 @@ reconcile_pending() {
 		rbfail_keep "$_pid" || { log "apply: $_pid's layout could not be kept in $S/rbfail; kept pending"; return 0; }
 		# both layouts' rules in now (after a boot the filter table is empty), before the record goes
 		eb_sync "$S/applied" || { log "apply: $_pid: the isolation rules of both layouts could not be installed; kept pending"; return 0; }
-		pending_drop
-		# the boot guard's lasting record of a failed restore, if any: recorded here now (one that can't be removed yet
-		# is retried by the next check)
-		if ! "$AR" forget "$_pid" >/dev/null 2>&1; then
-			printf '%s\n' "$_pid" >>"$S/forget"
-			log "apply: $_pid: the boot guard's record of it could not be removed; the next check tries again"
+		# the boot guard's lasting record of a failed restore, if any, goes now that it is read: listed first (a record
+		# that can't be listed keeps the transaction pending: this branch runs again at the next check), so neither a
+		# failed removal nor a power cut before the record goes loses it (until it goes, apply-rollback still says
+		# rollback_failed); removed after the admission, as one still listed is tried again at each check
+		if ! printf '%s\n' "$_pid" >>"$FL"; then
+			log "apply: $_pid: the boot guard's record of it could not be listed in $FL; kept pending"
+			return 0
 		fi
+		pending_drop
+		forget_retry
+		[ ! -s "$FL" ] || ! grep -qx "$_pid" "$FL" ||
+			log "apply: $_pid: the boot guard's record of it could not be removed; the next check tries again"
 		setlast "rollback_failed $_pid (${_tl}the isolation rules of both layouts stay: check the running state, then" \
 			"'$D/ts.sh recovered', or tear down)" ;;
 	lost_saved)
@@ -451,6 +460,14 @@ reconcile_pending() {
 		setlast "rollback_failed $_pid (apply-rollback's record of it is gone, a reboot, and [${_lp% }] are neither the" \
 			"files it was admitted on nor its layout: changed since; the isolation rules of both layouts stay: '$D/ts.sh" \
 			"reload' brings the wanted layout up (or finds it running), then '$D/ts.sh recovered'; or tear down)" ;;
+	rollback_retrying)
+		# apply-rollback couldn't restore it, and its boot guard stays to restore it at the next boot (until then it
+		# refuses changes of its packages): not settled, so nothing else is applied; both layouts' rules (after a boot
+		# the filter table is empty)
+		eb_sync || log "apply: $_pid: the isolation rules of both layouts could not be installed"
+		_m="rollback_retrying $_pid (apply-rollback couldn't restore it; its boot guard restores it at the next boot:"
+		_m="$_m reboot to finish it, or check the files and '$AR retire $_pid'; nothing else is applied until then)"
+		[ "$(cat "$S/last" 2>/dev/null)" = "$_m" ] || setlast "$_m" ;;
 	rolled_back* | refused_* | failed_batch | failed_guard | failed_arm | failed_backup | invalid | gone_unstarted | '')
 		eb_sync "$S/applied" || return 0
 		pending_drop
@@ -550,7 +567,7 @@ apply_once() {
 		_i=0; _st=""
 		while [ "$_i" -le "$_t" ]; do
 			_st=$(ar_state "$_id")
-			case "$_st" in reloaded | failed_* | rolled_back* | rollback_failed | confirmed) break ;; esac
+			case "$_st" in reloaded | failed_* | rolled_back* | rollback_failed | rollback_retrying | confirmed) break ;; esac
 			sleep 1; _i=$((_i + 1))
 		done
 		if [ "$_st" != reloaded ]; then
@@ -559,7 +576,9 @@ apply_once() {
 			reconcile_pending
 			if armed; then
 				settle_later 15
-				setlast "failed $_id state=$_st (rolling back; the isolation rules of both layouts until it is done)"
+				# (a rollback_retrying keeps the record reconcile_pending wrote)
+				[ "$(ar_state "$_id")" = rollback_retrying ] ||
+					setlast "failed $_id state=$_st (rolling back; the isolation rules of both layouts until it is done)"
 			elif ! rbfail_last "$_id" "after state=$_st"; then
 				setlast "failed $_id state=$_st"
 			fi
@@ -571,7 +590,8 @@ apply_once() {
 			reconcile_pending
 			if armed; then
 				settle_later 15
-				setlast "failed $_id check after reload; rolling back (the isolation rules of both layouts until it is done)"
+				[ "$(ar_state "$_id")" = rollback_retrying ] ||
+					setlast "failed $_id check after reload; rolling back (the isolation rules of both layouts until it is done)"
 			elif ! rbfail_last "$_id" "after a failed check after reload"; then
 				setlast "failed $_id check after reload; rolled back"
 			fi
@@ -664,10 +684,10 @@ finish() {
 			"'$D/ts.sh recovered' or a teardown"
 		return 0
 	fi
-	# a boot-guard record still to be dropped gets a last try (the list goes with the state directory)
+	# a boot-guard record still to be dropped gets another try (its list, $FL, outlives the state directory)
 	forget_retry
-	[ -d "$S/pre" ] || { rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred" "$S/forget" \
-		"$S/forget.tmp"; rmdir "$S/want.lock" "$S" 2>/dev/null; return 0; }
+	[ -d "$S/pre" ] || { rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred"
+		rmdir "$S/want.lock" "$S" 2>/dev/null; return 0; }
 	_kept=""
 	for _p in $PKGS_ALL; do
 		cmp -s "/etc/config/$_p" "$S/pre/$_p" && continue
@@ -683,7 +703,7 @@ finish() {
 		log "finish: TS removed; network firewall dhcp wireless are the pre-TS files again"
 	fi
 	rm -rf "${S:?}/pre" && rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred" \
-		"$S/forget" "$S/forget.tmp" && rmdir "$S/want.lock" "$S" 2>/dev/null
+		&& rmdir "$S/want.lock" "$S" 2>/dev/null
 	return 0
 }
 
@@ -1133,10 +1153,29 @@ links)
 	exit "$_rc"
 	;;
 cleanup)
-	# the rules go only once the layout no longer asks for them (the next sync would put them back)
+	# the rules go only once the layout no longer asks for them (the next sync would put them back). Under the apply
+	# lock, as teardown: no change is admitted between the check and the removal. While a change is pending, its
+	# layout's rules (and the applied one's) stay until it is settled: the apply after it takes them out
+	# The wanted layout changes at once (its own lock). The rules go under the apply lock, taken without waiting (the
+	# caller, map-agent, waits for this): with an apply running, the apply after it (scheduled here) takes them out
+	mkdir -p "$R"
 	if [ -f "$S/want" ]; then want_put '/^iso /d;/^wap /d;/^wmp$/d;/^wx$/d' || exit 1; fi
+	if ! lock_take; then
+		log "cleanup: an apply is running: the isolation rules go with the apply after it"
+		schedule
+		exit 0
+	fi
+	reconcile_pending
+	if armed; then
+		: >"$S/deferred"
+		log "cleanup: $(armed_id) is pending: the isolation rules stay until it is settled; the apply after it takes them out"
+		lock_drop
+		exit 0
+	fi
 	eb_remove
 	log "cleanup: isolation rules removed"
+	lock_drop
+	run_deferred
 	;;
 status)
 	# an apply running now reconciles itself
@@ -1265,8 +1304,8 @@ teardown)
 	reconcile_pending
 	if armed; then
 		lock_drop
-		log "teardown: $(armed_id) is pending: '$D/ts.sh confirm' it or wait for its rollback," \
-			"then tear down"
+		log "teardown: $(armed_id) is pending: '$D/ts.sh confirm' it or wait for its rollback (rollback_retrying:" \
+			"reboot), then tear down"
 		exit 1
 	fi
 	# still under the apply lock, so no change starts between the check and the rule removal; the operator's teardown
