@@ -552,7 +552,16 @@ route_check() {
 # the restore again (rollback_retrying, with no change of its packages admitted
 # meanwhile). A guard missing any of its backups restores nothing (a
 # removal cut short, after a confirm say, must not revert part of a change).
-# Guards are removed by a rename out of the hook's sight first (.del-ID).
+# Guards are removed by a rename out of the hook's sight first (.del-ID). A
+# restore that verified settles the transaction (rolled_back_at_boot) only once
+# its guard can't restore any more: one that stays whole (it can't be renamed,
+# nor its pkgs removed) would refuse changes of its packages with no hook left
+# to clear it, so the transaction is rollback_retrying (restored: 'retire'
+# settles it as rolled_back) and the hook stays, for the next boot to restore
+# and clear it. Without a rename its pkgs go first, its backups only after:
+# a removal cut short never leaves a guard that restores without them. A
+# directory left without pkgs is marked restored (failed = restored), not read
+# as a failed restore's record, and a later run of the hook removes it.
 write_hook() {
 	cat <<EOF
 # apply-rollback boot guard (one-shot, written by apply-rollback.sh).
@@ -561,6 +570,8 @@ _g='$GUARD_DIR'
 _keep=0
 rm -rf "\${_g:?}"/.del-*
 for _d in "\$_g"/*; do
+	# what an earlier boot's verified restore left of a guard (it restores nothing)
+	[ ! -f "\$_d/pkgs" ] && [ "\$(cat "\$_d/failed" 2>/dev/null)" = restored ] && rm -rf "\${_d:?}"
 	[ -f "\$_d/pkgs" ] || continue
 	_id=\${_d##*/}
 	_bad=""
@@ -597,12 +608,29 @@ for _d in "\$_g"/*; do
 		fi
 		logger -t apply-rollback "boot guard could not restore [\${_bad# }] for \$_id" 2>/dev/null
 		continue
+	fi
+	_pl=\$(tr '\n' ' ' <"\$_d/pkgs")
+	# out of the hook's sight in one step (a rename); else pkgs first, then the rest
+	if mv "\$_d" "\$_g/.del-\$_id" 2>/dev/null; then
+		rm -rf "\${_g:?}/.del-\${_id:?}"
+	else
+		rm -f "\$_d/pkgs"
+		[ -f "\$_d/pkgs" ] || rm -rf "\${_d:?}"
+	fi
+	if [ -f "\$_d/pkgs" ]; then
+		# restored, but the guard stays: not settled ('true', not ':': a failed redirection of ':' ends the hook)
+		echo rollback_retrying >"/tmp/apply-rollback/\$_id/state"
+		true >"/tmp/apply-rollback/\$_id/restored"
+		_keep=1
+		sync
+		echo "\$(date) boot guard restored [\${_pl% }] for \$_id, but could not be removed: the guard stays; the next boot restores again" >>"\$_g/boot-guard.log"
+		logger -t apply-rollback "boot guard restored \$_id, but could not be removed" 2>/dev/null
 	else
 		echo rolled_back_at_boot >"/tmp/apply-rollback/\$_id/state"
-		echo "\$(date) boot guard restored [\$(tr '\n' ' ' <"\$_d/pkgs")] for \$_id" >>"\$_g/boot-guard.log"
+		[ -d "\$_d" ] && echo restored >"\$_d/failed" 2>/dev/null
+		echo "\$(date) boot guard restored [\${_pl% }] for \$_id" >>"\$_g/boot-guard.log"
 		logger -t apply-rollback "boot guard restored \$_id" 2>/dev/null
 	fi
-	{ mv "\$_d" "\$_g/.del-\$_id" && rm -rf "\${_g:?}/.del-\${_id:?}"; } || rm -rf "\${_d:?}"
 done
 [ "\$_keep" = 0 ]
 EOF
@@ -1201,6 +1229,13 @@ cmd_status() {
 	# guard directory without pkgs (a guard is only ever renamed into place with them)
 	if valid_id "${1:-}" && [ ! -d "$ROOT/$1" ] && [ -d "$GUARD_DIR/$1" ] && [ ! -f "$GUARD_DIR/$1/pkgs" ]; then
 		say "id=$1"
+		if [ "$(cat "$GUARD_DIR/$1/failed" 2>/dev/null)" = restored ]; then
+			# what a verified boot restore left of its guard (its directory could not be removed): not a failure
+			say "state=rolled_back_at_boot"
+			say "boot_guard=record (restored)"
+			say "note=the boot guard restored it at an earlier boot; its directory could not be removed ($GUARD_DIR/$1)"
+			exit 0
+		fi
 		say "state=rollback_failed"
 		say "boot_guard=record ($(cat "$GUARD_DIR/$1/failed" 2>/dev/null || echo failed))"
 		if [ "$(cat "$GUARD_DIR/$1/failed" 2>/dev/null)" = retired ]; then
@@ -1318,7 +1353,10 @@ cmd_abort() {
 	esac
 	# a worker that reached its 'uci batch' (the marker) may have staged all or part of it with the state still created;
 	# every package is reverted, and the transaction is given up only once none has anything staged
-	if [ -e "$DIR/staging" ] || [ "$_s" = staged ]; then
+	# ($DIR/reverted: an earlier abort reverted every package and then stopped (its guard stayed): not again, as an edit
+	# staged since, by someone else, would go with it)
+	_rvm=1
+	if { [ -e "$DIR/staging" ] || [ "$_s" = staged ]; } && [ ! -e "$DIR/reverted" ]; then
 		# staging is only ever done under apply-rollback's lock: reverted only under it (this transaction's, or a free
 		# one taken for the revert), never another transaction's
 		if [ "$(cat "$ROOT/lock/id" 2>/dev/null)" != "$ID" ]; then
@@ -1350,10 +1388,18 @@ cmd_abort() {
 			say "state=$_s"
 			die 5 "the staging could not be reverted"
 		fi
+		_rvm=0
+		true >"$DIR/reverted" && _rvm=1
 	fi
 	if [ -d "$GUARD_DIR/$ID" ] || [ -d "$GUARD_DIR/$ID.tmp" ]; then
 		if ! remove_guard; then
-			# the staging is reverted: the lock goes (held, every later transaction would be refused busy)
+			# the staging is reverted: the lock goes (held, every later transaction would be refused busy), once the
+			# checkpoint says so (without it the abort run again reverts again: the lock kept holds off other transactions,
+			# though not an operator's own uci edits)
+			if [ "$_rvm" != 1 ]; then
+				say "state=$_s"
+				die 5 "the boot guard could not be removed, nor the revert recorded ($DIR/reverted); the lock is kept (run abort again)"
+			fi
 			release_lock
 			say "state=$_s"
 			die 5 "the boot guard could not be removed; kept (run abort again, or retire it)"
@@ -1424,7 +1470,11 @@ cmd_retire() {
 		fi
 		mkdir -p "$GUARD_DIR/$ID" 2>/dev/null
 		[ -d "$GUARD_DIR/$ID" ] || die 5 "the boot guard of $ID is given up, but its record could not be made (run retire again)"
-		echo retired >"$GUARD_DIR/$ID/failed" 2>/dev/null
+		# its record says it was retired (after a reboot, not a failed boot restore): checked, else run retire again (still
+		# rollback_retrying: the guard can't restore any more, so the next retire comes here again)
+		{ printf 'retired\n' >"$GUARD_DIR/$ID/failed"; } 2>/dev/null
+		[ "$(cat "$GUARD_DIR/$ID/failed" 2>/dev/null)" = retired ] ||
+			die 5 "the boot guard of $ID is given up, but its record ($GUARD_DIR/$ID/failed) could not be written (run retire again)"
 		sync
 		set_state rollback_failed || die 5 "the boot guard of $ID is given up, but rollback_failed could not be recorded (run retire again)"
 		log "retire: the boot guard was given up by hand; the restore was never verified: rollback_failed (the files" \

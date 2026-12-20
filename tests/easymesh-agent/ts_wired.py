@@ -1393,7 +1393,11 @@ network.ts_20.force_link='1'"""
     T60 = "uci set easymesh_agent.main.ts_timeout=60; uci commit easymesh_agent; "
     ARS = ("ars() { " + REAL_AR + " status $1 2>/dev/null | sed -n 's/^state=//p'; }; "
            "arw() { n=0; while [ $n -lt 120 ]; do s=$(ars $1); case \" $2 \" in *\" $s \"*) break ;; esac; sleep 1; "
-           "n=$((n+1)); done; echo $1=$s; }; ")
+           "n=$((n+1)); done; echo $1=$s; }; "
+           # round 11: a rollback's end state is written before its lock goes: a command that needs the lock free (a
+           # later start, retire) waits for it, bounded, and says so when it stays
+           "arl() { n=0; while [ -d /tmp/apply-rollback/lock ] && [ $n -lt 15 ]; do sleep 1; n=$((n+1)); done; "
+           "[ -d /tmp/apply-rollback/lock ] && echo lockstuck=$1; }; ")
     # the admission is 400 s old (the start gave up at 60 s; the cutoff is 300 s)
     OLD = "a=/etc/easymesh-agent/ts/armed.at; echo $(( $(cat $a) - 400 )) > $a; "
     # a power cut: tmpfs is gone, the stock S10boot sources the boot hook (if any), uptime starts again, and the bridge
@@ -1458,7 +1462,13 @@ network.ts_20.force_link='1'"""
                    "sleep 1; n=$((n+1)); done ;; esac; fi\n"
                    "if [ -f /tmp/w/rm-fail-guard ]; then for a; do case \"$a\" in /etc/apply-rollback/ts-*|/etc/apply-rollback/.del-ts-*) "
                    "case \"${a#/etc/apply-rollback/}\" in */*) ;; *) echo \"rm: cannot remove '$a': I/O error\" >&2; exit 1 ;; esac ;; esac; done; fi\n"
+                   # round 11: rm -rf of a guard directory removes its backups, then fails (rm-partial-guard)
+                   "if [ -f /tmp/w/rm-partial-guard ] && [ \"$1\" = -rf ]; then case \"$2\" in /etc/apply-rollback/ts-*) "
+                   "/bin/busybox rm -f \"$2\"/*.raw; echo \"rm: cannot remove '$2': I/O error\" >&2; exit 1 ;; esac; fi\n"
                    "exec /bin/busybox rm \"$@\"\n"),
+        # round 11: apply-rollback resolves flock on its own PATH: with /tmp/w/flock-busybox it gets BusyBox's applet
+        "usr/bin/flock": ("#!/bin/sh\n[ -f /tmp/w/flock-busybox ] && exec /bin/busybox flock \"$@\"\n"
+                          "exec /usr/bin/util-linux-flock \"$@\"\n"),
     }
     rsaved = {}
     for rel, text in RSHIMS.items():
@@ -2100,7 +2110,7 @@ network.ts_20.force_link='1'"""
     fresh3()
     rc, o = sh(SETUP + ARS + BSTART.format(id="ts-aa2", g=1) + "arw ts-aa2 'reloaded failed_batch'; "
                "echo g0=$(ls /etc/apply-rollback/ts-aa2/pkgs 2>/dev/null | wc -l); touch /tmp/w/mv-fail-guard /tmp/w/rm-fail-guard; "
-               + REAL_AR + " rollback-now ts-aa2 >/dev/null; arw ts-aa2 'rolled_back rollback_failed rollback_retrying'; "
+               + REAL_AR + " rollback-now ts-aa2 >/dev/null; arw ts-aa2 'rolled_back rollback_failed rollback_retrying'; arl ts-aa2; "
                "rm -f /tmp/w/mv-fail-guard /tmp/w/rm-fail-guard; echo g1=$(ls /etc/apply-rollback/ts-aa2/pkgs 2>/dev/null | wc -l) "
                "hook1=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l) ssid1=$(uci -q get wireless.wl0_1.ssid); "
                + BSTART.format(id="ts-aa2b", g=0) + "arw ts-aa2b 'reloaded refused_guarded failed_batch'; "
@@ -2109,7 +2119,7 @@ network.ts_20.force_link='1'"""
     rep.check("apply-rollback rollback: files restored but the boot guard not removable: rollback_retrying (the guard "
               "stays), and a later change of its packages is refused until it has restored or been retired",
               "ts-aa2=reloaded" in o and "g0=1" in o and "ts-aa2=rollback_retrying" in o and "g1=1 hook1=1" in o
-              and "ts-aa2b=refused_guarded" in o, rd("log")[-600:] + "\n" + o)
+              and "ts-aa2b=refused_guarded" in o and "lockstuck=" not in o, rd("log")[-600:] + "\n" + o)
     # AA3 (apply-rollback.sh:1316, major): retire finds no guard left and removes the hook while another transaction
     # installs its guard: that transaction's guard must keep its hook
     fresh3()
@@ -2143,7 +2153,7 @@ network.ts_20.force_link='1'"""
     fresh3()
     rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
                "echo st0=$(ars $i); touch /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; " + REAL_AR + " rollback-now $i >/dev/null; "
-               "arw $i 'rolled_back rollback_failed rollback_retrying'; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
+               "arw $i 'rolled_back rollback_failed rollback_retrying'; arl $i; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
                + TS + "status >/dev/null; " + REAL_AR + " retire $i; echo rr1=$? st1=$(ars $i); " + REAL_AR + " retire $i >/dev/null; "
                "echo rr2=$? st2=$(ars $i); " + TS + "status >/dev/null; " + LASTL + "; "
                "echo armed1=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l) rbf1=$(ls /etc/easymesh-agent/ts/rbfail 2>/dev/null | wc -l); "
@@ -2152,14 +2162,14 @@ network.ts_20.force_link='1'"""
               "and ts.sh reconciles it as one (both layouts' rules stay)",
               "st0=reloaded" in o and "=rollback_retrying\n" in o and "rr1=0 st1=rollback_failed" in o
               and "rr2=0 st2=rollback_failed" in o and "armed1=0 rbf1=1" in o and WL0("aa4")
-              and re.search(r"^--- last\nrollback_failed ts-\S+ \(", o, re.M),
+              and re.search(r"^--- last\nrollback_failed ts-\S+ \(", o, re.M) and "lockstuck=" not in o,
               rd("log")[-600:] + "\n" + o)
     # AA4b: the same, with a power cut after the retire and before ts.sh looked: apply-rollback still says
     # rollback_failed (a lasting record), and ts.sh doesn't take the change as confirmed
     fresh3()
     rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
                "echo st0=$(ars $i); touch /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; " + REAL_AR + " rollback-now $i >/dev/null; "
-               "arw $i 'rolled_back rollback_failed rollback_retrying'; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
+               "arw $i 'rolled_back rollback_failed rollback_retrying'; arl $i; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
                + REAL_AR + " retire $i >/dev/null; echo rr1=$?; " + CUT + "echo st2=$(ars $i) "
                "hook=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l); " + TS + "status >/dev/null; " + LASTL + "; "
                "echo armed1=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l) rbf1=$(ls /etc/easymesh-agent/ts/rbfail 2>/dev/null | wc -l) "
@@ -2167,7 +2177,7 @@ network.ts_20.force_link='1'"""
     rep.check("apply-rollback retire, then a power cut: the retired transaction is still rollback_failed after the boot, "
               "ts.sh reconciles it as one and drops the record",
               "st0=reloaded" in o and "rr1=0" in o and "st2=rollback_failed" in o and "armed1=0 rbf1=1 rec=0" in o
-              and "\nrollback_failed ts-" in o, rd("log")[-600:] + "\n" + o)
+              and "\nrollback_failed ts-" in o and "lockstuck=" not in o, rd("log")[-600:] + "\n" + o)
     # AA5 (ts.sh:443, major): a boot restore failed, a further reboot, then ts.sh listed the record for removal and
     # stopped before it dropped the transaction: the next check must not drop the record first (the change would then
     # read as confirmed: its files are its layout)
@@ -2221,27 +2231,27 @@ network.ts_20.force_link='1'"""
     fresh3()
     rc, o = sh(SETUP + ARS + BSTART.format(id="ts-aa8", g=1) + "arw ts-aa8 'reloaded failed_batch'; "
                "touch /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; " + REAL_AR + " rollback-now ts-aa8 >/dev/null; "
-               "arw ts-aa8 'rolled_back rollback_failed rollback_retrying'; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
+               "arw ts-aa8 'rolled_back rollback_failed rollback_retrying'; arl ts-aa8; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
                "touch /tmp/w/mv-fail-state; " + REAL_AR + " retire ts-aa8 >/dev/null 2>&1; echo rr1=$?; rm -f /tmp/w/mv-fail-state; "
                "echo st1=$(ars ts-aa8); " + REAL_AR + " retire ts-aa8 >/dev/null 2>&1; echo rr2=$? st2=$(ars ts-aa8) "
                "rec=$(ls -A /etc/apply-rollback/ts-aa8 2>/dev/null | tr '\\n' ' ')/", timeout=400)
     rep.check("apply-rollback retire: cut short after the guard was given up, run again it settles the transaction "
               "(rollback_failed, with its record)",
               "ts-aa8=rollback_retrying" in o and "rr1=5" in o and "st1=rollback_retrying" in o
-              and "rr2=0 st2=rollback_failed rec=failed /" in o,
+              and "rr2=0 st2=rollback_failed rec=failed /" in o and "lockstuck=" not in o,
               rd("log")[-600:] + "\n" + o)
     # AA9 (independent review): retire of a rollback whose files verified (only its guard stayed) settles it as rolled_back,
     # without a failure record
     fresh3()
     rc, o = sh(SETUP + ARS + BSTART.format(id="ts-aa9", g=1) + "arw ts-aa9 'reloaded failed_batch'; "
                "touch /tmp/w/mv-fail-guard /tmp/w/rm-fail-guard; " + REAL_AR + " rollback-now ts-aa9 >/dev/null; "
-               "arw ts-aa9 'rolled_back rollback_failed rollback_retrying'; rm -f /tmp/w/mv-fail-guard /tmp/w/rm-fail-guard; "
+               "arw ts-aa9 'rolled_back rollback_failed rollback_retrying'; arl ts-aa9; rm -f /tmp/w/mv-fail-guard /tmp/w/rm-fail-guard; "
                + REAL_AR + " retire ts-aa9 >/dev/null 2>&1; echo rr=$? st=$(ars ts-aa9) rec=$(ls -d /etc/apply-rollback/ts-aa9 2>/dev/null | wc -l); "
                + REAL_AR + " preflight wireless | grep '^boot_'; rm -f /etc/uci-defaults/99-apply-rollback", timeout=400)
     rep.check("apply-rollback retire: a rollback whose files verified and whose guard stayed is settled as rolled_back, "
               "with no record; preflight then sees no guard",
               "ts-aa9=rollback_retrying" in o and "rr=0 st=rolled_back rec=0" in o and "boot_guard=none" in o
-              and "boot_hook=idle" in o, rd("log")[-600:] + "\n" + o)
+              and "boot_hook=idle" in o and "lockstuck=" not in o, rd("log")[-600:] + "\n" + o)
     # AA10 (independent review): a confirm whose boot guard can't be removed: apply-rollback's cancel and ts.sh's 'last'
     # say so (the next boot would restore the files from before the change); retire gives the guard up
     fresh3()
@@ -2269,33 +2279,145 @@ network.ts_20.force_link='1'"""
               "st0=reloaded" in o and _g and _g.group(1) != _g.group(2) and "st1=confirmed" in o and "settled=1" in o,
               rd("log")[-600:] + "\n" + o)
     # AA12 (independent review): without util-linux's flock (BusyBox's applet has no -w) there is no gate, as before:
-    # a transaction runs
+    # a transaction runs. (Round 11: the shim sits in the root, where apply-rollback's own PATH finds it, and no gate
+    # file is made)
     fresh3()
-    rc, o = sh(ARS + "printf '#!/bin/sh\\nexec /bin/busybox flock \"$@\"\\n' > /tmp/w/bin/flock; chmod 755 /tmp/w/bin/flock; "
-               "flock --version 2>&1 | head -n 1; " + BSTART.format(id="ts-aa12", g=0) + "arw ts-aa12 'reloaded refused_busy failed_batch'; "
+    rc, o = sh(ARS + "touch /tmp/w/flock-busybox; /usr/bin/flock --version 2>&1 | head -n 1; "
+               + BSTART.format(id="ts-aa12", g=0) + "arw ts-aa12 'reloaded refused_busy failed_batch'; "
                "[ \"$(ars ts-aa12)\" = reloaded ] && { " + REAL_AR + " rollback-now ts-aa12 >/dev/null; arw ts-aa12 'rolled_back rollback_failed'; }; "
-               "rm -f /tmp/w/bin/flock", timeout=400)
+               "arl ts-aa12; echo gate=$(ls /tmp/apply-rollback/.lock.gate 2>/dev/null | wc -l); rm -f /tmp/w/flock-busybox", timeout=400)
     rep.check("apply-rollback: without util-linux's flock a transaction runs (no gate)",
-              "unrecognized option '--version'" in o and "ts-aa12=reloaded" in o and "ts-aa12=rolled_back" in o, rd("log")[-600:] + "\n" + o)
+              "unrecognized option '--version'" in o and "ts-aa12=reloaded" in o and "ts-aa12=rolled_back" in o
+              and "gate=0" in o and "lockstuck=" not in o, rd("log")[-600:] + "\n" + o)
     # AA13 (second independent review): a retire that read the state before a rollback ended (its guard kept), then passed
     # the lock check: it reads the state again, so the transaction is settled (rollback_failed, with its record), not left
     # rollback_retrying with its guard gone (after a reboot ts.sh could take it as confirmed). retire's read of the lock's
-    # owner blocks on a FIFO (linked twice); the owner file is put back for the rollback, then a write lets retire go on
+    # owner blocks on a FIFO (linked twice). Round 11: a writer's open of the FIFO returns only once retire has opened it
+    # for its read (the handshake), then the owner file is put back for the rollback, and the writer's line lets retire go
+    # on; either wait is bounded and fails the check when it runs out
     fresh3()
     rc, o = sh(SETUP + ARS + BSTART.format(id="ts-aa13", g=1) + "arw ts-aa13 'reloaded failed_batch'; L=/tmp/apply-rollback/lock; "
-               "mv $L/id /tmp/w/aa13.id; rm -f /tmp/apply-rollback/aa13.fifo; mkfifo /tmp/apply-rollback/aa13.fifo; ln /tmp/apply-rollback/aa13.fifo $L/id; "
-               "( " + REAL_AR + " retire ts-aa13 >/tmp/w/aa13.out 2>&1; echo $? >/tmp/w/aa13.rc ) & rp=$!; sleep 4; "
+               "F=/tmp/apply-rollback/aa13.fifo; mv $L/id /tmp/w/aa13.id; rm -f $F; mkfifo $F; ln $F $L/id; "
+               "( exec 3>$F; touch /tmp/w/aa13.reader; n=0; while [ ! -f /tmp/w/aa13.go ] && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); "
+               "done; echo nobody >&3 ) & wp=$!; "
+               "( " + REAL_AR + " retire ts-aa13 >/tmp/w/aa13.out 2>&1; echo $? >/tmp/w/aa13.rc ) & rp=$!; "
+               "n=0; while [ ! -f /tmp/w/aa13.reader ] && [ $n -lt 30 ]; do sleep 1; n=$((n+1)); done; "
+               "if [ -f /tmp/w/aa13.reader ]; then echo hs1=ok; else echo hs1=timeout; kill $wp 2>/dev/null; fi; "
                "rm -f $L/id; mv /tmp/w/aa13.id $L/id; echo blocked=$([ -f /tmp/w/aa13.rc ] || echo 1); "
                "touch /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; " + REAL_AR + " rollback-now ts-aa13 >/dev/null; "
                "arw ts-aa13 'rolled_back rollback_failed rollback_retrying'; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
-               "n=0; while [ -d $L ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done; "
-               "echo nobody > /tmp/apply-rollback/aa13.fifo; wait $rp; echo rr=$(cat /tmp/w/aa13.rc) st=$(ars ts-aa13) "
+               "arl ts-aa13; touch /tmp/w/aa13.go; n=0; while [ ! -f /tmp/w/aa13.rc ] && [ $n -lt 30 ]; do sleep 1; n=$((n+1)); done; "
+               "if [ -f /tmp/w/aa13.rc ]; then echo hs2=ok; else echo hs2=timeout; kill $rp 2>/dev/null; fi; wait $rp $wp; "
+               "echo rr=$(cat /tmp/w/aa13.rc 2>/dev/null) st=$(ars ts-aa13) "
                "rec=$(ls -A /etc/apply-rollback/ts-aa13 2>/dev/null | tr '\\n' ' ')/; cat /tmp/w/aa13.out; "
-               "rm -f /etc/uci-defaults/99-apply-rollback /tmp/apply-rollback/aa13.fifo", timeout=400)
+               "rm -f /etc/uci-defaults/99-apply-rollback $F", timeout=400)
     rep.check("apply-rollback retire: a rollback that ends while retire passes the lock check is settled (rollback_failed, "
               "with its record)",
-              "blocked=1" in o and "ts-aa13=rollback_retrying" in o and "rr=0 st=rollback_failed rec=failed /" in o,
+              "hs1=ok" in o and "blocked=1" in o and "ts-aa13=rollback_retrying" in o and "hs2=ok" in o and "lockstuck=" not in o
+              and "rr=0 st=rollback_failed rec=failed /" in o,
               rd("log")[-600:] + "\n" + o)
+    # --- review round 11 (each case reproduced on the code before the fix)
+    # AB1 (architecture): a boot restore whose files verified, but whose guard can't be renamed nor its pkgs removed: not settled
+    # (rolled_back_at_boot with the hook gone would leave a guard no boot ever clears, refusing its packages for good):
+    # rollback_retrying, guard and hook kept, so the next boot restores again and clears it
+    fresh3()
+    rc, o = sh(SETUP + ARS + BSTART.format(id="ts-ab1", g=1) + "arw ts-ab1 'reloaded failed_batch'; "
+               "for f in /tmp/apply-rollback/ts-ab1/timer.pid /tmp/apply-rollback/ts-ab1/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-guard /tmp/w/rm-fail-guard /tmp/w/rm-fail-pkgs; " + CUT
+               + "rm -f /tmp/w/mv-fail-guard /tmp/w/rm-fail-guard /tmp/w/rm-fail-pkgs; "
+               "echo st1=$(ars ts-ab1) g1=$(ls /etc/apply-rollback/ts-ab1/pkgs 2>/dev/null | wc -l) "
+               "hook1=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l) ssid1=$(uci -q get wireless.wl0_1.ssid) "
+               "res1=$(ls /tmp/apply-rollback/ts-ab1/restored 2>/dev/null | wc -l); "
+               + BSTART.format(id="ts-ab1b", g=0) + "arw ts-ab1b 'reloaded refused_guarded refused_busy failed_batch'; "
+               "[ \"$(ars ts-ab1b)\" = reloaded ] && { " + REAL_AR + " rollback-now ts-ab1b >/dev/null; arw ts-ab1b 'rolled_back rollback_failed'; }; "
+               + CUT + "echo st2=$(ars ts-ab1) g2=$(ls -d /etc/apply-rollback/ts-ab1 2>/dev/null | wc -l) "
+               "hook2=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l); "
+               + BSTART.format(id="ts-ab1c", g=0) + "arw ts-ab1c 'reloaded refused_guarded refused_busy failed_batch'; "
+               "[ \"$(ars ts-ab1c)\" = reloaded ] && { " + REAL_AR + " rollback-now ts-ab1c >/dev/null; arw ts-ab1c 'rolled_back rollback_failed'; }; "
+               "rm -rf /etc/apply-rollback/ts-ab1 /etc/uci-defaults/99-apply-rollback /tmp/apply-rollback/lock", timeout=500)
+    rep.check("apply-rollback boot hook: files restored but the guard not removable: rollback_retrying (restored), guard and "
+              "hook kept; the next boot restores again and clears it, and a change of its packages runs again",
+              "ts-ab1=reloaded" in o and "st1=rollback_retrying g1=1 hook1=1 ssid1=" in o and "ssid1=B9" not in o and "res1=1" in o
+              and "ts-ab1b=refused_guarded" in o and "st2=rolled_back_at_boot g2=0 hook2=0" in o and "ts-ab1c=rolled_back" in o,
+              rd("log")[-600:] + "\n" + o)
+    # AB2 (apply-rollback.sh abort, minor): abort reverted the staging, then couldn't remove the boot guard (rc 5, the lock
+    # let go). An abort run again must not revert again: an edit staged since (by someone else, under no lock of
+    # ours) stays
+    fresh3()
+    rc, o = sh(SETUP + ARS + "touch /tmp/w/claim-stall; ( " + BSTART.format(id="ts-ab2", g=1) + ") >/dev/null 2>&1 & bp=$!; n=0; "
+               "while [ ! -f /tmp/w/claim-stalled ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done; ls /tmp/w/claim-stalled; "
+               "echo st0=$(ars ts-ab2) g0=$(ls /etc/apply-rollback/ts-ab2/pkgs 2>/dev/null | wc -l); "
+               "touch /tmp/w/mv-fail-guard /tmp/w/rm-fail-guard; " + REAL_AR + " abort ts-ab2 >/dev/null 2>&1; echo arc1=$? "
+               "lock1=$(cat /tmp/apply-rollback/lock/id 2>/dev/null) st1=$(ars ts-ab2); rm -f /tmp/w/mv-fail-guard /tmp/w/rm-fail-guard; "
+               "uci set wireless.wl0_1.ssid=OPER; echo ch1=$(uci changes wireless | grep -c OPER); "
+               "touch /tmp/w/claim-go; wait $bp; n=0; while :; do " + REAL_AR + " abort ts-ab2 >/tmp/w/ab2.out 2>&1; a=$?; "
+               "[ $a = 3 ] && [ $n -lt 20 ] || break; sleep 1; n=$((n+1)); done; "
+               "echo arc2=$a st2=$(ars ts-ab2) ch2=$(uci changes wireless | grep -c OPER) g2=$(ls -d /etc/apply-rollback/ts-ab2 2>/dev/null | wc -l); "
+               "cat /tmp/w/ab2.out; uci revert wireless; rm -rf /etc/uci-defaults/99-apply-rollback /tmp/apply-rollback/lock", timeout=500)
+    rep.check("apply-rollback abort: run again after its guard removal failed, it doesn't revert a second time (an edit "
+              "staged since stays)",
+              "claim-stalled" in o and "st0=staged g0=1" in o and "arc1=5 lock1= st1=staged" in o and "ch1=1" in o
+              and "arc2=0 st2=refused_aborted ch2=1 g2=0" in o, rd("log")[-600:] + "\n" + o)
+    # AB3 (apply-rollback.sh:1427, minor): retire of a rollback_retrying transaction whose record ('failed' = retired)
+    # can't be written: not rollback_failed with a record that, after a reboot, reads as a failed boot restore; it fails
+    # (rc 5, still rollback_retrying), and run again once it can write, it settles it
+    fresh3()
+    rc, o = sh(SETUP + ARS + BSTART.format(id="ts-ab3", g=1) + "arw ts-ab3 'reloaded failed_batch'; "
+               "touch /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; " + REAL_AR + " rollback-now ts-ab3 >/dev/null; "
+               "arw ts-ab3 'rolled_back rollback_failed rollback_retrying'; arl ts-ab3; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
+               "mkdir /etc/apply-rollback/ts-ab3/failed; " + REAL_AR + " retire ts-ab3 >/dev/null 2>&1; echo rr1=$? st1=$(ars ts-ab3); "
+               "rmdir /etc/apply-rollback/ts-ab3/failed; " + REAL_AR + " retire ts-ab3 >/dev/null 2>&1; echo rr2=$? st2=$(ars ts-ab3) "
+               "rec=$(cat /etc/apply-rollback/ts-ab3/failed 2>/dev/null); " + CUT + REAL_AR + " status ts-ab3 | grep '^boot_guard='; "
+               "rm -rf /etc/apply-rollback/ts-ab3 /etc/uci-defaults/99-apply-rollback", timeout=400)
+    rep.check("apply-rollback retire: a record it can't write fails the retire (still rollback_retrying); run again it "
+              "settles it, and after a reboot the record says retired",
+              "ts-ab3=rollback_retrying" in o and "rr1=5 st1=rollback_retrying" in o and "rr2=0 st2=rollback_failed rec=retired" in o
+              and "boot_guard=record (retired)" in o and "lockstuck=" not in o, rd("log")[-600:] + "\n" + o)
+    # AB4 (ts.sh:1214, major): 'cleanup' with a rollback_failed layout kept (rbfail) and nothing pending: that layout's
+    # isolation rules stay (it may run) until 'recovered' or a teardown, and the others go: the failed change took wl1_1's
+    # isolation out (the applied layout keeps it) and put wl0_1's in. 'recovered' then takes wl0_1's out
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + "W=/etc/easymesh-agent/ts/want; sed -i '/^iso wl1_1$/d' $W; "
+               "printf 'ap wl0_1 20 2\\niso wl0_1\\n' >> $W; " + M + "reload; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "echo st0=$(ars $i); grep -c '^iso wl1_1' /etc/easymesh-agent/ts/applied; "
+               "touch /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; " + REAL_AR + " rollback-now $i >/dev/null; "
+               "arw $i 'rolled_back rollback_failed rollback_retrying'; arl $i; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
+               + REAL_AR + " retire $i >/dev/null; " + TS + "status >/dev/null; "
+               "echo armed1=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l) rbf1=$(ls /etc/easymesh-agent/ts/rbfail 2>/dev/null | wc -l); "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.ab4p; "
+               + TS + "cleanup >/dev/null 2>&1; echo crc=$?; cp /tmp/w/eb/EM_TS /tmp/w/eb.ab4a 2>/dev/null || true >/tmp/w/eb.ab4a; "
+               + TS + "status | grep '^rollback_failed='; " + TS + "recovered >/dev/null 2>&1; echo rrc=$?; "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.ab4b 2>/dev/null || true >/tmp/w/eb.ab4b; rm -f /etc/uci-defaults/99-apply-rollback", timeout=500)
+    WL1 = lambda n: any(l.startswith("-i wl1_1 ") for l in eb(n))
+    rep.check("ts: 'cleanup' keeps a rollback_failed layout's isolation rules and takes the others out (until 'recovered', "
+              "which takes those out too)",
+              "st0=reloaded" in o and "armed1=0 rbf1=1" in o and WL0("ab4p") and WL1("ab4p") and "crc=0" in o
+              and WL0("ab4a") and not WL1("ab4a") and "rollback_failed=ts-" in o and "rrc=0" in o and not WL0("ab4b")
+              and "lockstuck=" not in o,
+              rd("log")[-800:] + "\nab4p %s\nab4a %s\nab4b %s\n" % (eb("ab4p"), eb("ab4a"), eb("ab4b")) + o)
+    # AB5 (independent review): a boot restore that verified, its guard not renamed, and the removal cut short after its
+    # backups went: its pkgs went first, so nothing is left to restore without them: rolled_back_at_boot, the leftover
+    # directory marked restored (not a failed restore's record, also after a further boot), changes of its packages run,
+    # and a later run of the hook removes the leftover
+    fresh3()
+    rc, o = sh(SETUP + ARS + BSTART.format(id="ts-ab5", g=1) + "arw ts-ab5 'reloaded failed_batch'; "
+               "for f in /tmp/apply-rollback/ts-ab5/timer.pid /tmp/apply-rollback/ts-ab5/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-guard /tmp/w/rm-partial-guard; " + CUT + "rm -f /tmp/w/mv-fail-guard /tmp/w/rm-partial-guard; "
+               "echo st1=$(ars ts-ab5) g1=$(ls -A /etc/apply-rollback/ts-ab5 2>/dev/null | tr '\\n' ' ')/ "
+               "f1=$(cat /etc/apply-rollback/ts-ab5/failed 2>/dev/null) hook1=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l) "
+               "ssid1=$(uci -q get wireless.wl0_1.ssid); "
+               + BSTART.format(id="ts-ab5b", g=0) + "arw ts-ab5b 'reloaded refused_guarded refused_busy failed_batch'; "
+               "[ \"$(ars ts-ab5b)\" = reloaded ] && { " + REAL_AR + " rollback-now ts-ab5b >/dev/null; arw ts-ab5b 'rolled_back rollback_failed'; }; "
+               + CUT + REAL_AR + " status ts-ab5 | grep '^state=\\|^boot_guard='; "
+               + BSTART.format(id="ts-ab5c", g=1) + "arw ts-ab5c 'reloaded failed_batch'; "
+               "for f in /tmp/apply-rollback/ts-ab5c/timer.pid /tmp/apply-rollback/ts-ab5c/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; " + CUT + "echo st3=$(ars ts-ab5c) left=$(ls -d /etc/apply-rollback/ts-ab5 /etc/apply-rollback/ts-ab5c 2>/dev/null | wc -l) "
+               "hook3=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l)", timeout=500)
+    rep.check("apply-rollback boot hook: a removal cut short after a verified restore leaves nothing that restores: "
+              "rolled_back_at_boot, the leftover marked restored (also after a further boot), removed by a later hook run",
+              "ts-ab5=reloaded" in o and "st1=rolled_back_at_boot g1=failed / f1=restored hook1=0" in o and "ssid1=B9" not in o
+              and "ts-ab5b=rolled_back" in o and "state=rolled_back_at_boot\nboot_guard=record (restored)" in o
+              and "st3=rolled_back_at_boot left=0 hook3=0" in o, rd("log")[-800:] + "\n" + o)
     for rel in RSHIMS:
         f = p.path(rel)
         os.remove(f)

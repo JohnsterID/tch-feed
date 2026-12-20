@@ -20,7 +20,8 @@
 #                                       with ts_wifi 0 (default) only logged
 #   link add|remove <dev>               a Wi-Fi backhaul link came or went (the net hotplug hook 75-easymesh-ts)
 #   cleanup                             remove our ebtables rules and the isolation wishes (while a change is
-#                                       pending its rules stay; the apply after it takes them out)
+#                                       pending its rules stay; the apply after it takes them out; a
+#                                       rollback_failed layout's stay until 'recovered' or a teardown)
 #   status | plan | teardown | confirm | links | recovered
 #                                       operator tools (teardown = cleanup + keep none + apply now; links = re-sync
 #                                       the Wi-Fi backhaul sub-interfaces; recovered = the running state was checked
@@ -486,11 +487,12 @@ reconcile_pending() {
 			"files it was admitted on nor its layout: changed since; the isolation rules of both layouts stay: '$D/ts.sh" \
 			"reload' brings the wanted layout up (or finds it running), then '$D/ts.sh recovered'; or tear down)" ;;
 	rollback_retrying)
-		# apply-rollback couldn't restore it, and its boot guard stays to restore it at the next boot (until then it
+		# apply-rollback couldn't restore it, or restored it but couldn't remove its boot guard, which stays to restore
+		# it at the next boot (until then it
 		# refuses changes of its packages): not settled, so nothing else is applied; both layouts' rules (after a boot
 		# the filter table is empty)
 		eb_sync || log "apply: $_pid: the isolation rules of both layouts could not be installed"
-		_m="rollback_retrying $_pid (apply-rollback couldn't restore it; its boot guard restores it at the next boot:"
+		_m="rollback_retrying $_pid (apply-rollback couldn't restore it, or its boot guard; that guard restores it at the next boot:"
 		_m="$_m reboot to finish it, or check the files and '$AR retire $_pid'; nothing else is applied until then)"
 		[ "$(cat "$S/last" 2>/dev/null)" = "$_m" ] || setlast "$_m" ;;
 	rolled_back* | refused_* | failed_batch | failed_guard | failed_arm | failed_backup | invalid | gone_unstarted | '')
@@ -1211,8 +1213,19 @@ cleanup)
 		lock_drop
 		exit 0
 	fi
-	eb_remove
-	log "cleanup: isolation rules removed"
+	# a rollback_failed layout may still run: its rules stay (until 'recovered' or a teardown), the others go
+	_rl=""
+	for _rf in "$S"/rbfail/*.want; do [ -e "$_rf" ] && _rb=${_rf##*/} && _rl="$_rl ${_rb%.want}"; done
+	if [ -n "$_rl" ]; then
+		_skiprb=1
+		eb_sync "$S"/rbfail/*.want || log "cleanup: ebtables refused a rule (the next sync tries it again)"
+		_skiprb=0
+		log "cleanup: isolation rules removed, but those of rollback_failed layout(s) [${_rl# }], which may run, stay" \
+			"until '$D/ts.sh recovered' or a teardown"
+	else
+		eb_remove
+		log "cleanup: isolation rules removed"
+	fi
 	lock_drop
 	run_deferred
 	;;

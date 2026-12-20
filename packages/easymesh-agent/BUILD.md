@@ -48,12 +48,18 @@ layout finish it as confirmed, and files that are neither keep both layouts' rul
 (checked against the held options the change was admitted with, so a confirmed move of a BSS doesn't read as an
 outside edit). `abort` and the dead-man timer each claim the transaction (`timer.claim`) and the first decides, so a
 timer started by a worker that died restores nothing once abort has succeeded; abort fails, and keeps the
-transaction, when a revert fails, something is still staged or its result can't be written. A boot guard that could
+transaction, when a revert fails, something is still staged or its result can't be written. An abort that reverted
+the staging and then couldn't remove the boot guard doesn't revert again when run again (`reverted`), so an edit
+staged since stays. A boot guard that could
 not restore a change keeps its directory, without its backups, as a lasting record: after a further reboot `status`
 still says `rollback_failed` (ts.sh drops the record with `forget` once it has read it, and tries again at its next
 check when that fails), also on a full overlay; when even its `pkgs` can't be removed, the guard and its boot hook stay
 whole and the next boot tries the restore again. A guard missing any of its backups (a removal cut short) restores
-nothing; guards are removed by a rename out of the hook's sight first. `abort` knows a timer
+nothing; guards are removed by a rename out of the hook's sight first. A boot restore that verified settles the change
+(`rolled_back_at_boot`) only once its guard can't restore any more (renamed away, or else its `pkgs` removed before
+its backups); a guard that stays whole keeps the hook, and the change is `rollback_retrying` (restored) until the next
+boot restores it again and clears it, or `retire`. A directory such a removal leaves behind is marked restored:
+`status` reads it as `rolled_back_at_boot`, not as a failed restore, and a later run of the hook removes it. `abort` knows a timer
 that claimed first by its command line (with any detach method, before it has written its PID), runs once at a time
 per transaction (`flock`), and reverts staging only under apply-rollback's lock; the timer rolls back on TERM/INT only
 after its claim, and restores nothing once the transaction was given up before its commit (aborted, or a failed
@@ -65,7 +71,9 @@ guard (or one a power cut left without its transaction) for an operator who keep
 abort that can't record itself as the lock's owner leaves no lock and changes nothing; a lock left by a transaction
 abort gave up is taken as stale by the next start. ts.sh lists a boot guard's record before it drops the transaction
 and removes it after, from a list (`ts.forget`) that outlives a teardown; `cleanup` doesn't wait for a running apply
-(the apply after it takes the rules out) and leaves a pending change's rules until it is settled. The USB copy of a
+(the apply after it takes the rules out) and leaves a pending change's rules until it is settled, and a
+`rollback_failed` layout's until `recovered` or a teardown. `retire` checks the record it leaves (`failed` =
+`retired`) and fails, to be run again, when it can't write it. The USB copy of a
 transaction's state follows the local state, never ahead of it.
 `lost_live` and `rollback_failed` put both layouts' rules in at once, and keep their record when they can't.
 `ts.sh links` re-syncs the rules under the apply lock when they are due (with a change on its way, the apply syncs
