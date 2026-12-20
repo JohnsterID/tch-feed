@@ -3,6 +3,10 @@
 # A new install starts nothing (easymesh_agent.main.enabled is 0). An upgrade (opkg sets PKG_UPGRADE 1) keeps the boot
 # link as the user left it and starts the stack again if it was running.
 [ -n "$IPKG_INSTROOT" ] && exit 0
+# apply-rollback writes its boot hook only when it installs a guard: a hook an older version wrote (for a change still
+# pending, or cut short) would otherwise run at the next boot with that version's handling of a guard it can't remove
+/usr/lib/easymesh-agent/apply-rollback.sh rehook >/dev/null ||
+	echo "easymesh-agent: the boot hook of apply-rollback (/etc/uci-defaults/99-apply-rollback) could not be replaced with this version's" >&2
 if [ "${PKG_UPGRADE:-0}" = 1 ]; then
 	if [ -e /var/run/easymesh-agent.restart ]; then
 		rm -f /var/run/easymesh-agent.restart

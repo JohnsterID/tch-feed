@@ -21,7 +21,8 @@
 #   link add|remove <dev>               a Wi-Fi backhaul link came or went (the net hotplug hook 75-easymesh-ts)
 #   cleanup                             remove our ebtables rules and the isolation wishes (while a change is
 #                                       pending its rules stay; the apply after it takes them out; a
-#                                       rollback_failed layout's stay until 'recovered' or a teardown)
+#                                       rollback_failed layout's stay until 'recovered' or a teardown; exit 1
+#                                       when ebtables refused a removal: run it again)
 #   status | plan | teardown | confirm | links | recovered
 #                                       operator tools (teardown = cleanup + keep none + apply now; links = re-sync
 #                                       the Wi-Fi backhaul sub-interfaces; recovered = the running state was checked
@@ -565,13 +566,36 @@ apply_once() {
 			return 1
 		fi
 		# the new layout's isolation rules go in before its bridges come up (ebtables matches netdev names), beside
-		# the applied layout's; nothing is applied unless all of them are in
+		# the applied layout's; nothing is applied unless all of them are in, and the Flow Cache flows on the
+		# netdevs of the rules it adds are gone: a flow learned before a rule bypasses it while it stays busy, and
+		# nothing syncs while a change waits for its confirm (up to ts_timeout). A flush that failed is kept for the
+		# next sync ($R/fc.retry); one the new rules don't owe (a layout that only removes rules, a teardown, a
+		# netdev of the applied layout alone) holds nothing up. A refused change is tried again a few times
 		if ! eb_sync "$S/applied" "$S/armed.want"; then
 			pending_drop
 			eb_sync "$S/applied"
 			setlast "failed $_id isolation rules could not be installed; nothing applied"
 			return 1
 		fi
+		_fo=$(fc_owed "$S/armed.want" | tr '\n' ' ')
+		if [ -n "$_fo" ]; then
+			pending_drop
+			eb_sync "$S/applied"
+			_ft=$(( $(cat "$R/fc.tries" 2>/dev/null || echo 0) + 1 ))
+			if [ "$_ft" -le 5 ]; then
+				printf '%s\n' "$_ft" >"$R/fc.tries"
+				_fd=$(( 30 * (1 << (_ft - 1)) ))
+				# (only while the record stands: a pass, an unchanged apply or a service stop or restart, which
+				# empties $R, ends the episode)
+				( sleep "$_fd"; [ -f "$R/fc.tries" ] && exec "$D/ts.sh" reload ) </dev/null >/dev/null 2>&1 8>&- &
+				_fn="tried again in $_fd s"
+			else
+				_fn="not tried again: the next request applies it"
+			fi
+			setlast "failed $_id the Flow Cache flows of [${_fo% }] could not be flushed (fcctl); nothing applied ($_fn)"
+			return 1
+		fi
+		rm -f "$R/fc.tries"
 		if [ -n "$_ci" ]; then
 			_so=$("$AR" start -i "$_id" -p "$_pk" -b "$R/batch" -r "$R/reload" -t "$_t" -c "$_ci" -I "$_br" 2>&1 8>&-); _arc=$?
 		else
@@ -652,6 +676,7 @@ apply_once() {
 		fi
 		return 0
 	else
+		rm -f "$R/fc.tries"
 		setlast "unchanged"
 	fi
 	cp "$R/next.want" "$S/applied" 2>/dev/null
@@ -902,6 +927,30 @@ EOF
 		if [ -s "$R/fc.retry.n" ]; then mv "$R/fc.retry.n" "$R/fc.retry"; else rm -f "$R/fc.retry.n" "$R/fc.retry"; fi
 	fi
 	[ "$_ok" = 1 ]
+}
+
+# fc_owed LAYOUT: the netdevs in $R/fc.retry (flushes that failed) named by an isolation rule LAYOUT adds beyond the
+# applied layout's (a wildcard rule names every netdev it matches): flows learned before those rules bypass them
+fc_owed() {
+	[ -s "$R/fc.retry" ] || return 0
+	# (blank lines out: BusyBox's grep takes an empty pattern, or an empty -f file, as matching every line)
+	( eb_rules "$S/applied" ) 2>/dev/null | awk 'NF' >"$R/fc.app"
+	if [ -s "$R/fc.app" ]; then
+		_nr=$( ( eb_rules "$1" ) 2>/dev/null | awk 'NF' | grep -vxF -f "$R/fc.app")
+	else
+		_nr=$( ( eb_rules "$1" ) 2>/dev/null | awk 'NF')
+	fi
+	rm -f "$R/fc.app"
+	_nd=$(printf '%s\n' "$_nr" | sed -n 's/^-i \([^ ]*\) .*/\1/p' | sort -u)
+	while IFS= read -r _f; do
+		[ -n "$_f" ] || continue
+		for _n in $_nd; do
+			case "$_n" in
+			*+) case "$_f" in "${_n%+}"*) printf '%s\n' "$_f"; break ;; esac ;;
+			*) [ "$_n" = "$_f" ] && { printf '%s\n' "$_f"; break; } ;;
+			esac
+		done
+	done <"$R/fc.retry"
 }
 
 # the Wi-Fi backhaul rules (ts_wifi 1), IOPSYS's ts_isolate_wds_* (script/traffic_separation:486-545) mapped onto
@@ -1218,10 +1267,20 @@ cleanup)
 	for _rf in "$S"/rbfail/*.want; do [ -e "$_rf" ] && _rb=${_rf##*/} && _rl="$_rl ${_rb%.want}"; done
 	if [ -n "$_rl" ]; then
 		_skiprb=1
-		eb_sync "$S"/rbfail/*.want || log "cleanup: ebtables refused a rule (the next sync tries it again)"
+		_crc=0
+		if eb_sync "$S"/rbfail/*.want; then
+			log "cleanup: isolation rules removed, but those of rollback_failed layout(s) [${_rl# }], which may run, stay" \
+				"until '$D/ts.sh recovered' or a teardown"
+		else
+			# (ebtables refused a removal: that rule stays, beside the failed layouts' own)
+			log "cleanup: ebtables refused a rule; the rules of rollback_failed layout(s) [${_rl# }] stay, and so does what" \
+				"could not be removed: run cleanup again"
+			_crc=1
+		fi
 		_skiprb=0
-		log "cleanup: isolation rules removed, but those of rollback_failed layout(s) [${_rl# }], which may run, stay" \
-			"until '$D/ts.sh recovered' or a teardown"
+		lock_drop
+		run_deferred
+		exit "$_crc"
 	else
 		eb_remove
 		log "cleanup: isolation rules removed"

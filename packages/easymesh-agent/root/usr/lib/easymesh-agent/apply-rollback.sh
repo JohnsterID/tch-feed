@@ -64,6 +64,8 @@
 #                                               rollback_failed (its restore never verified), with a lasting
 #                                               record as after a failed boot restore (until forget), or
 #                                               rolled_back when only its guard had stayed
+#   apply-rollback.sh rehook                    replace a boot hook an older version wrote with this one's
+#                                               (the package's postinst; none is made where there is none)
 #
 # Exit codes: 0 ok, 2 usage/invalid input, 3 refused (busy, dirty, id reused),
 # 4 batch failed (nothing committed), 5 other failure, 6 too late (rolled back).
@@ -558,10 +560,12 @@ route_check() {
 # nor its pkgs removed) would refuse changes of its packages with no hook left
 # to clear it, so the transaction is rollback_retrying (restored: 'retire'
 # settles it as rolled_back) and the hook stays, for the next boot to restore
-# and clear it. Without a rename its pkgs go first, its backups only after:
-# a removal cut short never leaves a guard that restores without them. A
-# directory left without pkgs is marked restored (failed = restored), not read
-# as a failed restore's record, and a later run of the hook removes it.
+# and clear it. Without a rename it is marked restored first (failed =
+# restored, read back; else the guard stays whole, as above), then its pkgs go,
+# its backups only after, and the directory stays with that record (no
+# recursive removal, which would take the record too): it is not read as a
+# failed restore's (also after a further boot), and a later run of the hook
+# renames it away and removes it.
 write_hook() {
 	cat <<EOF
 # apply-rollback boot guard (one-shot, written by apply-rollback.sh).
@@ -570,8 +574,12 @@ _g='$GUARD_DIR'
 _keep=0
 rm -rf "\${_g:?}"/.del-*
 for _d in "\$_g"/*; do
-	# what an earlier boot's verified restore left of a guard (it restores nothing)
-	[ ! -f "\$_d/pkgs" ] && [ "\$(cat "\$_d/failed" 2>/dev/null)" = restored ] && rm -rf "\${_d:?}"
+	# what an earlier boot's verified restore left of a guard (it restores nothing): out of sight by a rename first, so
+	# a removal cut short never leaves it without its record (an empty directory reads as a failed restore's)
+	if [ ! -f "\$_d/pkgs" ] && [ "\$(cat "\$_d/failed" 2>/dev/null)" = restored ]; then
+		mv "\$_d" "\$_g/.del-\${_d##*/}" 2>/dev/null && rm -rf "\${_g:?}/.del-\${_d##*/}"
+		continue
+	fi
 	[ -f "\$_d/pkgs" ] || continue
 	_id=\${_d##*/}
 	_bad=""
@@ -610,12 +618,20 @@ for _d in "\$_g"/*; do
 		continue
 	fi
 	_pl=\$(tr '\n' ' ' <"\$_d/pkgs")
-	# out of the hook's sight in one step (a rename); else pkgs first, then the rest
+	# out of the hook's sight in one step (a rename); else its record first (failed = restored, read back), then pkgs,
+	# then its backups, and the directory stays with its record (a recursive removal would take the record with the
+	# rest and could leave an empty directory, which reads as a failed restore's; a later run of the hook renames it
+	# away). Without the record nothing goes: the guard stays whole
 	if mv "\$_d" "\$_g/.del-\$_id" 2>/dev/null; then
 		rm -rf "\${_g:?}/.del-\${_id:?}"
 	else
-		rm -f "\$_d/pkgs"
-		[ -f "\$_d/pkgs" ] || rm -rf "\${_d:?}"
+		{ echo restored >"\$_d/failed"; } 2>/dev/null
+		if [ "\$(cat "\$_d/failed" 2>/dev/null)" = restored ]; then
+			# (on flash before pkgs goes: a power cut must not keep the removal without the record)
+			sync
+			rm -f "\$_d/pkgs"
+			[ -f "\$_d/pkgs" ] || rm -f "\$_d"/*.raw
+		fi
 	fi
 	if [ -f "\$_d/pkgs" ]; then
 		# restored, but the guard stays: not settled ('true', not ':': a failed redirection of ':' ends the hook)
@@ -627,7 +643,6 @@ for _d in "\$_g"/*; do
 		logger -t apply-rollback "boot guard restored \$_id, but could not be removed" 2>/dev/null
 	else
 		echo rolled_back_at_boot >"/tmp/apply-rollback/\$_id/state"
-		[ -d "\$_d" ] && echo restored >"\$_d/failed" 2>/dev/null
 		echo "\$(date) boot guard restored [\${_pl% }] for \$_id" >>"\$_g/boot-guard.log"
 		logger -t apply-rollback "boot guard restored \$_id" 2>/dev/null
 	fi
@@ -645,7 +660,13 @@ install_guard() {
 	printf '%s\n' "$PKGS" >"$GUARD_DIR/$ID.tmp/pkgs" || return 1
 	rm -rf "${GUARD_DIR:?}/${ID:?}"
 	mv "$GUARD_DIR/$ID.tmp" "$GUARD_DIR/$ID" || return 1
-	write_hook >"$HOOK.tmp" && mv "$HOOK.tmp" "$HOOK" || return 1
+	# (a name of its own, hidden from the boot's uci-defaults/* loop: rehook may write the hook at the same time; on flash
+	# before it replaces the hook)
+	_ht="$UCID/.99-apply-rollback.$$"
+	if ! { write_hook >"$_ht" && sync && mv "$_ht" "$HOOK"; }; then
+		rm -f "$_ht"
+		return 1
+	fi
 	sync
 	log "boot guard installed: $GUARD_DIR/$ID + $HOOK"
 }
@@ -1502,6 +1523,30 @@ cmd_retire() {
 	return 0
 }
 
+# rehook: put this version's boot hook in the place of one an older version wrote (an upgrade: the hook is written only
+# when a guard is installed, so one written before stays, with that version's handling of a guard it can't remove).
+# Only a hook that is there and is apply-rollback's: a guard whose hook has gone gets none (it would restore its
+# backups over everything since). It holds no state of its own (it reads every guard at the boot), so it is written
+# whatever runs; one a removal deletes meanwhile comes back without a guard, does nothing at the next boot, and goes.
+cmd_rehook() {
+	if [ ! -f "$HOOK" ] || [ -L "$HOOK" ]; then
+		say "hook=none"
+		return 0
+	fi
+	[ "$(head -n 1 "$HOOK" 2>/dev/null)" = "# apply-rollback boot guard (one-shot, written by apply-rollback.sh)." ] ||
+		die 3 "$HOOK is not apply-rollback's boot hook; left as it is"
+	# (a name of its own, hidden from the boot's uci-defaults/* loop: a transaction may install its guard at the same time;
+	# on flash before it replaces the hook)
+	_ht="$UCID/.99-apply-rollback.$$"
+	if write_hook >"$_ht" && sync && mv "$_ht" "$HOOK"; then
+		sync
+		say "hook=replaced"
+		return 0
+	fi
+	rm -f "$_ht"
+	die 5 "$HOOK could not be replaced"
+}
+
 cmd_unlock() {
 	open_id "${1:-}"
 	[ "$(cat "$ROOT/lock/id" 2>/dev/null)" = "$ID" ] || die 2 "lock not held by $ID"
@@ -1523,7 +1568,8 @@ unlock) shift; cmd_unlock "$@" ;;
 abort) shift; cmd_abort "$@" ;;
 forget) shift; cmd_forget "$@" ;;
 retire) shift; cmd_retire "$@" ;;
+rehook) shift; cmd_rehook "$@" ;;
 _worker) shift; cmd_worker "$@" ;;
 _timer) shift; cmd_timer "$@" ;;
-*) say "usage: $0 preflight|check|start|status|cancel|rollback-now|unlock|abort|forget|retire ..." >&2; exit 2 ;;
+*) say "usage: $0 preflight|check|start|status|cancel|rollback-now|unlock|abort|forget|retire|rehook ..." >&2; exit 2 ;;
 esac

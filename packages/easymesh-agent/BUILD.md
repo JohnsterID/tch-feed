@@ -86,7 +86,15 @@ it holds, so a rule ebtables refuses leaves the others in place; without the rec
 rules go in again before the listed ones are deleted (a listed rule ebtables refuses to add again keeps its copy),
 and the chain is never flushed. Putting back a lost jump to it
 flushes the Flow Cache flows of every interface it names, and a flush that fails is tried again at every later sync
-until it succeeds.
+until it succeeds. An apply whose flush failed on a netdev of a rule the new layout adds applies nothing (the applied
+layout's rules alone stay): a flow learned before a rule bypasses it, and nothing syncs while a change waits for its
+confirm. It is tried again by itself (after 30 s, doubling, five times; then at the next request). A failed flush the
+new rules don't owe (a change that only removes rules, a teardown) holds nothing up.
+`cleanup` exits 1 when ebtables refuses one of its removals (the rule stays; run it again).
+A boot guard whose rename fails is marked restored (`failed` = `restored`, read back) before its `pkgs` goes, or else
+stays whole (`rollback_retrying`, the hook kept); the directory keeps that record until a later boot renames it
+away. The package's postinst replaces a boot hook an older version wrote (`apply-rollback.sh rehook`), so a pending or
+cut-short change of that version meets this version's hook at the next boot; where the hook has gone, none is made.
 
 ## Build
 

@@ -96,6 +96,22 @@ handoff() {
       -c '. "$4" && wireguard_retry_endpoints "$1" "$2" "$3"' "$WG_RETRY" "$1" "$x" "$n" "$H" 7>&- || exit 1
   )
 }
+# restart IF: the interface set up again, its 'down' and 'up' one step in a session of its own (as the handoff's retry):
+# an installer cut short between the two (a hangup of its terminal, a session through this very tunnel that the 'down'
+# cuts) doesn't leave the tunnel down. Waited for up to 15 s; 1 when it failed or didn't end in time
+restart() {
+  t=$(mktemp -d /tmp/wg-postinst.XXXXXX) || return 1
+  # shellcheck disable=SC2016 # expanded by the detached shell
+  # (its own PID file: by the executable alone start-stop-daemon would find this very shell running)
+  start-stop-daemon -S -b -m -p "$t/pid" -x /bin/sh -- -c 'ubus call network.interface down "{ \"interface\": \"$1\" }" &&
+    ubus call network.interface up "{ \"interface\": \"$1\" }"; echo $? > "$2/rc"' wg-postinst-restart "$1" "$t" || {
+    rm -rf "$t"; return 1; }
+  k=0
+  while [ ! -s "$t/rc" ] && [ "$k" -lt 15 ]; do sleep 1; k=$((k + 1)); done
+  r=$(cat "$t/rc" 2>/dev/null)
+  rm -rf "$t"
+  [ "$r" = 0 ]
+}
 # setups_running: the previous handler's setup may still be running (netifd's child, started before the files were
 # replaced) and start a retry after the steps below; netifd's children running the handler's setup are waited for
 setups_running() {
@@ -150,8 +166,7 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
           continue
         fi
         echo "wireguard: restarting $i, whose peer endpoint the previous handler was still retrying"
-        ubus call network.interface down "{ \"interface\": \"$i\" }" &&
-          ubus call network.interface up "{ \"interface\": \"$i\" }" ||
+        restart "$i" ||
           echo "wireguard: $i could not be restarted (ubus); run 'ifup $i' to resolve its peer endpoint again" ;;
     esac
   done
@@ -178,8 +193,7 @@ elif [ -e "$d" ] || [ -L "$d" ]; then
   done
   for i in $ifs; do
     echo "wireguard: restarting $i, whose peer endpoint the previous handler was retrying from a directory not of its own ($d)"
-    ubus call network.interface down "{ \"interface\": \"$i\" }" &&
-      ubus call network.interface up "{ \"interface\": \"$i\" }" ||
+    restart "$i" ||
       echo "wireguard: $i could not be restarted (ubus); run 'ifup $i' to resolve its peer endpoint again"
   done
 fi

@@ -62,7 +62,20 @@ modprobe|insmod)
 esac
 exit 0
 ''',
-    "ubus": "#!/bin/sh\n" + STUB_LOG + "exit 0\n",
+    # (MODE=instcut: the installer is cut once its first 'down' has reached netifd: the postinst killed, its process
+    # group hung up, as when opkg's terminal goes, or a session through this very tunnel)
+    "ubus": "#!/bin/sh\n" + STUB_LOG + r'''if [ -f /tmp/.instcut ] && [ "$2 $3" = "network.interface down" ]; then
+	rm -f /tmp/.instcut; pi=""
+	for s in /proc/[0-9]*; do case "$(tr '\0' ' ' < $s/cmdline 2>/dev/null)" in *"sh /tmp/postinst ") pi=${s#/proc/} ;; esac; done
+	if [ -n "$pi" ]; then
+		echo "--- the installer was cut after its down" >> /tmp/rec.log
+		# its process group hung up member by member (in the sandbox it is group 1, and 'kill -HUP -1' would reach all)
+		g=$(cut -d' ' -f5 /proc/$pi/stat); kill -9 $pi
+		for s in /proc/[0-9]*; do [ "$(cut -d' ' -f5 $s/stat 2>/dev/null)" = "$g" ] && kill -HUP ${s#/proc/} 2>/dev/null; done
+	fi
+fi
+exit 0
+''',
     "logger": "#!/bin/sh\n" + STUB_LOG + "exit 0\n",
     # wg keeps per-link state in /tmp/.wgstate-IF ("key endpoint keepalive", "-" for none). Endpoint names
     # resolve through /tmp/.resolve ("name address" lines); any other name fails as wg does when DNS doesn't
@@ -520,7 +533,7 @@ echo "P1 peer.example:51820 25" > /tmp/wireguard/wg0.pending
 [ "$NHR" = 1 ] || echo 198.51.100.7 > /tmp/.routes; echo 11 > /tmp/.ifindex
 # MODE=short: the previous retry had just resolved P3 (its endpoint set, no host route yet) and published the
 # shortened list (P1 still pending) when it was stopped, before it set the interface up again
-[ "$MODE" = short ] && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P3 203.0.113.9:51822 -" > /tmp/.wgstate-wg0
+{ [ "$MODE" = short ] || [ "$MODE" = instcut ]; } && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P3 203.0.113.9:51822 -" > /tmp/.wgstate-wg0
 # MODE=roam: P4 is a dial-in peer (no endpoint_host) whose endpoint wg learned from its packets: no host route, none owed
 [ "$MODE" = roam ] && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P4 203.0.113.50:41234 -" > /tmp/.wgstate-wg0
 # MODE=race: a setup of wg0 under this handler starts while the postinst hands the peers over (its copy of the
@@ -588,6 +601,8 @@ NETIFD
 fi
 # MODE=hup: the installer's terminal hangs up while opkg goes on (the whole process group gets SIGHUP)
 [ "$MODE" = hup ] && trap 'echo "--- the installer got SIGHUP" >> /tmp/rec.log' HUP
+# MODE=instcut: as short; the installer is cut once its first 'down' reached netifd (the ubus stub)
+[ "$MODE" = instcut ] && { trap 'echo "--- the installer got SIGHUP" >> /tmp/rec.log' HUP; : > /tmp/.instcut; }
 sh /tmp/postinst > /tmp/postinst.out 2>&1; echo "--- postinst rc=$?" >> /tmp/rec.log
 [ "$MODE" = hup ] && { kill -HUP 0; sleep 1; }
 if [ "$MODE" = wait ]; then
@@ -598,6 +613,7 @@ if [ "$MODE" = wait ]; then
 fi
 sed 's/^/  out: /' /tmp/postinst.out >> /tmp/rec.log
 sleep 1
+[ "$MODE" = instcut ] && sleep 3
 # netifd acts on the last request: after a 'down' with no 'up' after it, its teardown deletes the link
 [ "$(grep -o 'network.interface [a-z]*' /tmp/rec.log | tail -n 1)" = "network.interface down" ] &&
 	{ rm -rf /sys/class/net/wg0 /tmp/.link-wg0; echo "--- netifd: wg0 torn down" >> /tmp/rec.log; }
@@ -609,7 +625,7 @@ p=$(cat /var/run/wireguard-netifd/wg0.retry.pid 2>/dev/null)
 if [ -n "$p" ] && [ -d /proc/$p ]; then
 	echo "--- new retry running: $(tr '\0' ' ' < /proc/$p/cmdline)" >> /tmp/rec.log
 	sed 's/^/  pending: /' /var/run/wireguard-netifd/wg0.pending >> /tmp/rec.log
-	case "$MODE" in short|race|keyless|successor) sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log; exit 0 ;; esac
+	case "$MODE" in short|instcut|race|keyless|successor) sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log; exit 0 ;; esac
 	echo "--- resolvable now" >> /tmp/rec.log
 	echo "peer.example 203.0.113.5" > /tmp/.resolve; kill -USR1 $p
 	n=0; while [ -d /proc/$p ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done
@@ -678,6 +694,8 @@ def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink
                  "short": [p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
                                         endpoint_port="51822")],
                  "roam": [p1, p2, peer("k4", public_key="P4", allowed_ips=["10.99.0.5/32"])],
+                 "instcut": [p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
+                                          endpoint_port="51822")],
                  "keyless": [peer("k0", allowed_ips=["10.99.0.9/32"], endpoint_host="nokey.example", endpoint_port="51829"),
                              p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
                                           endpoint_port="51822")],
@@ -724,7 +742,14 @@ def postinst_checks(nohostroute, rec, mode=""):
                 ("the previous handler's retry is stopped", "--- legacy retry alive" not in rec),
                 ("nohostroute 0, a name the previous retry had just resolved (no host route yet), another still pending: "
                  "the interface is set up again at the upgrade (down, up), as the previous retry was about to",
-                 last[-2:] == ["down", "up"])]
+                 last[-2:] == ["down", "up"]),
+                ("the restart reports success (no 'could not be restarted')",
+                 not any("could not be restarted" in l for l in rec))]
+    if mode == "instcut":
+        return [("the installer is cut just after its 'down' reached netifd (the postinst killed, its process group hung up)",
+                 "--- the installer was cut after its down" in rec),
+                ("the interface is set up again all the same: the last request is 'up', the link not torn down",
+                 bool(last) and last[-1] == "up" and "--- netifd: wg0 torn down" not in rec)]
     if mode == "roam":
         return [("postinst rc 0", "--- postinst rc=0" in rec),
                 ("a dial-in peer's learned endpoint has no host route (none is owed): no down/up at the upgrade",
@@ -845,7 +870,7 @@ def main():
         report.append("")
     postinst = o.postinst or os.path.join(os.path.dirname(os.path.realpath(o.handler)), "../../../../postinst")
     pi = {}
-    for key in ("1", "0", "nolink", "1-hup", "empty-1", "empty-0", "short-0", "downcut-0", "race-1", "roam-0",
+    for key in ("1", "0", "nolink", "1-hup", "empty-1", "empty-0", "short-0", "instcut-0", "downcut-0", "race-1", "roam-0",
                 "keyless-0", "unsafe-1", "successor-1", "wait-1"):
         name = ("postinst-legacy-" + key) if not key[0].isdigit() and key != "nolink" else ("postinst-legacy-retry-nohostroute-" + key)
         if o.only and name != o.only:
@@ -872,7 +897,7 @@ def main():
             fails += not good
             print(f"  {'ok  ' if good else 'FAIL'} {desc}")
     for key, (nhr, mode, rec) in pi.items():
-        print(("postinst-legacy-" + key) if mode in ("empty", "short", "downcut", "race", "roam", "keyless", "unsafe", "successor", "wait") else ("postinst-legacy-retry-nohostroute-" + key))
+        print(("postinst-legacy-" + key) if mode in ("empty", "short", "instcut", "downcut", "race", "roam", "keyless", "unsafe", "successor", "wait") else ("postinst-legacy-retry-nohostroute-" + key))
         for desc, good in postinst_checks(nhr, rec, mode):
             total += 1
             fails += not good

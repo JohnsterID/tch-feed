@@ -144,6 +144,26 @@ case $op in
 esac
 exit 0
 """
+# The boot hook apply-rollback wrote before 2026.12.15-1 (the feed's base, e131ae37; GUARD_DIR expanded): it restores,
+# removes the guard without checking, and returns 0 (so the stock uci_apply_defaults deletes it)
+LEGACY_HOOK = r"""# apply-rollback boot guard (one-shot, written by apply-rollback.sh).
+# Restores the pre-change UCI files of a transaction that was never confirmed.
+_g='/etc/apply-rollback'
+for _d in "$_g"/*; do
+	[ -f "$_d/pkgs" ] || continue
+	_id=${_d##*/}
+	for _p in $(cat "$_d/pkgs"); do
+		[ -f "$_d/$_p.raw" ] || continue
+		cp "$_d/$_p.raw" "/etc/config/.$_p.ar-boot" && mv "/etc/config/.$_p.ar-boot" "/etc/config/$_p"
+	done
+	mkdir -p "/tmp/apply-rollback/$_id"
+	echo rolled_back_at_boot >"/tmp/apply-rollback/$_id/state"
+	echo "$(date) boot guard restored [$(tr '\n' ' ' <"$_d/pkgs")] for $_id" >>"$_g/boot-guard.log"
+	logger -t apply-rollback "boot guard restored $_id" 2>/dev/null
+	rm -rf "${_d:?}"
+done
+true
+"""
 # Flow Cache control: every call in /tmp/w/fc.log; with /tmp/w/fc-fail every flush fails
 FAKE_FCCTL = r"""#!/bin/sh
 echo "$*" >> /tmp/w/fc.log
@@ -1044,7 +1064,7 @@ network.ts_20.force_link='1'"""
                   "revert-stalled", "revert-go", "rm-fail-pkgs", "rm-fail-forget", "a1.out", "a2.out", "b.out",
                   "uci-import-fail", "cut-timer-stall-keep", "lock-id-dir", "mv-fail-restore", "rm-stall-lock", "rm-lock-stalled",
                   "rm-lock-go", "rm-stall-hook", "hook-stalled", "hook-go", "rm-fail-guard", "mv-fail-guard", "aa1x.out",
-                  "aa1y.out", "aa3.out"):
+                  "aa1y.out", "aa3.out", "rm-partial-guard", "mv-fail-guard-id", "rm-busy-guard"):
             if os.path.exists(w(n)):
                 os.remove(w(n))
         for n, t in SHIMS.items():
@@ -1248,10 +1268,11 @@ network.ts_20.force_link='1'"""
               "rc1=1" in o and "/etc/easymesh-agent/ts/rbfail" in o and "rc2=0" in o and not WL0("q6")
               and eb("q6") == eb("before") and eb("before"), o + "\nq6 %s\n" % eb("q6") + rd("log")[-1500:])
     # Q7 (architecture): a Flow Cache flush that fails is tried again at the next sync (the rules alone don't stop a
-    # flow learned before them)
+    # flow learned before them). Round 12: the apply it failed in applies nothing (AC2), so the next sync is the next
+    # apply's; once it succeeded, a later sync flushes nothing
     fresh3()
     rc, o = sh(SETUP + "touch /tmp/w/fc-fail; " + M + "isolate_ap add 1 20 2 wl0_1; rm /tmp/w/fc-fail; : > /tmp/w/fc.log; "
-               + TS + "links >/dev/null; cat /tmp/w/fc.log; : > /tmp/w/fc.log; " + TS + "links >/dev/null; echo ---; cat /tmp/w/fc.log")
+               + M + "reload; cat /tmp/w/fc.log; : > /tmp/w/fc.log; " + TS + "links >/dev/null; echo ---; cat /tmp/w/fc.log")
     first, _, second = o.partition("---")
     rep.check("ts: a Flow Cache flush that failed is tried again at the next sync (and only until it succeeds)",
               "fcctl: flush --if eth3.20 failed" in rd("log") and "flush --if eth3.20" in first and "flush" not in second,
@@ -1434,7 +1455,9 @@ network.ts_20.force_link='1'"""
                         "rm -f /tmp/w/cut-timer-stall; d=$(tr '\\0' '\\n' </proc/$PPID/cmdline | tail -n 1); kill -9 $(cat $d/worker.pid) 2>/dev/null; "
                         "touch /tmp/w/timer-stalled; n=0; while [ ! -f /tmp/w/timer-go ] && [ $n -lt 400 ]; do sleep 1; n=$((n+1)); done ;; esac; fi\n"
                         "exec /bin/busybox cut \"$@\"\n"),
-        "bin/mv": ("#!/bin/sh\nif [ -f /tmp/w/mv-fail-guard ]; then case \"$1\" in /etc/apply-rollback/ts-*) case \"${1#/etc/apply-rollback/}\" in */*) ;; *) exit 1 ;; esac ;; esac; fi\n"
+        # (round 12: mv-fail-guard-id / rm-busy-guard hold the one guard's id they act on)
+        "bin/mv": ("#!/bin/sh\nif [ -f /tmp/w/mv-fail-guard-id ] && [ \"$1\" = \"/etc/apply-rollback/$(cat /tmp/w/mv-fail-guard-id)\" ]; then exit 1; fi\n"
+                   "if [ -f /tmp/w/mv-fail-guard ]; then case \"$1\" in /etc/apply-rollback/ts-*) case \"${1#/etc/apply-rollback/}\" in */*) ;; *) exit 1 ;; esac ;; esac; fi\n"
                    "if [ -f /tmp/w/mv-fail-state ]; then case \"$1\" in /tmp/apply-rollback/*/state.tmp) exit 1 ;; esac; fi\n"
                    "if [ -f /tmp/w/mv-fail-restore ]; then case \"$1\" in /etc/config/.*.ar-restore) exit 1 ;; esac; fi\n"
                    "exec /bin/busybox mv \"$@\"\n"),
@@ -1465,10 +1488,14 @@ network.ts_20.force_link='1'"""
                    # round 11: rm -rf of a guard directory removes its backups, then fails (rm-partial-guard)
                    "if [ -f /tmp/w/rm-partial-guard ] && [ \"$1\" = -rf ]; then case \"$2\" in /etc/apply-rollback/ts-*) "
                    "/bin/busybox rm -f \"$2\"/*.raw; echo \"rm: cannot remove '$2': I/O error\" >&2; exit 1 ;; esac; fi\n"
+                   # round 12: as a guard directory that is a mount point on a DJA0231: rm -rf empties it, then fails
+                   "if [ -f /tmp/w/rm-busy-guard ] && [ \"$1\" = -rf ] && [ \"$2\" = \"/etc/apply-rollback/$(cat /tmp/w/rm-busy-guard)\" ]; then "
+                   "/bin/busybox rm -rf \"$2\"/*; echo \"rm: can't remove '$2': Device or resource busy\" >&2; exit 1; fi\n"
                    "exec /bin/busybox rm \"$@\"\n"),
-        # round 11: apply-rollback resolves flock on its own PATH: with /tmp/w/flock-busybox it gets BusyBox's applet
+        # round 11: apply-rollback resolves flock on its own PATH: with /tmp/w/flock-busybox it gets BusyBox's applet;
+        # otherwise the rootfs's own (round 12: whatever it is, see below)
         "usr/bin/flock": ("#!/bin/sh\n[ -f /tmp/w/flock-busybox ] && exec /bin/busybox flock \"$@\"\n"
-                          "exec /usr/bin/util-linux-flock \"$@\"\n"),
+                          "exec @FLOCK@ \"$@\"\n"),
     }
     rsaved = {}
     for rel, text in RSHIMS.items():
@@ -1478,6 +1505,14 @@ network.ts_20.force_link='1'"""
             os.remove(f)
         else:
             os.rename(f, f + ".real")
+        # the flock shim hands on to the rootfs's own: the link's target (the stock /usr/bin/util-linux-flock), or the
+        # regular file kept as flock.real
+        flock = rsaved.get(rel, "")
+        if flock and not flock.startswith("/"):
+            flock = os.path.join("/" + os.path.dirname(rel), flock)
+        if os.path.basename(flock) == "busybox":
+            flock += " flock"   # (an applet link: busybox runs the applet its first argument names)
+        text = text.replace("@FLOCK@", flock or "/" + rel + ".real")
         open(f, "w").write(text)
         os.chmod(f, 0o755)
     # W1 (architecture, major): the worker stalls past the 300 s cutoff and then goes on: the layout it brings up has
@@ -2418,6 +2453,133 @@ network.ts_20.force_link='1'"""
               "ts-ab5=reloaded" in o and "st1=rolled_back_at_boot g1=failed / f1=restored hook1=0" in o and "ssid1=B9" not in o
               and "ts-ab5b=rolled_back" in o and "state=rolled_back_at_boot\nboot_guard=record (restored)" in o
               and "st3=rolled_back_at_boot left=0 hook3=0" in o, rd("log")[-800:] + "\n" + o)
+    # --- review round 12 (each case reproduced on the code before the fix)
+    # AC1 (apply-rollback.sh:630, minor): a boot restore that verified, its guard not renamed, its pkgs removed, the
+    # rest of its removal cut short (the backups gone) and its 'restored' record unwritable: the leftover must not read
+    # as a failed restore after a further boot. The record comes first: one that can't be written leaves the guard whole
+    # (rollback_retrying, restored; the hook kept), and the next boot restores again and clears it
+    fresh3()
+    rc, o = sh(SETUP + ARS + BSTART.format(id="ts-ac1", g=1) + "arw ts-ac1 'reloaded failed_batch'; "
+               "for f in /tmp/apply-rollback/ts-ac1/timer.pid /tmp/apply-rollback/ts-ac1/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; mkdir /etc/apply-rollback/ts-ac1/failed; touch /tmp/w/mv-fail-guard /tmp/w/rm-partial-guard; " + CUT
+               + "rm -f /tmp/w/mv-fail-guard /tmp/w/rm-partial-guard; "
+               "echo st1=$(ars ts-ac1) g1=$(ls -A /etc/apply-rollback/ts-ac1 2>/dev/null | tr '\\n' ' ')/ "
+               "hook1=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l) ssid1=$(uci -q get wireless.wl0_1.ssid) "
+               "res1=$(ls /tmp/apply-rollback/ts-ac1/restored 2>/dev/null | wc -l); rmdir /etc/apply-rollback/ts-ac1/failed; "
+               + CUT + "echo st2=$(ars ts-ac1) left=$(ls -d /etc/apply-rollback/ts-ac1 2>/dev/null | wc -l) "
+               "hook2=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l); " + REAL_AR + " status ts-ac1 | grep '^boot_guard='; "
+               "rm -rf /etc/apply-rollback/ts-ac1 /etc/uci-defaults/99-apply-rollback", timeout=500)
+    rep.check("apply-rollback boot hook: a verified restore whose 'restored' record can't be written keeps its guard whole "
+              "(rollback_retrying, hook kept); the next boot restores again and clears it",
+              "ts-ac1=reloaded" in o and "st1=rollback_retrying g1=failed pkgs wireless.raw / hook1=1" in o and "ssid1=B9" not in o
+              and "res1=1" in o and "st2=rolled_back_at_boot left=0 hook2=0" in o, rd("log")[-800:] + "\n" + o)
+    # AC5 (round 12, found on a DJA0231): a guard directory that can't be renamed and whose recursive removal empties
+    # it before it fails (a mount point): the first fix wrote 'restored' and then removed it with the rest, and the
+    # empty directory read as a failed restore after a further boot. The record stays (pkgs and backups go one by one),
+    # a later hook run that can't rename it away keeps it, and one that can removes it
+    fresh3()
+    rc, o = sh(SETUP + ARS + BSTART.format(id="ts-ac5", g=1) + "arw ts-ac5 'reloaded failed_batch'; "
+               "for f in /tmp/apply-rollback/ts-ac5/timer.pid /tmp/apply-rollback/ts-ac5/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; echo ts-ac5 > /tmp/w/mv-fail-guard-id; echo ts-ac5 > /tmp/w/rm-busy-guard; " + CUT
+               + "echo st1=$(ars ts-ac5) g1=$(ls -A /etc/apply-rollback/ts-ac5 2>/dev/null | tr '\\n' ' ')/ "
+               "f1=$(cat /etc/apply-rollback/ts-ac5/failed 2>/dev/null) hook1=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l) "
+               "ssid1=$(uci -q get wireless.wl0_1.ssid); " + CUT + REAL_AR + " status ts-ac5 | grep '^state=\\|^boot_guard='; "
+               + BSTART.format(id="ts-ac5c", g=1) + "arw ts-ac5c 'reloaded failed_batch'; "
+               "for f in /tmp/apply-rollback/ts-ac5c/timer.pid /tmp/apply-rollback/ts-ac5c/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; " + CUT + "echo g2=$(ls -A /etc/apply-rollback/ts-ac5 2>/dev/null | tr '\\n' ' ')/ "
+               "f2=$(cat /etc/apply-rollback/ts-ac5/failed 2>/dev/null) st2c=$(ars ts-ac5c) c2=$(ls -d /etc/apply-rollback/ts-ac5c 2>/dev/null | wc -l); "
+               "rm -f /tmp/w/mv-fail-guard-id /tmp/w/rm-busy-guard; "
+               + BSTART.format(id="ts-ac5d", g=1) + "arw ts-ac5d 'reloaded failed_batch'; "
+               "for f in /tmp/apply-rollback/ts-ac5d/timer.pid /tmp/apply-rollback/ts-ac5d/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; " + CUT + "echo st3=$(ars ts-ac5d) left=$(ls -A /etc/apply-rollback 2>/dev/null | grep -c 'ts-ac5') "
+               "hook3=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l); echo ls3=$(ls -A /etc/apply-rollback 2>/dev/null | tr '\\n' ' '); "
+               "rm -f /tmp/w/mv-fail-guard-id /tmp/w/rm-busy-guard", timeout=600)
+    rep.check("apply-rollback boot hook: a guard that can't be renamed nor removed whole (a mount point) keeps its "
+              "'restored' record: rolled_back_at_boot after a further boot too; removed once a hook run can rename it",
+              "ts-ac5=reloaded" in o and "st1=rolled_back_at_boot g1=failed / f1=restored hook1=0" in o and "ssid1=B9" not in o
+              and "state=rolled_back_at_boot\nboot_guard=record (restored)" in o and "g2=failed / f2=restored st2c=rolled_back_at_boot c2=0" in o
+              and "st3=rolled_back_at_boot left=0 hook3=0" in o, rd("log")[-800:] + "\n" + o)
+    # AC2 (ts.sh, major): a Flow Cache flush that fails after the new layout's rules went in: nothing is applied (a flow
+    # learned before the rules bypasses them, and a manual confirm may wait up to ts_timeout without a sync); the
+    # applied layout's rules alone stay, the flush is kept for the next sync, and the apply after it goes through
+    fresh3()
+    rc, o = sh(SETUP + MAN + "touch /tmp/w/fc-fail; " + M + "isolate_ap add 1 20 2 wl0_1; rm -f /tmp/w/fc-fail; "
+               "echo armed1=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l) "
+               "retry1=$(cat /var/run/easymesh-agent/ts/fc.retry 2>/dev/null | tr '\\n' ' ')/; echo last1=$(cat /etc/easymesh-agent/ts/last); "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.ac2a; : > /tmp/w/fc.log; " + M + "reload; "
+               "echo armed2=$(ls /etc/easymesh-agent/ts/armed.id 2>/dev/null | wc -l) "
+               "retry2=$(cat /var/run/easymesh-agent/ts/fc.retry 2>/dev/null | tr '\\n' ' ')/; cp /tmp/w/eb/EM_TS /tmp/w/eb.ac2b; "
+               "echo fl2=$(grep -c 'flush --if eth3.20' /tmp/w/fc.log)")
+    rep.check("ts: a Flow Cache flush that fails as the new layout's rules go in: nothing applied (the applied layout's "
+              "rules alone), the flush kept for the next sync; the next apply flushes and goes through",
+              "armed1=0 retry1=eth3.20 wl1_1 /" in o and "last1=failed ts-" in o and "Flow Cache" in o and eb("ac2a") == eb("before")
+              and eb("before") and "armed2=1 retry2=/" in o and WL0("ac2b") and re.search(r"fl2=[1-9]", o),
+              rd("log")[-1500:] + "\nac2a %s\nac2b %s\n" % (eb("ac2a"), eb("ac2b")) + o)
+    # AC6–AC8 (independent review of the first fix, which refused on any failed flush): a flush the new rules don't owe
+    # holds nothing up. AC6: a teardown with every flush failing goes through
+    fresh3()
+    rc, o = sh(SETUP + "touch /tmp/w/fc-fail; " + TS + "teardown; echo tdrc=$?; rm -f /tmp/w/fc-fail; "
+               "echo sdir=$(ls -d /etc/easymesh-agent/ts 2>/dev/null | wc -l) vids=$(uci show network | grep -c ts_20); "
+               "cp /tmp/w/eb/EM_TS /tmp/w/eb.ac6 2>/dev/null || true > /tmp/w/eb.ac6")
+    rep.check("ts: a teardown goes through with every Flow Cache flush failing (it adds no rule)",
+              "tdrc=0" in o and "sdir=0 vids=0" in o and not eb("ac6"), rd("log")[-1500:] + "\nac6 %s\n" % eb("ac6") + o)
+    # AC7: a change refused on a failed flush is tried again by itself once fcctl works (30 s later), and applied
+    fresh3()
+    rc, o = sh(SETUP + "touch /tmp/w/fc-fail; " + M + "isolate_ap add 1 20 2 wl0_1; rm -f /tmp/w/fc-fail; "
+               "echo last1=$(cat /etc/easymesh-agent/ts/last); n=0; while ! cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied "
+               "&& [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done; echo n=$n last2=$(cat /etc/easymesh-agent/ts/last); "
+               "echo tries=$(cat /var/run/easymesh-agent/ts/fc.tries 2>/dev/null)/; cp /tmp/w/eb/EM_TS /tmp/w/eb.ac7", timeout=300)
+    rep.check("ts: a change refused on a failed flush is tried again by itself (30 s later) and applied once fcctl works",
+              "(tried again in 30 s)" in o and re.search(r"n=(2[5-9]|[3-5][0-9]) last2=confirmed ", o) and "tries=/" in o
+              and WL0("ac7"), rd("log")[-1500:] + "\nac7 %s\n" % eb("ac7") + o)
+    # AC8: a change that only takes isolation out (wl1_1 back to the primary) goes through while an earlier flush
+    # still fails
+    fresh3()
+    rc, o = sh(SETUP + "echo eth3.20 > /var/run/easymesh-agent/ts/fc.retry; touch /tmp/w/fc-fail; " + M + "isolate_ap add 1 1 5 wl1_1; "
+               "rm -f /tmp/w/fc-fail; echo last=$(cat /etc/easymesh-agent/ts/last); cp /tmp/w/eb/EM_TS /tmp/w/eb.ac8 2>/dev/null || true > /tmp/w/eb.ac8")
+    rep.check("ts: a change that only takes isolation out goes through while an earlier Flow Cache flush still fails",
+              "last=confirmed " in o and not WL1("ac8"), rd("log")[-1500:] + "\nac8 %s\n" % eb("ac8") + o)
+    # AC3 (ts.sh:1221, minor): 'cleanup' with a rollback_failed layout kept, whose removal of another layout's rule
+    # ebtables refuses: exit 1 (the rules it kept: the failed layout's, and the refused one), the lock let go; the same
+    # cleanup again finishes it
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + "W=/etc/easymesh-agent/ts/want; sed -i '/^iso wl1_1$/d' $W; "
+               "printf 'ap wl0_1 20 2\\niso wl0_1\\n' >> $W; " + M + "reload; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "echo st0=$(ars $i); touch /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; " + REAL_AR + " rollback-now $i >/dev/null; "
+               "arw $i 'rolled_back rollback_failed rollback_retrying'; arl $i; rm -f /tmp/w/uci-import-fail /tmp/w/mv-fail-restore; "
+               + REAL_AR + " retire $i >/dev/null; " + TS + "status >/dev/null; "
+               "echo rbf1=$(ls /etc/easymesh-agent/ts/rbfail 2>/dev/null | wc -l); touch /tmp/w/eb-del-fail; "
+               + TS + "cleanup >/dev/null 2>&1; echo crc1=$?; rm -f /tmp/w/eb-del-fail /tmp/w/eb-del-seen; "
+               "echo lock1=$(ls -d /var/run/easymesh-agent/ts/lock 2>/dev/null | wc -l); cp /tmp/w/eb/EM_TS /tmp/w/eb.ac3a; "
+               + TS + "cleanup >/dev/null 2>&1; echo crc2=$?; cp /tmp/w/eb/EM_TS /tmp/w/eb.ac3b 2>/dev/null || true >/tmp/w/eb.ac3b; "
+               + TS + "recovered >/dev/null 2>&1; rm -f /etc/uci-defaults/99-apply-rollback", timeout=500)
+    rep.check("ts: 'cleanup' whose removal of a rule ebtables refuses (a rollback_failed layout kept) exits 1 and keeps "
+              "that layout's rules; run again it takes the others out",
+              "st0=reloaded" in o and "rbf1=1" in o and "crc1=1" in o and "lock1=0" in o and WL0("ac3a") and WL1("ac3a")
+              and "crc2=0" in o and WL0("ac3b") and not WL1("ac3b") and "lockstuck=" not in o,
+              rd("log")[-800:] + "\nac3a %s\nac3b %s\n" % (eb("ac3a"), eb("ac3b")) + o)
+    # AC4 (architecture, minor): a boot hook an older version wrote (2026.12.15's base: it restores, removes the guard
+    # unchecked and returns 0) over a guard left by a transaction cut short, then an upgrade (the package's postinst),
+    # then a boot whose removal of the guard directory fails: the hook the upgrade left must not leave a guard that no
+    # boot clears (changes of its packages refused for good). The postinst puts this version's hook in its place
+    open(w("legacy-hook"), "w").write(LEGACY_HOOK)
+    open(w("postinst"), "w").write(open(os.path.join(pkg, "postinst")).read())
+    fresh3()
+    rc, o = sh(SETUP + ARS + BSTART.format(id="ts-ac4", g=1) + "arw ts-ac4 'reloaded failed_batch'; "
+               "for f in /tmp/apply-rollback/ts-ac4/timer.pid /tmp/apply-rollback/ts-ac4/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; cp /tmp/w/legacy-hook /etc/uci-defaults/99-apply-rollback; "
+               "PKG_UPGRADE=1 sh /tmp/w/postinst >/tmp/w/ac4.pi 2>&1; echo pirc=$?; "
+               "echo new=$(grep -c '_keep=0' /etc/uci-defaults/99-apply-rollback); touch /tmp/w/rm-fail-guard; " + CUT
+               + "rm -f /tmp/w/rm-fail-guard; echo st1=$(ars ts-ac4) g1=$(ls /etc/apply-rollback/ts-ac4/pkgs 2>/dev/null | wc -l) "
+               "hook1=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l) ssid1=$(uci -q get wireless.wl0_1.ssid); "
+               + CUT + BSTART.format(id="ts-ac4b", g=0) + "arw ts-ac4b 'reloaded refused_guarded refused_busy failed_batch'; "
+               "[ \"$(ars ts-ac4b)\" = reloaded ] && { " + REAL_AR + " rollback-now ts-ac4b >/dev/null; arw ts-ac4b 'rolled_back rollback_failed'; }; "
+               "cat /tmp/w/ac4.pi; rm -rf /etc/apply-rollback/ts-ac4 /etc/apply-rollback/.del-* /etc/uci-defaults/99-apply-rollback "
+               "/tmp/apply-rollback/lock", timeout=500)
+    rep.check("easymesh-agent upgrade: a boot hook an older version wrote is replaced by this version's, so a boot whose "
+              "guard removal fails doesn't leave a guard that refuses its packages for good",
+              "ts-ac4=reloaded" in o and "pirc=0" in o and "new=1" in o and "st1=rolled_back_at_boot g1=0 hook1=0" in o
+              and "ssid1=B9" not in o and "ts-ac4b=rolled_back" in o, rd("log")[-800:] + "\n" + o)
     for rel in RSHIMS:
         f = p.path(rel)
         os.remove(f)
