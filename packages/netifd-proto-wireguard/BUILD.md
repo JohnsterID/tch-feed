@@ -60,7 +60,8 @@
   still retrying on the link it served, and sets the interface up again instead when that retry was stopped
   between its down and its up, or when a peer whose `endpoint_host` is a name has an endpoint without a host route
   (with `nohostroute` not 1; a learned endpoint is never routed and doesn't count: that of a dial-in peer, or of one
-  still being retried, see round 15).
+  still being retried, see round 15, unless that retry was stopped in a round of tries: the endpoint may be the one it
+  had just set).
 - `2026.12.15-1` (review round 8): the postinst reads every peer section (one without a public key, or disabled, is
   skipped as the handler skips it) and hands over only rows the configuration still asks for (the same key, name,
   port and keepalive), so a link this handler set up again since doesn't get back an endpoint taken out of it; a row
@@ -80,10 +81,24 @@
   tried again. A wake between the start of the retry's sleep and its PID being known no longer waits out that sleep.
 - `2026.12.15-1` (review round 15): a peer that has called in while its configured name is still unresolved has an
   endpoint, learned from its packets, and stays on the previous retry's list: it is handed over too, so its name is
-  still tried (it was dropped, and with `nohostroute` not 1 the interface was set up again for it). The handover doesn't
+  still tried (it was dropped, and with `nohostroute` not 1 the interface was set up again for it). The exception, with
+  `nohostroute` not 1: a retry stopped in a round of tries (its list of the next round there) may have just set that
+  endpoint, so one without a host route still has the interface set up again instead of a handover. The handover doesn't
   ask `wg` any more; when `wg show` fails while host routes are checked (`nohostroute` not 1), the interface is set up
   again (a failure was read as "nothing owed"). A previous retry is also looked for by its command line when
   `/tmp/wireguard` is gone or doesn't list it (the directory's owner, if another account made it, can rename it), and
   counts only with its output on `/dev/null`, as the handler started it: a name's lookup left by a setup netifd killed has
   the same command line. One found so whose interface has no link is stopped, or left to finish its own `up`; an
-  interface taken down isn't brought up.
+  interface taken down isn't brought up for it (a record an earlier run left still is, see rounds 13 and 14).
+- `2026.12.15-1` (review round 16): when the PID file names a previous retry that is still running, or an earlier run's
+  record says one was stopped, the postinst stops the interface's other previous retries found by their command line
+  (root's, orphaned, output on `/dev/null`) right after it, before it decides the rest: before this, an older one
+  stopped only after the handover could set a handed-over peer again with keepalive 0, and an installer cut short in
+  between had the next run set the interface up again. A retry still running 40 s after its TERM (a `ubus` call times
+  out after 30 s, a `wg set` makes one lookup) is killed, held while the command it runs goes first, so no `wg set` of a
+  previous retry found so follows the handover. When one of those other retries was in the middle of a command (3 s or
+  more to end, or killed), the interface is set up again instead of a handover if it has a link now (recorded at once):
+  a peer it set need not be one still pending (its list may be of an older link). A lookup that fails slowly counts too,
+  and then costs a needless restart; that takes a second previous retry of the interface. The restart's detached shell
+  removes the record once netifd took the restart (or found a newer link), so an installer cut short after that and an
+  `ifdown` since no longer have the next run set the interface up again.

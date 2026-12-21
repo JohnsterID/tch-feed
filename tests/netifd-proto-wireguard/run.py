@@ -84,9 +84,31 @@ fi ;; esac; fi
 exit 0
 ''',
     "logger": "#!/bin/sh\n" + STUB_LOG + "exit 0\n",
+    # readlink (BusyBox's): MODE=secondcut (/tmp/.rlcut): the installer is cut at its first look at a process's stdout
+    # (its scan by command line, after the handoff), as for shortcut
+    "readlink": "#!/bin/sh\n" + r'''if [ -f /tmp/.rlcut ]; then case "$1" in /proc/*/fd/1)
+	rm -f /tmp/.rlcut; pi=""
+	for s in /proc/[0-9]*; do case "$(tr '\0' ' ' < $s/cmdline 2>/dev/null)" in *"sh /tmp/postinst ")
+		pp=$(sed -n 's/^PPid:[[:space:]]*//p' $s/status)
+		case "$(tr '\0' ' ' < /proc/$pp/cmdline 2>/dev/null)" in *"sh /tmp/postinst ") ;; *) pi=${s#/proc/} ;; esac ;; esac; done
+	if [ -n "$pi" ]; then
+		echo "--- the installer was cut at its scan by command line" >> /tmp/rec.log
+		g=$(cut -d' ' -f5 /proc/$pi/stat); kill -9 $pi
+		for s in /proc/[0-9]*; do [ "${s#/proc/}" != $$ ] && [ "$(cut -d' ' -f5 $s/stat 2>/dev/null)" = "$g" ] && kill -HUP ${s#/proc/} 2>/dev/null; done
+		exit 1
+	fi ;; esac; fi
+exec /bin/busybox readlink "$@"
+''',
     # start-stop-daemon (BusyBox's, ahead of it on PATH): MODE=succrace: as the postinst launches its restart of wg0,
     # netifd sets wg0 up again under this handler first (/tmp/.succrace holds the setup's command), a successor link
-    "start-stop-daemon": "#!/bin/sh\n" + r'''if [ -f /tmp/.succrace ]; then case " $* " in *" wg-postinst-restart "*)
+    # MODE=replay (/tmp/.ssdcut): the installer is cut just after it launched its restart (its worker goes on alone)
+    "start-stop-daemon": "#!/bin/sh\n" + r'''if [ -f /tmp/.ssdcut ]; then case " $* " in *" wg-postinst-restart "*)
+	rm -f /tmp/.ssdcut; /bin/busybox start-stop-daemon "$@"; r=$?; pi=$PPID
+	echo "--- the installer was cut after it launched its restart" >> /tmp/rec.log
+	g=$(cut -d' ' -f5 /proc/$pi/stat); kill -9 $pi
+	for s in /proc/[0-9]*; do [ "${s#/proc/}" != $$ ] && [ "$(cut -d' ' -f5 $s/stat 2>/dev/null)" = "$g" ] && kill -HUP ${s#/proc/} 2>/dev/null; done
+	exit $r ;; esac; fi
+if [ -f /tmp/.succrace ]; then case " $* " in *" wg-postinst-restart "*)
 	mv /tmp/.succrace /tmp/.succrace.run; ( cd /lib/netifd/proto && sh /tmp/.succrace.run >/dev/null 2>&1 7>&- )
 	echo "--- successor set up: ifindex $(cat /sys/class/net/wg0/ifindex 2>/dev/null)" >> /tmp/rec.log ;; esac; fi
 exec /bin/busybox start-stop-daemon "$@"
@@ -605,7 +627,7 @@ echo "P1 peer.example:51820 25" > /tmp/wireguard/wg0.pending
 [ "$NHR" = 1 ] || echo 198.51.100.7 > /tmp/.routes; echo 11 > /tmp/.ifindex
 # MODE=short: the previous retry had just resolved P3 (its endpoint set, no host route yet) and published the
 # shortened list (P1 still pending) when it was stopped, before it set the interface up again
-case "$MODE" in short|instcut|shortcut|succrace|upfail|uponce|downfail|ifupafter|gone|disabled|wgonce) ;; *) false ;; esac && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P3 203.0.113.9:51822 -" > /tmp/.wgstate-wg0
+case "$MODE" in short|replay|instcut|shortcut|succrace|upfail|uponce|downfail|ifupafter|gone|disabled|wgonce) ;; *) false ;; esac && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P3 203.0.113.9:51822 -" > /tmp/.wgstate-wg0
 # MODE=roam: P4 is a dial-in peer (no endpoint_host) whose endpoint wg learned from its packets: no host route, none owed
 [ "$MODE" = roam ] && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P4 203.0.113.50:41234 -" > /tmp/.wgstate-wg0
 # MODE=learned: P1, whose name doesn't resolve yet, has called in: its endpoint is learned from its packets (no host
@@ -627,8 +649,26 @@ HOOK
 [ "$MODE" = keyless ] && printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" "P3 203.0.113.9:51822 -" > /tmp/.wgstate-wg0
 # MODE=empty: the previous retry had just resolved its last name (P1 set, nothing pending), and had yet to set the
 # interface up again for its host route
-[ "$MODE" = empty ] && { : > /tmp/wireguard/wg0.pending; printf '%s\n' "P1 203.0.113.5:51820 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0; }
-if [ "$MODE" = downcut ]; then
+# emptycut: as empty with nohostroute 1 (nothing left to do), secondcut's older retry beside it, and the installer cut at
+# its scan by command line (the older retry not stopped yet), then run again
+case "$MODE" in empty|emptycut) true ;; *) false ;; esac && { : > /tmp/wireguard/wg0.pending; printf '%s\n' "P1 203.0.113.5:51820 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0; }
+if [ "$MODE" = stuck ]; then
+	# MODE=stuck: as slowset, but the previous retry ignores TERM and its lookup takes 50 s: it is killed with that command
+	echo 'sleep 50; wg set wg0 peer P1 endpoint 203.0.113.77:51820 persistent-keepalive 0' > /tmp/slowwg.sh
+	printf '%s\n' "trap '' TERM" "sh /tmp/slowwg.sh" > /tmp/legacy.sh
+	sh /tmp/legacy.sh ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
+elif [ "$MODE" = slowset ]; then
+	# MODE=slowset: the previous retry is in a 'wg set' of P1 (keepalive 0 first, as it sets it) whose one lookup
+	# takes 30 s and then succeeds (another address of the name); its TERM trap ends it once that returns, before it
+	# sets the keepalive again, as that handler's retry does
+	echo 'sleep 30; wg set wg0 peer P1 endpoint 203.0.113.77:51820 persistent-keepalive 0' > /tmp/slowwg.sh
+	cat > /tmp/legacy.sh <<'LEG'
+trap 'exit 0' TERM
+sh /tmp/slowwg.sh
+wg set wg0 peer P1 persistent-keepalive 25
+LEG
+	sh /tmp/legacy.sh ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
+elif [ "$MODE" = downcut ]; then
 	# the previous retry is stopped as it sets the interface up again: its PID file removed, its 'down' sent, and its
 	# TERM trap ends it once that call returns, before its 'up'
 	cat > /tmp/legacy.sh <<'LEG'
@@ -670,6 +710,17 @@ else
 fi
 old=$!; case "$MODE" in unsafe|norec|unsafefail|unsafestale|dirgone|dirnew|opgone|midup|lookup) old=$(cat /tmp/.oldpid) ;; esac
 # MODE=second: an older retry of wg0 is there as well (dirgone's), for a link replaced since
+# (secondcut: in a session of its own, as a retry started under netifd is outside the installer's process group)
+case "$MODE" in secondcut|emptycut) true ;; *) false ;; esac && { start-stop-daemon -S -b -m -p /tmp/.oldpid2 -x /bin/sh -- -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0; sleep 1; }
+# MODE=slowother: as secondcut's older retry (no PID file names it), but in a 'wg set' of P1 whose lookup takes 30 s
+# when the postinst comes (its TERM trap ends it once that returns), the PID file's retry asleep
+# (the name resolves from the start: this handler's retry sets P1 at its first try, ahead of that late 'wg set' unless the
+# older retry was stopped first)
+# MODE=stuckother: as slowother, but the older retry ignores TERM and its lookup takes 50 s: killed at 40 s, late too
+[ "$MODE" = stuckother ] && { echo "peer.example 203.0.113.5" > /tmp/.resolve; echo 'sleep 50; wg set wg0 peer P1 endpoint 203.0.113.77:51820 persistent-keepalive 0' > /tmp/slowwg.sh
+	start-stop-daemon -S -b -m -p /tmp/.oldpid2 -x /bin/sh -- -c "trap '' TERM; sh /tmp/slowwg.sh; :" ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0; sleep 1; }
+[ "$MODE" = slowother ] && { echo "peer.example 203.0.113.5" > /tmp/.resolve; echo 'sleep 30; wg set wg0 peer P1 endpoint 203.0.113.77:51820 persistent-keepalive 0' > /tmp/slowwg.sh
+	start-stop-daemon -S -b -m -p /tmp/.oldpid2 -x /bin/sh -- -c 'trap "exit 0" TERM; sh /tmp/slowwg.sh; wg set wg0 peer P1 persistent-keepalive 25' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0; sleep 1; }
 [ "$MODE" = second ] && ( sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 </dev/null >/dev/null 2>&1 & echo $! > /tmp/.oldpid2 )
 case "$MODE" in dirgone|dirnew|opgone|midup) echo $old > /tmp/wgx/wg0.retry.pid ;; lookup) ;; *) echo $old > /tmp/wireguard/wg0.retry.pid ;; esac
 # MODE=successor: once this handler is installed and before its postinst runs, netifd sets wg0 up again under it
@@ -716,7 +767,7 @@ fi
 # MODE=killcut (nohostroute 1, a peer pending: a handoff) and shortcut (as short: a restart owed): the installer is cut
 # after it stopped the previous retry, as the handoff copies its pending list (the cp shim), or at its first look at
 # wg0's endpoints (the wg stub), and run again (opkg configure)
-case "$MODE" in killcut|shortcut) trap 'echo "--- the installer got SIGHUP" >> /tmp/rec.log' HUP ;; esac
+case "$MODE" in killcut|shortcut|secondcut|emptycut|replay) trap 'echo "--- the installer got SIGHUP" >> /tmp/rec.log' HUP ;; esac
 [ "$MODE" = shortcut ] && : > /tmp/.wgcut
 [ "$MODE" = killcut ] && cat > /tmp/.cp-hook <<'HOOK'
 for s in /proc/[0-9]*; do case "$(tr '\0' ' ' < $s/cmdline 2>/dev/null)" in *"sh /tmp/postinst ")
@@ -738,10 +789,18 @@ downfail) : > /tmp/.fail-down ;; esac
 # MODE=stalerec, unsafestale: a record of an earlier run is there (link 9), and an earlier handler has set wg0 up since
 # (link 11, with a retry of its own)
 case "$MODE" in stalerec|unsafestale) mkdir -m 0700 /var/run/wireguard-netifd; echo 9 > /var/run/wireguard-netifd/wg0.legacy-owed ;; esac
+case "$MODE" in secondcut|emptycut) : > /tmp/.rlcut ;; esac
+[ "$MODE" = replay ] && : > /tmp/.ssdcut
 sh /tmp/postinst > /tmp/postinst.out 2>&1; echo "--- postinst rc=$?" >> /tmp/rec.log
-case "$MODE" in killcut|shortcut|upfail|upfaildir|unsafefail|downfail|ifupafter|gone|disabled)
+case "$MODE" in killcut|shortcut|upfail|upfaildir|unsafefail|downfail|ifupafter|gone|disabled|secondcut|emptycut|replay)
 	rm -f /tmp/.fail-up /tmp/.fail-down
 	echo "--- owed records after the first run: $(ls /var/run/wireguard-netifd/*.legacy-owed 2>/dev/null | wc -l)" >> /tmp/rec.log
+	# replay: the restart's worker has set wg0 up again (link 12); the operator then takes wg0 down (ifdown)
+	if [ "$MODE" = replay ]; then
+		sleep 6; echo "--- after the restart: $(ls /var/run/wireguard-netifd/*.legacy-owed 2>/dev/null | wc -l) owed records" >> /tmp/rec.log
+		ubus call network.interface down '{ "interface": "wg0" }'; rm -rf /sys/class/net/wg0 /tmp/.link-wg0
+		echo "--- the operator's ifdown" >> /tmp/rec.log
+	fi
 	[ "$MODE" = ifupafter ] && { ( cd /lib/netifd/proto && ./wireguard.sh wireguard setup wg0 '{"private_key":"PRIVKEY","listen_port":51820}' wg0 >/dev/null 2>&1 )
 		echo "--- the operator's ifup: ifindex $(cat /sys/class/net/wg0/ifindex)" >> /tmp/rec.log; }
 	[ "$MODE" = gone ] && { uci delete network.wg0; uci commit network; }
@@ -780,6 +839,13 @@ if [ -n "$p" ] && [ -d /proc/$p ]; then
 	[ -d /proc/$p ] && echo "--- new retry still running" >> /tmp/rec.log
 fi
 sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log
+if [ "$MODE" = slowset ] || [ "$MODE" = stuck ] || [ "$MODE" = slowother ] || [ "$MODE" = stuckother ]; then
+	case "$MODE" in slowother|stuckother) old=$(cat /tmp/.oldpid2) ;; esac
+	n=0; while kill -0 $old 2>/dev/null && [ $n -lt 45 ]; do sleep 1; n=$((n+1)); done
+	# (stuck: past the end of the killed command's 50 s, had it gone on)
+	case "$MODE" in stuck|stuckother) sleep 20 ;; esac
+	sed 's/^/  wgstate-final: /' /tmp/.wgstate-wg0 >> /tmp/rec.log
+fi
 """
 
 
@@ -845,6 +911,8 @@ def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink
                  "roam": [p1, p2, peer("k4", public_key="P4", allowed_ips=["10.99.0.5/32"])],
                  "shortcut": [p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
                                            endpoint_port="51822")],
+                 "replay": [p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
+                                         endpoint_port="51822")],
                  "succrace": [p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
                                            endpoint_port="51822")],
                  **{m: [p1, p2, peer("k3", public_key="P3", allowed_ips=["10.99.0.4/32"], endpoint_host="r7b.example",
@@ -1000,6 +1068,59 @@ def postinst_checks(nohostroute, rec, mode=""):
     if mode == "cutrow":
         return [("a pending list cut short in its last line isn't taken for 'nothing owed': the interface is set up again "
                  "(down, up)", "--- postinst rc=0" in rec and last == ["down", "up"] and "--- owed records: 0" in rec)]
+    if mode == "secondcut":
+        first, _, again = before.partition("--- the postinst run again")
+        return [("as second; the installer is cut at its first look at a process's output by command line (the older retry "
+                 "not stopped yet)", "--- the installer was cut at its scan by command line" in first),
+                ("run again, the postinst stops the older retry and leaves the tunnel up: the handoff is done (no down/up)",
+                 "--- postinst (again) rc=0" in rec and not cyc(before) and "--- ifindex 11 link up" in rec
+                 and "--- legacy retry alive" not in rec and "--- older retry alive" not in rec),
+                ("this handler's retry still carries the pending peer", any(l.startswith("--- new retry running: ") for l in rec)),
+                ("nothing owed any more", "--- owed records: 0" in rec)]
+    if mode == "emptycut":
+        first, _, again = before.partition("--- the postinst run again")
+        return [("nohostroute 1, nothing pending, an older retry beside it: the installer is cut at its first look at a "
+                 "process's output by command line (the older retry not stopped yet)", "--- the installer was cut at its scan by command line" in first
+                 and "--- owed records after the first run: 1" in first),
+                ("run again, the postinst stops the older retry and leaves the tunnel up (no down/up)",
+                 "--- postinst (again) rc=0" in rec and not cyc(before) and "--- ifindex 11 link up" in rec
+                 and "--- legacy retry alive" not in rec and "--- older retry alive" not in rec),
+                ("nothing owed any more", "--- owed records: 0" in rec)]
+    if mode == "replay":
+        first, _, again = before.partition("--- the postinst run again")
+        reqs = re.findall(r"^ubus call network.interface (down|up) ", again, re.M)
+        return [("as short; the installer is cut once its restart is launched, which sets the interface up again alone",
+                 "--- the installer was cut after it launched its restart" in first
+                 and re.findall(r"^ubus call network.interface (down|up) ", first.partition("--- after the restart")[0], re.M) == ["down", "up"]),
+                ("the restart netifd took removes the record itself", "--- after the restart: 0 owed records" in first),
+                ("the operator then takes wg0 down (ifdown); run again, the postinst doesn't bring it up (the restart it "
+                 "owed was made)", "--- postinst (again) rc=0" in rec and not reqs and "link gone" in rec.__str__()),
+                ("nothing owed any more", "--- owed records: 0" in rec)]
+    if mode == "stuck":
+        return [("postinst rc 0; the previous retry, which ignores TERM, is killed after 40 s with the command it runs, "
+                 "and said so", "--- postinst rc=0" in rec and "--- legacy retry alive" not in rec
+                 and any("didn't end in 40 s: killed" in l for l in rec)),
+                ("its 'wg set' never runs: P1 ends with its configured endpoint and keepalive",
+                 "  wgstate-final: P1 203.0.113.5:51820 25" in rec and not any("203.0.113.77" in l for l in rec))]
+    if mode == "stuckother":
+        return [("postinst rc 0; the older retry, which ignores TERM, is killed after 40 s with the command it runs",
+                 "--- postinst rc=0" in rec and "--- older retry alive" not in rec
+                 and any("didn't end in 40 s: killed" in l for l in rec)),
+                ("killed, it counts as late: no handover; the interface is set up again (down, up), and its 'wg set' never "
+                 "runs", last == ["down", "up"] and not any("took over" in l for l in rec)
+                 and any("was stopped while setting a peer" in l for l in rec) and not any("203.0.113.77" in l for l in rec))]
+    if mode == "slowother":
+        return [("postinst rc 0; both previous retries have ended", "--- postinst rc=0" in rec
+                 and "--- legacy retry alive" not in rec and "--- older retry alive" not in rec),
+                ("the older one, found by its command line, is stopped first, and was in the middle of a 'wg set': no "
+                 "handover; the interface is set up again (down, up) once it has ended, which sets every peer again from "
+                 "the configuration", last == ["down", "up"] and not any("took over" in l for l in rec)
+                 and any("was stopped while setting a peer" in l for l in rec))]
+    if mode == "slowset":
+        return [("postinst rc 0, the previous handler's retry has ended (not left running beside this handler's)",
+                 "--- postinst rc=0" in rec and "--- legacy retry alive" not in rec),
+                ("its late 'wg set' doesn't undo the handed-over peer: P1 ends with its configured endpoint and keepalive",
+                 "  wgstate-final: P1 203.0.113.5:51820 25" in rec)]
     if mode in ("second", "opgone", "midup"):
         c = [("postinst rc 0, the previous handler's retry is stopped or has ended", "--- postinst rc=0" in rec
               and "--- legacy retry alive" not in rec and "--- older retry alive" not in rec)]
@@ -1123,7 +1244,7 @@ def main():
     STUBS["cp"] = ("#!/bin/sh\nfor a; do l=$a; done\nif [ -f /tmp/.cp-hook ]; then case \"$l\" in "
                    "/var/run/wireguard-netifd/wg0.pending*) mv /tmp/.cp-hook /tmp/.cp-hook.run; sh /tmp/.cp-hook.run "
                    "3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- ;; esac; fi\nexec /bin/cp \"$@\"\n")
-    for n in ("wg", "logger", "cp", "start-stop-daemon"):
+    for n in ("wg", "logger", "cp", "start-stop-daemon", "readlink"):
         p = os.path.join(usrbin, n)
         if os.path.lexists(p):
             os.remove(p)
@@ -1154,7 +1275,8 @@ def main():
                 "keyless-0", "unsafe-1", "norec-1", "successor-1", "wait-1", "killcut-1", "shortcut-0", "succrace-0",
                 "upfail-0", "upfaildir-1", "unsafefail-1", "downfail-0", "ifupafter-0", "gone-0", "disabled-0", "uponce-0",
                 "stalerec-1", "unsafestale-1", "wgfail-1", "wgonce-0", "learned-1", "learned-0", "midtry-0", "sameip-0", "wgfail-0", "cutrow-1",
-                "dirgone-1", "dirnew-1", "second-1", "opgone-1", "midup-0", "lookup-1"):
+                "dirgone-1", "dirnew-1", "second-1", "opgone-1", "midup-0", "lookup-1",
+                "secondcut-1", "replay-0", "slowset-1", "stuck-1", "slowother-1", "emptycut-1", "stuckother-1"):
         name = ("postinst-legacy-" + key) if not key[0].isdigit() and key != "nolink" else ("postinst-legacy-retry-nohostroute-" + key)
         if o.only and name != o.only:
             continue
