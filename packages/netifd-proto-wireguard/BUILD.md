@@ -56,16 +56,17 @@
 - `2026.12.15-1` (review round 7): the setup and teardown of an interface, and the postinst's handoff, take turns under
   a lock of its own (`flock`, `/var/run/wireguard-netifd/IF.lock`; the teardown waits at most 3 s, inside netifd's
   teardown timeout, a setup 30 s; every background process is started without it), so a setup during the upgrade
-  keeps its pending peers and retry. The postinst waits for the previous retry to end, hands over only the peers that
-  still have no endpoint on the link it served, and sets the interface up again instead when that retry was stopped
+  keeps its pending peers and retry. The postinst waits for the previous retry to end, hands over the peers it was
+  still retrying on the link it served, and sets the interface up again instead when that retry was stopped
   between its down and its up, or when a peer whose `endpoint_host` is a name has an endpoint without a host route
-  (with `nohostroute` not 1; a dial-in peer's learned endpoint is never routed and doesn't count).
+  (with `nohostroute` not 1; a learned endpoint is never routed and doesn't count: that of a dial-in peer, or of one
+  still being retried, see round 15).
 - `2026.12.15-1` (review round 8): the postinst reads every peer section (one without a public key, or disabled, is
   skipped as the handler skips it) and hands over only rows the configuration still asks for (the same key, name,
   port and keepalive), so a link this handler set up again since doesn't get back an endpoint taken out of it; a row
   the configuration no longer asks for has the interface set up again from its configuration. A setup of the previous
   handler still running under netifd is waited for (up to 15 s) before the rest. When
-  `/tmp/wireguard` isn't root's own directory (another account made it first, or a link), its files aren't read: the
+  `/tmp/wireguard` isn't root's own directory (another account made it first, or a link), its files aren't read. The
   previous handler's retries are found by their command line (root's, orphaned, that interface's setup), stopped, and
   their interfaces set up again.
 - `2026.12.15-1` (review rounds 13 and 14): the postinst records the work a previous retry owes
@@ -77,3 +78,12 @@
 - `2026.12.15-1` (review round 14): the hotplug hook wakes the retry with SIGURG (ignored by default), not SIGUSR1: a wake
   while the new shell still read the handler (WAN coming up as the setup ends) ended the retry, and the name was never
   tried again. A wake between the start of the retry's sleep and its PID being known no longer waits out that sleep.
+- `2026.12.15-1` (review round 15): a peer that has called in while its configured name is still unresolved has an
+  endpoint, learned from its packets, and stays on the previous retry's list: it is handed over too, so its name is
+  still tried (it was dropped, and with `nohostroute` not 1 the interface was set up again for it). The handover doesn't
+  ask `wg` any more; when `wg show` fails while host routes are checked (`nohostroute` not 1), the interface is set up
+  again (a failure was read as "nothing owed"). A previous retry is also looked for by its command line when
+  `/tmp/wireguard` is gone or doesn't list it (the directory's owner, if another account made it, can rename it), and
+  counts only with its output on `/dev/null`, as the handler started it: a name's lookup left by a setup netifd killed has
+  the same command line. One found so whose interface has no link is stopped, or left to finish its own `up`; an
+  interface taken down isn't brought up.
