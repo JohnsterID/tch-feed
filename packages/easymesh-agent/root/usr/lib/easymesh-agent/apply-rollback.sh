@@ -1351,6 +1351,14 @@ cmd_abort() {
 		say "state=$(get_state "$DIR")"
 		die 3 "the worker is running"
 	fi
+	# A worker of a helper from before the claim (its copy never names the claim: [c] keeps this line from matching
+	# itself) that started and hasn't written its PID yet goes on whatever the claim says: it is known by its command
+	# line (and start-stop-daemon's before it runs it), as a timer that hasn't written its PID is. One of this helper
+	# exits at its claim check, so its PID file decides alone.
+	if ! grep -q 'DIR/[c]laim"' "$DIR/apply-rollback.sh" 2>/dev/null && running_as _worker; then
+		say "state=$(get_state "$DIR")"
+		die 3 "the worker (of a helper from before the claim) is running"
+	fi
 	# The worker launches no timer any more. One it launched may not have got going yet: taking the timer's claim
 	# first stops it for good (it exits at its start). A timer that claimed first (or an earlier abort that failed)
 	# is known by its command line: it runs from before its claim, and a timer that claimed may not have written its

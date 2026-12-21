@@ -2580,6 +2580,56 @@ network.ts_20.force_link='1'"""
               "guard removal fails doesn't leave a guard that refuses its packages for good",
               "ts-ac4=reloaded" in o and "pirc=0" in o and "new=1" in o and "st1=rolled_back_at_boot g1=0 hook1=0" in o
               and "ssid1=B9" not in o and "ts-ac4b=rolled_back" in o, rd("log")[-800:] + "\n" + o)
+    # --- review round 13 (each case reproduced on the code before the fix)
+    # AD1 (apply-rollback.sh:1350, major): a transaction of a helper from before the claim (its worker never checks it),
+    # whose worker started and stalls before it writes worker.pid, is aborted by this helper: the abort must not report
+    # the transaction given up (exit 0, refused_aborted), since that worker goes on to apply it afterwards. The helper
+    # from before the claim is this one with its worker's and its timer's claims renamed (2026.12.15's has neither: its
+    # worker and timer never check one, and these are never taken by an abort of this helper) and a stall put before
+    # its worker's PID
+    leg = open(os.path.join(pkg, "root/usr/lib/easymesh-agent/apply-rollback.sh")).read()
+    wstart = 'cmd_worker() {\n\tload_dir "$1"\n'
+    assert leg.count('"$DIR/claim"') >= 2 and leg.count('timer.claim"') >= 2 and leg.count(wstart) == 1
+    leg = leg.replace('"$DIR/claim"', '"$DIR/nclaim"').replace('timer.claim"', 'timer.nclaim"').replace(
+        wstart, wstart + "\ttouch /tmp/w/legacy-stalled; _n=0; while [ ! -f /tmp/w/legacy-go ] && [ $_n -lt 200 ]; do sleep 1; "
+        "_n=$((_n + 1)); done\n")
+    open(w("legacy-ar.sh"), "w").write(leg)
+    fresh3()
+    rc, o = sh(SETUP + ARS + "rm -f /tmp/w/legacy-go /tmp/w/legacy-stalled; ( AR_USB_GLOB=/nonexistent/* sh /tmp/w/legacy-ar.sh start "
+               "-i ts-ad1 -p wireless -b /tmp/w/b.batch -r /tmp/w/b.reload -t 60 -u none -g 0 >/tmp/w/ad1.out 2>&1 ) & sp=$!; "
+               "n=0; while [ ! -f /tmp/w/legacy-stalled ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done; "
+               "echo stalled=$(ls /tmp/w/legacy-stalled 2>/dev/null | wc -l) pid=$(ls /tmp/apply-rollback/ts-ad1/worker.pid 2>/dev/null | wc -l); "
+               + REAL_AR + " abort ts-ad1 >/tmp/w/ad1.abort 2>&1; echo abrc=$?; echo st1=$(ars ts-ad1); cat /tmp/w/ad1.abort; "
+               "touch /tmp/w/legacy-go; arw ts-ad1 'reloaded failed_batch refused_busy failed_arm'; echo v=$(uci -q get wireless.wl0_1.ssid); "
+               "[ \"$(ars ts-ad1)\" = reloaded ] && { " + REAL_AR + " rollback-now ts-ad1 >/dev/null; arw ts-ad1 'rolled_back rollback_failed'; }; "
+               "arl ts-ad1; wait $sp; rm -f /tmp/w/legacy-go /tmp/w/legacy-stalled", timeout=500)
+    rep.check("apply-rollback abort: the worker of a helper from before the claim that started and hasn't written its PID "
+              "yet is running (exit 3), not given up: it goes on to apply the transaction",
+              "stalled=1 pid=0" in o and "abrc=3" in o and "st1=created" in o and "ts-ad1=reloaded" in o
+              and "ts-ad1=rolled_back" in o and "lockstuck=" not in o, rd("log")[-800:] + "\n" + o)
+    # AD2 (ts.sh:590, minor): a retry after a failed flush from an earlier episode (refused, then ended by an unchanged
+    # apply: wl0_1 asked back into the primary VID) must not reload in a later episode (refused again): that one has its
+    # own retry, due 30 s after its refusal. Until 29 s after that refusal no reload is requested (the earlier retry's,
+    # due 30 s after the first refusal, would be: that refusal came before 'ta', and the later one starts at least 3 s
+    # after it, so that retry is due before the read), and its own retry then applies the change (waited for by both
+    # 'applied' and 'last': a confirm saves the layout before it writes 'last')
+    fresh3()
+    rc, o = sh(SETUP + "up() { cut -d. -f1 /proc/uptime; }; T=/var/run/easymesh-agent/ts/fc.tries; L=/etc/easymesh-agent/ts/last; "
+               "touch /tmp/w/fc-fail; t0=$(up); " + M + "isolate_ap add 1 20 2 wl0_1; ta=$(up); echo last1=$(cat $L); "
+               + M + "isolate_ap add 1 1 2 wl0_1; echo last2=$(cut -d' ' -f1 $L) tries2=$(cat $T 2>/dev/null)/; "
+               "t1=$(up); " + M + "isolate_ap add 1 20 2 wl0_1; echo last3=$(cat $L); n1=$(wc -l < /tmp/w/log); echo gap=$((t1 - t0)) after1=$((t1 - ta)); "
+               "while [ $(up) -lt $((t1 + 29)) ]; do sleep 1; done; "
+               "echo early=$(tail -n +$((n1 + 1)) /tmp/w/log | grep -c 'reload: scheduled') tries4=$(cut -d' ' -f1 $T 2>/dev/null)/; "
+               "rm -f /tmp/w/fc-fail; n=0; while { ! cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied || [ \"$(cut -d' ' -f1 $L)\" != confirmed ]; } && [ $n -lt 90 ]; "
+               "do sleep 1; n=$((n+1)); done; echo last5=$(cut -d' ' -f1 $L) after=$(( $(up) - t1 )); cp /tmp/w/eb/EM_TS /tmp/w/eb.ad2",
+               timeout=400)
+    gap = re.search(r"^gap=(\d+) after1=(\d+)$", o, re.M)
+    rep.check("ts: an earlier episode's retry after a failed flush doesn't reload in a later one (nor count against its "
+              "budget); the later episode's own retry applies the change",
+              re.search(r"^last1=failed .*\(tried again in 30 s\)$", o, re.M) and "last2=unchanged tries2=/" in o
+              and re.search(r"^last3=failed .*\(tried again in 30 s\)$", o, re.M) and gap and int(gap.group(1)) <= 25 and int(gap.group(2)) >= 3
+              and "early=0 tries4=1/" in o and "last5=confirmed" in o and WL0("ad2"),
+              rd("log")[-1500:] + "\nad2 %s\n" % eb("ad2") + o)
     for rel in RSHIMS:
         f = p.path(rel)
         os.remove(f)

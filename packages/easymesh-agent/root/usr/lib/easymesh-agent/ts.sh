@@ -581,13 +581,20 @@ apply_once() {
 		if [ -n "$_fo" ]; then
 			pending_drop
 			eb_sync "$S/applied"
-			_ft=$(( $(cat "$R/fc.tries" 2>/dev/null || echo 0) + 1 ))
+			_ft=0
+			[ -f "$R/fc.tries" ] && read -r _ft _ <"$R/fc.tries"
+			case "$_ft" in ''|*[!0-9]*) _ft=0 ;; esac
+			_ft=$((_ft + 1))
 			if [ "$_ft" -le 5 ]; then
-				printf '%s\n' "$_ft" >"$R/fc.tries"
+				# each retry has a token of its own ($R/fc.tries: count and token): it runs only while the record still
+				# holds its token. A pass, an unchanged apply or a service stop or restart (which empties $R) ends the
+				# episode, and a later refusal (a new episode, or another request's in this one) writes a new token, so
+				# an earlier retry neither reloads early nor counts against the budget of a later one
+				_tk="$(cut -d' ' -f1 /proc/uptime 2>/dev/null).$$"
+				printf '%s %s\n' "$_ft" "$_tk" >"$R/fc.tries"
 				_fd=$(( 30 * (1 << (_ft - 1)) ))
-				# (only while the record stands: a pass, an unchanged apply or a service stop or restart, which
-				# empties $R, ends the episode)
-				( sleep "$_fd"; [ -f "$R/fc.tries" ] && exec "$D/ts.sh" reload ) </dev/null >/dev/null 2>&1 8>&- &
+				( sleep "$_fd"; [ "$(cat "$R/fc.tries" 2>/dev/null)" = "$_ft $_tk" ] && exec "$D/ts.sh" reload ) \
+					</dev/null >/dev/null 2>&1 8>&- &
 				_fn="tried again in $_fd s"
 			else
 				_fn="not tried again: the next request applies it"
