@@ -141,18 +141,22 @@ wireguard_resolve_endpoints() {
 }
 
 # Runs in the background while $wg_pending lists peers: retries their names (back-off 5 s to 60 s;
-# SIGUSR1 from the iface hotplug hook retries at once) until all resolve or the link is replaced.
+# SIGURG from the iface hotplug hook retries at once) until all resolve or the link is replaced. The wake is a signal
+# that is ignored by default: one that comes before the new shell has set its trap doesn't end it (the first try is then
+# 5 s away); its launch sets 'now' until this function's trap does.
 wireguard_retry_endpoints() {
 	local config="$1" ifindex="$2" nohostroute="$3"
 	local pending="${WG_RUN}/${config}.pending" pidfile="${WG_RUN}/${config}.retry.pid"
-	local delay=5 now=0 sleeper="" resolved key endpoint keepalive
-	trap 'now=1; [ -n "${sleeper}" ] && kill "${sleeper}" 2>/dev/null' USR1
+	local delay=5 now="${now:-0}" sleeper="" resolved key endpoint keepalive
+	trap 'now=1; [ -n "${sleeper}" ] && kill "${sleeper}" 2>/dev/null' URG
 	trap '[ -n "${sleeper}" ] && kill "${sleeper}" 2>/dev/null; exit 0' TERM
 	while [ -s "${pending}" ]; do
 		if [ "${now}" = 0 ]; then
 			sleep "${delay}" &
 			sleeper=$!
-			wait "${sleeper}"
+			# a wake before its PID was known: not waited for (a kill this soon may be lost on it: the child
+			# still has the shell's traps; a sleep left over does nothing)
+			[ "${now}" = 1 ] || wait "${sleeper}"
 			sleeper=""
 		fi
 		now=0
@@ -451,7 +455,7 @@ proto_wireguard_setup() {
 		# a new shell, not a subshell: the handler's own arguments hold the private key (see the header)
 		local self="$0"
 		case "${self}" in /*) ;; *) self="${PWD}/${self#./}" ;; esac
-		INCLUDE_ONLY=1 /bin/sh -c '. "$4" && wireguard_retry_endpoints "$1" "$2" "$3"' "${WG_RETRY}" "${config}" \
+		INCLUDE_ONLY=1 /bin/sh -c 'trap "now=1" URG; . "$4" && wireguard_retry_endpoints "$1" "$2" "$3"' "${WG_RETRY}" "${config}" \
 			"$(cat "/sys/class/net/${config}/ifindex" 2>/dev/null)" "${nohostroute}" "${self}" \
 			</dev/null >/dev/null 2>&1 7>&- &
 		echo $! > "${wg_dir}/${config}.retry.pid"

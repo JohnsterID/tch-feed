@@ -93,7 +93,7 @@ handoff() {
     rm -f "$WG_RUN/$1.retry.pid"
     # shellcheck disable=SC2016 # expanded by the retry's shell
     INCLUDE_ONLY=1 start-stop-daemon -S -b -m -p "$WG_RUN/$1.retry.pid" -x /bin/sh -- \
-      -c '. "$4" && wireguard_retry_endpoints "$1" "$2" "$3"' "$WG_RETRY" "$1" "$x" "$n" "$H" 7>&- || exit 1
+      -c 'trap "now=1" URG; . "$4" && wireguard_retry_endpoints "$1" "$2" "$3"' "$WG_RETRY" "$1" "$x" "$n" "$H" 7>&- || exit 1
   )
 }
 # restart IF LINK: the interface set up again, its 'down' and 'up' one step in a session of its own (as the handoff's
@@ -101,8 +101,9 @@ handoff() {
 # 'down' cuts) doesn't leave the tunnel down. LINK is the ifindex of the link the previous retry served (empty: none):
 # a link other than that one is a setup's since (its names resolved afresh, its own retry for the rest), which isn't
 # taken down. The check and the 'down' are made under IF's lock, which this handler's setup holds while it replaces the
-# link (let go before the 'up', whose setup takes it). Waited for up to 40 s (the lock waits up to 30); 0 restarted,
-# 2 left alone (a newer link), 1 failed or didn't end in time
+# link (let go before the 'up', whose setup takes it). The 'up' follows a failed 'down' too (one whose answer timed out
+# may still be carried out) and is tried three times: a tunnel isn't left down for one lost request. Waited for up to
+# 40 s (the lock waits up to 30); 0 restarted, 2 left alone (a newer link), 1 failed or didn't end in time
 restart() {
   t=$(mktemp -d /tmp/wg-postinst.XXXXXX) || return 1
   # shellcheck disable=SC2016 # expanded by the detached shell
@@ -113,7 +114,12 @@ restart() {
     if [ -n "$c" ] && [ "$c" != "$3" ]; then echo newer > "$2/rc"; exit 0; fi
     ubus call network.interface down "{ \"interface\": \"$1\" }"; r=$?
     exec 7>&-
-    [ "$r" = 0 ] && ubus call network.interface up "{ \"interface\": \"$1\" }"; echo $? > "$2/rc"' \
+    n=1
+    until ubus call network.interface up "{ \"interface\": \"$1\" }"; do
+      [ "$n" -lt 3 ] || { r=1; break; }
+      n=$((n + 1)); sleep 2
+    done
+    echo "$r" > "$2/rc"' \
     wg-postinst-restart "$1" "$t" "$2" "$od" || { rm -rf "$t"; return 1; }
   k=0
   while [ ! -s "$t/rc" ] && [ "$k" -lt 40 ]; do sleep 1; k=$((k + 1)); done
@@ -122,24 +128,29 @@ restart() {
   case "$r" in 0) return 0 ;; newer) return 2 ;; esac
   return 1
 }
-# do_restart IF LINK: restart, reported
+# do_restart IF LINK: restart, reported; 1 when the interface is still to be set up again
 do_restart() {
   restart "$1" "$2"
   case $? in
-    0) ;;
-    2) echo "wireguard: $1 was set up again since (a newer link), which resolved its peer endpoints afresh: left up" ;;
-    *) echo "wireguard: $1 could not be restarted (ubus); run 'ifup $1' to resolve its peer endpoint again" ;;
+    0) return 0 ;;
+    2) echo "wireguard: $1 was set up again since (a newer link), which resolved its peer endpoints afresh: left up"; return 0 ;;
   esac
+  echo "wireguard: $1 could not be restarted (ubus); run 'ifup $1' to resolve its peer endpoint again"
+  return 1
 }
 # The work a previous retry owes is recorded before that retry is stopped ($od/IF.legacy-owed, holding the link it
 # served), in this handler's own run directory (checked as the handler checks it): an installer cut short after the
 # stop and before the handoff or the restart leaves the record, and the next run of this script (opkg configure, or
-# the install again) finishes the work from it. It goes once the work is done or handed on. ($od empty: no directory of
-# our own, nothing recorded.)
+# the package installed again) finishes the work from it. "restart:" before the link: what is owed is the interface
+# set up again (decided; the previous retry's files may be gone). The record goes once the work is done or handed on;
+# it stays when netifd didn't take the 'down' or the 'up' (the tunnel may be down), for the next run (the package
+# installed again or its next upgrade; opkg configure doesn't run it again). That one leaves an interface set up again
+# since (an ifup: a newer link) alone; an ifdown since can't be told from the missing 'up', and is undone. ($od empty:
+# no directory of our own, nothing recorded.)
 # shellcheck disable=SC2034,SC1090 # (INCLUDE_ONLY is read by the handler it sources)
 od=$( INCLUDE_ONLY=1; [ -f "$H" ] && . "$H" >/dev/null 2>&1 && wireguard_rundir >/dev/null 2>&1 && echo "$WG_RUN" )
-# owe IF LINK: 1 when the record couldn't be written (no directory of our own, a full tmpfs); written whole (a temporary
-# file renamed), so a cut never leaves a partial one
+# owe IF [restart:]LINK: 1 when the record couldn't be written (no directory of our own, a full tmpfs); written whole (a
+# temporary file renamed), so a cut never leaves a partial one
 owe() {
   [ -n "$od" ] && [ ! -d "$od/$1.legacy-owed" ] || return 1
   { printf '%s\n' "$2" > "$od/.$1.legacy-owed.$$" && mv -f "$od/.$1.legacy-owed.$$" "$od/$1.legacy-owed"; } 2>/dev/null && return 0
@@ -147,6 +158,8 @@ owe() {
   return 1
 }
 owed() { [ -n "$od" ] && [ -f "$od/$1.legacy-owed" ] && [ ! -L "$od/$1.legacy-owed" ]; }
+# owes IF LINK: a record of IF's work for this very link stands (one of an older link is void: IF was set up since)
+owes() { owed "$1" && _ox=$(cat "$od/$1.legacy-owed") && [ "${_ox#restart:}" = "$2" ]; }
 paid() { [ -z "$od" ] || [ -d "$od/$1.legacy-owed" ] || rm -f "$od/$1.legacy-owed"; }
 # legacy_retry PID IF: PID is a previous handler's retry of IF: root's (the real uid from status: /proc/PID itself is
 # root's for any process that made itself non-dumpable; a PID that now belongs to another user is not it, whatever its
@@ -190,15 +203,19 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     f="$d/$i.retry.pid"
     pid=""
     [ -f "$f" ] && [ ! -L "$f" ] && read -r pid < "$f"
-    if owed "$i"; then
-      read -r x < "$od/$i.legacy-owed"
-      legacy_retry "$pid" "$i" && stop "$pid"
-    else
-      legacy_retry "$pid" "$i" || continue
+    if legacy_retry "$pid" "$i"; then
       x=$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)
-      owe "$i" "$x"
-      # (gone in the meantime: it ended by itself, its work done)
-      stop "$pid" || { paid "$i"; continue; }
+      pre=0; owes "$i" "$x" && pre=1
+      # (not recorded: no record of an older link stays either)
+      [ "$pre" = 1 ] || owe "$i" "$x" || paid "$i"
+      # (gone in the meantime: it ended by itself, its work done; unless an earlier run stopped it)
+      stop "$pid" || [ "$pre" = 1 ] || { paid "$i"; continue; }
+    elif owed "$i"; then
+      x=$(cat "$od/$i.legacy-owed")
+      # (an earlier run's restart: made below)
+      case "$x" in restart:*) continue ;; esac
+    else
+      continue
     fi
     h=$(uci -q get "network.$i.nohostroute")
     p="$d/$i.pending"
@@ -223,9 +240,10 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     elif [ "$h" = 1 ]; then
       paid "$i"; continue
     fi
+    # recorded, it is made below; else here
+    owe "$i" "restart:$x" && continue
     echo "wireguard: restarting $i, whose peer endpoint the previous handler was still retrying"
-    do_restart "$i" "$x"
-    paid "$i"
+    do_restart "$i" "$x" && paid "$i"
   done
   rm -f "$d"/*.retry.pid "$d"/*.pending "$d"/*.pending.new
   rmdir "$d" 2>/dev/null
@@ -246,7 +264,7 @@ elif [ -e "$d" ] || [ -L "$d" ]; then
     x=$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)
     # recorded first; a record that can't be written leaves the restart to this run (below)
     pre=0; o=1
-    if owed "$i"; then pre=1; else owe "$i" "$x" || o=0; fi
+    if owes "$i" "$x"; then pre=1; else owe "$i" "restart:$x" || { paid "$i"; o=0; }; fi
     if ! stop "$pid"; then
       # (gone in the meantime: it ended by itself, its work done; a record of an earlier run stays)
       [ "$pre" = 1 ] || paid "$i"
@@ -261,19 +279,25 @@ elif [ -e "$d" ] || [ -L "$d" ]; then
     do_restart "${e%%=*}" "${e#*=}"
   done
 fi
-# The work recorded and still owed: an earlier run of this script stopped the retry and was cut short (or the retries
-# found above by their command line, whose files can't be trusted): the interface is set up again, which resolves its
-# names afresh
+# The interfaces recorded above, and those an earlier run of this script recorded and was cut short in, or couldn't set
+# up again: each is set up again, which resolves its names afresh (netifd has no interface that is disabled or no longer
+# configured: nothing is owed)
 if [ -n "$od" ]; then
   for f in "$od"/*.legacy-owed; do
     if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
     i=${f##*/}; i=${i%.legacy-owed}
     case "$i" in ''|*[!A-Za-z0-9_.-]*) rm -f "$f"; continue ;; esac
-    read -r x < "$f"
+    x=$(cat "$f"); x=${x#restart:}
+    c=$(uci -q get "network.$i.proto")
+    # (netifd takes nothing but "1" for disabled)
+    [ "$(uci -q get "network.$i.disabled")" = 1 ] && c=""
+    if [ "$c" != wireguard ]; then
+      echo "wireguard: $i is disabled or no longer configured: not set up again"
+      paid "$i"; continue
+    fi
     echo "wireguard: restarting $i, whose peer endpoint the previous handler was retrying$({ [ -e "$d" ] || [ -L "$d" ]; } &&
       { [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; } && echo " from a directory not of its own ($d)")"
-    do_restart "$i" "$x"
-    paid "$i"
+    do_restart "$i" "$x" && paid "$i"
   done
 fi
 P=$(ubus call network get_proto_handlers 2>/dev/null)

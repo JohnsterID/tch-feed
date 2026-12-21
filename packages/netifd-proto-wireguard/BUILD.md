@@ -68,3 +68,12 @@
   `/tmp/wireguard` isn't root's own directory (another account made it first, or a link), its files aren't read: the
   previous handler's retries are found by their command line (root's, orphaned, that interface's setup), stopped, and
   their interfaces set up again.
+- `2026.12.15-1` (review rounds 13 and 14): the postinst records the work a previous retry owes
+  (`/var/run/wireguard-netifd/IF.legacy-owed`, with the link it served) before it stops that retry, and removes the
+  record once the work is done, so a run after one cut short finishes it. The record also stays when netifd didn't take
+  the restart's `down` or `up` (the `up` is tried three times): the next run (the package installed again, or upgraded)
+  sets the interface up again, unless an `ifup` has since (a newer link), or it is disabled or no longer configured.
+  An `ifdown` in between can't be told from the missing `up`, and is undone by that run.
+- `2026.12.15-1` (review round 14): the hotplug hook wakes the retry with SIGURG (ignored by default), not SIGUSR1: a wake
+  while the new shell still read the handler (WAN coming up as the setup ends) ended the retry, and the name was never
+  tried again. A wake between the start of the retry's sleep and its PID being known no longer waits out that sleep.

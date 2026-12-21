@@ -2523,14 +2523,15 @@ network.ts_20.force_link='1'"""
                "cp /tmp/w/eb/EM_TS /tmp/w/eb.ac6 2>/dev/null || true > /tmp/w/eb.ac6")
     rep.check("ts: a teardown goes through with every Flow Cache flush failing (it adds no rule)",
               "tdrc=0" in o and "sdir=0 vids=0" in o and not eb("ac6"), rd("log")[-1500:] + "\nac6 %s\n" % eb("ac6") + o)
-    # AC7: a change refused on a failed flush is tried again by itself once fcctl works (30 s later), and applied
+    # AC7: a change refused on a failed flush is tried again by itself once fcctl works (30 s later), and applied (waited
+    # for by both 'applied' and 'last', as in AD2)
     fresh3()
     rc, o = sh(SETUP + "touch /tmp/w/fc-fail; " + M + "isolate_ap add 1 20 2 wl0_1; rm -f /tmp/w/fc-fail; "
-               "echo last1=$(cat /etc/easymesh-agent/ts/last); n=0; while ! cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied "
-               "&& [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done; echo n=$n last2=$(cat /etc/easymesh-agent/ts/last); "
+               "echo last1=$(cat /etc/easymesh-agent/ts/last); n=0; while { ! cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied "
+               "|| [ \"$(cut -d' ' -f1 /etc/easymesh-agent/ts/last)\" != confirmed ]; } && [ $n -lt 90 ]; do sleep 1; n=$((n+1)); done; echo n=$n last2=$(cat /etc/easymesh-agent/ts/last); "
                "echo tries=$(cat /var/run/easymesh-agent/ts/fc.tries 2>/dev/null)/; cp /tmp/w/eb/EM_TS /tmp/w/eb.ac7", timeout=300)
     rep.check("ts: a change refused on a failed flush is tried again by itself (30 s later) and applied once fcctl works",
-              "(tried again in 30 s)" in o and re.search(r"n=(2[5-9]|[3-5][0-9]) last2=confirmed ", o) and "tries=/" in o
+              "(tried again in 30 s)" in o and re.search(r"n=(2[5-9]|[3-8][0-9]) last2=confirmed ", o) and "tries=/" in o
               and WL0("ac7"), rd("log")[-1500:] + "\nac7 %s\n" % eb("ac7") + o)
     # AC8: a change that only takes isolation out (wl1_1 back to the primary) goes through while an earlier flush
     # still fails
@@ -2608,27 +2609,35 @@ network.ts_20.force_link='1'"""
               "stalled=1 pid=0" in o and "abrc=3" in o and "st1=created" in o and "ts-ad1=reloaded" in o
               and "ts-ad1=rolled_back" in o and "lockstuck=" not in o, rd("log")[-800:] + "\n" + o)
     # AD2 (ts.sh:590, minor): a retry after a failed flush from an earlier episode (refused, then ended by an unchanged
-    # apply: wl0_1 asked back into the primary VID) must not reload in a later episode (refused again): that one has its
-    # own retry, due 30 s after its refusal. Until 29 s after that refusal no reload is requested (the earlier retry's,
-    # due 30 s after the first refusal, would be: that refusal came before 'ta', and the later one starts at least 3 s
-    # after it, so that retry is due before the read), and its own retry then applies the change (waited for by both
-    # 'applied' and 'last': a confirm saves the layout before it writes 'last')
+    # apply: wl0_1 asked back into the primary VID) must not reload in a later episode (refused again), nor count
+    # against its budget: that one has its own retry, which then applies the change. The order is the test's own, not
+    # the clock's (on a loaded host the earlier retry could come due before the later refusal was recorded, and the
+    # check passed on the code before the retry token): a 'sleep' in front of the real one holds each retry's 30 s until
+    # it is released by number; its process ($PPID there) is gone once it has reloaded or not. AC7 covers the real 30 s
     fresh3()
-    rc, o = sh(SETUP + "up() { cut -d. -f1 /proc/uptime; }; T=/var/run/easymesh-agent/ts/fc.tries; L=/etc/easymesh-agent/ts/last; "
-               "touch /tmp/w/fc-fail; t0=$(up); " + M + "isolate_ap add 1 20 2 wl0_1; ta=$(up); echo last1=$(cat $L); "
+    open(w("bin/sleep"), "w").write(
+        "#!/bin/sh\n[ \"$1\" = 30 ] || exec /bin/sleep \"$@\"\n"
+        "echo $PPID >> /tmp/w/held; k=$(grep -n \"^$PPID\\$\" /tmp/w/held | cut -d: -f1); n=0\n"
+        "while [ ! -e /tmp/w/release.$k ] && [ $n -lt 380 ]; do /bin/sleep 1; n=$((n+1)); done\n")
+    os.chmod(w("bin/sleep"), 0o755)
+    rc, o = sh(SETUP + "T=/var/run/easymesh-agent/ts/fc.tries; L=/etc/easymesh-agent/ts/last; rm -f /tmp/w/held /tmp/w/release.*; "
+               "held() { n=0; while [ \"$(cat /tmp/w/held 2>/dev/null | wc -l)\" -lt $1 ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done; "
+               "echo held$1=$(cat /tmp/w/held 2>/dev/null | wc -l); }; "
+               "touch /tmp/w/fc-fail; " + M + "isolate_ap add 1 20 2 wl0_1; echo last1=$(cat $L); held 1; "
                + M + "isolate_ap add 1 1 2 wl0_1; echo last2=$(cut -d' ' -f1 $L) tries2=$(cat $T 2>/dev/null)/; "
-               "t1=$(up); " + M + "isolate_ap add 1 20 2 wl0_1; echo last3=$(cat $L); n1=$(wc -l < /tmp/w/log); echo gap=$((t1 - t0)) after1=$((t1 - ta)); "
-               "while [ $(up) -lt $((t1 + 29)) ]; do sleep 1; done; "
+               + M + "isolate_ap add 1 20 2 wl0_1; echo last3=$(cat $L); held 2; "
+               "n1=$(wc -l < /tmp/w/log); P=$(sed -n 1p /tmp/w/held); touch /tmp/w/release.1; n=0; "
+               "while kill -0 $P 2>/dev/null && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; kill -0 $P 2>/dev/null || echo gone1=1; "
                "echo early=$(tail -n +$((n1 + 1)) /tmp/w/log | grep -c 'reload: scheduled') tries4=$(cut -d' ' -f1 $T 2>/dev/null)/; "
-               "rm -f /tmp/w/fc-fail; n=0; while { ! cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied || [ \"$(cut -d' ' -f1 $L)\" != confirmed ]; } && [ $n -lt 90 ]; "
-               "do sleep 1; n=$((n+1)); done; echo last5=$(cut -d' ' -f1 $L) after=$(( $(up) - t1 )); cp /tmp/w/eb/EM_TS /tmp/w/eb.ad2",
-               timeout=400)
-    gap = re.search(r"^gap=(\d+) after1=(\d+)$", o, re.M)
+               "rm -f /tmp/w/fc-fail; touch /tmp/w/release.2; n=0; "
+               "while { ! cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied || [ \"$(cut -d' ' -f1 $L)\" != confirmed ]; } && [ $n -lt 120 ]; "
+               "do sleep 1; n=$((n+1)); done; echo last5=$(cut -d' ' -f1 $L); cp /tmp/w/eb/EM_TS /tmp/w/eb.ad2", timeout=500)
+    os.remove(w("bin/sleep"))
     rep.check("ts: an earlier episode's retry after a failed flush doesn't reload in a later one (nor count against its "
               "budget); the later episode's own retry applies the change",
               re.search(r"^last1=failed .*\(tried again in 30 s\)$", o, re.M) and "last2=unchanged tries2=/" in o
-              and re.search(r"^last3=failed .*\(tried again in 30 s\)$", o, re.M) and gap and int(gap.group(1)) <= 25 and int(gap.group(2)) >= 3
-              and "early=0 tries4=1/" in o and "last5=confirmed" in o and WL0("ad2"),
+              and re.search(r"^last3=failed .*\(tried again in 30 s\)$", o, re.M) and "held1=1" in o and "held2=2" in o
+              and "gone1=1" in o and "early=0 tries4=1/" in o and "last5=confirmed" in o and WL0("ad2"),
               rd("log")[-1500:] + "\nad2 %s\n" % eb("ad2") + o)
     for rel in RSHIMS:
         f = p.path(rel)
