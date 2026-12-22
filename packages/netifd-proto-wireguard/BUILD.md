@@ -108,7 +108,8 @@
   A peer whose `endpoint_host` is a name and whose keepalive is off now gets its configured one again (1 to 65535) on
   the link the previous retry served, at the handover or when nothing was pending: the setup gives every such peer its
   keepalive, resolved or not, so off means that `wg set`, also from another previous retry stopped just after one. A
-  failing `wg show` there has the interface set up again instead when the retry was stopped in a round.
+  failing `wg show` or `wg set` there has the interface set up again instead (review round 18: also when the retry
+  wasn't stopped in a round, and when nothing was pending, where it was ignored before).
   When the record of the work owed can't be written (no run directory of root's own, a full tmpfs), the postinst no
   longer stops that interface's previous retries: stopped, an installer cut short after that, or a restart netifd didn't
   take, left the work with nothing to finish it. They are left running with their files, as before this package (the
@@ -120,3 +121,11 @@
   sets the interface up under this handler, and they end at their next try (a reinstall of the same version is refused
   by the prerm while a WireGuard interface exists; the next upgrade's postinst stops them). A change of `nohostroute` in UCI since the setup is not followed by the retry's own policy:
   the setup that the previous retry's restart runs reads `nohostroute` from UCI as well, so the result is the same.
+- `2026.12.15-1` (review round 18): with nothing pending, the keepalive is set again under the interface's lock and
+  only on the link the previous retry served: an `ifup` with a changed keepalive at that moment kept the value read
+  before it. Two points are known and left as they are. A keepalive committed in UCI but not yet applied is set early on
+  a peer whose `endpoint_host` is a name and whose keepalive is off (the configuration's own value; limited to the rows
+  of the retries' lists, the repair would miss a peer that a second previous retry of the same link set just before it
+  was stopped). An `ifdown` that netifd takes between an `up` of the restart's that it didn't take and the next try is
+  undone by that try: netifd shows the operator's `down` and the restart's own alike, and without the tries one lost
+  request leaves the tunnel down.

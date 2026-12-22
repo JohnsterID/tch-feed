@@ -179,6 +179,14 @@ set)
 		case "$1" in endpoint) ep=$2; shift 2 ;; persistent-keepalive) ka=$2; shift 2 ;; *) shift ;; esac
 	done
 	if [ -n "$ep" ]; then ep=$(resolve "$ep") || { echo "Configuration parsing error" >&2; exit 1; }; fi
+	# (/tmp/.wg-ka-fail: a 'wg set' of a keepalive alone fails, as for want of memory)
+	[ -z "$ep" ] && [ -n "$ka" ] && [ -f /tmp/.wg-ka-fail ] && { echo "Unable to modify interface: Out of memory" >&2; exit 1; }
+	# (MODE=keeprace, /tmp/.karace: before the postinst's 'wg set' of P1's keepalive alone takes effect, the operator
+	# changes it in the configuration and sets wg0 up again: the hook, once, without the caller's descriptors 3-9)
+	if [ -z "$ep" ] && [ "$pk $ka" = "P1 25" ] && [ -f /tmp/.karace ]; then
+		mv /tmp/.karace /tmp/.karace.run; sh /tmp/.karace.run 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+		[ -e "/tmp/.link-$i" ] || { echo "Unable to modify interface: No such device" >&2; exit 1; }
+	fi
 	lock
 	awk -v pk="$pk" -v ep="$ep" -v ka="$ka" '$1 == pk { if (ep != "") $2 = ep; if (ka != "") $3 = ka } { print }' \
 		"/tmp/.wgstate-$i" > "/tmp/.wgset-$i" && mv "/tmp/.wgset-$i" "/tmp/.wgstate-$i"
@@ -190,6 +198,7 @@ show)
 		echo "Unable to access interface: Out of memory" >&2; exit 1
 	fi
 	[ "$3" = endpoints ] && [ -e "/tmp/.wgstate-$2" ] && awk '{ print $1 "\t" ($2 == "-" ? "(none)" : $2) }' "/tmp/.wgstate-$2"
+	[ "$3" = persistent-keepalive ] && [ -f /tmp/.wg-ka-show-fail ] && { echo "Unable to access interface: Out of memory" >&2; exit 1; }
 	[ "$3" = persistent-keepalive ] && [ -e "/tmp/.wgstate-$2" ] && awk '{ print $1 "\t" ($3 == "-" || $3 == "0" ? "off" : $3) }' "/tmp/.wgstate-$2" ;;
 esac
 exit 0
@@ -660,6 +669,26 @@ HOOK
 # emptycut: as empty with nohostroute 1 (nothing left to do), secondcut's older retry beside it, and the installer cut at
 # its scan by command line (the older retry not stopped yet), then run again
 case "$MODE" in empty|emptycut) true ;; *) false ;; esac && { : > /tmp/wireguard/wg0.pending; printf '%s\n' "P1 203.0.113.5:51820 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0; }
+# MODE=keepfail: as empty (nohostroute 1: nothing left to do), but P1's keepalive was left off (another retry of the
+# previous handler's, stopped just after a 'wg set' with keepalive 0), and setting it again fails (wg set)
+# keeprace: as keepfail, setting it again works, and the operator changes P1's keepalive to 10 and sets wg0 up again
+# (link 12, the name resolvable now) as the postinst sets the one it read (25)
+case "$MODE" in keepfail|keeprace) : > /tmp/wireguard/wg0.pending; printf '%s\n' "P1 203.0.113.5:51820 0" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0 ;; esac
+[ "$MODE" = keepfail ] && : > /tmp/.wg-ka-fail
+[ "$MODE" = keeprace ] && cat > /tmp/.karace <<'HOOK'
+uci set network.k1.persistent_keepalive=10; uci commit network; echo "peer.example 203.0.113.5" > /tmp/.resolve
+( cd /lib/netifd/proto && ./wireguard.sh wireguard setup wg0 '{"private_key":"PRIVKEY","listen_port":51820}' wg0 >/dev/null 2>&1; touch /tmp/.setup-done ) &
+n=0; while [ ! -f /tmp/.setup-done ] && [ $n -lt 4 ]; do sleep 1; n=$((n+1)); done
+echo "--- the operator's ifup: $([ -f /tmp/.setup-done ] && echo done || echo waiting) as the postinst sets P1's keepalive" >> /tmp/rec.log
+HOOK
+# MODE=keepgone: as keeprace, but the operator takes wg0 down instead (its teardown, which waits only 3 s for the
+# interface's lock, went on without it): the link is gone, and the postinst's 'wg set' fails
+# keepgonepend: the same at the handover (P1 pending, its keepalive left off, the name failing)
+[ "$MODE" = keepgonepend ] && printf '%s\n' "P1 203.0.113.77:51820 0" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0
+case "$MODE" in keepgone|keepgonepend) true ;; *) false ;; esac && { [ "$MODE" = keepgone ] && : > /tmp/wireguard/wg0.pending; [ "$MODE" = keepgone ] && printf '%s\n' "P1 203.0.113.5:51820 0" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0
+	printf '%s\n' 'echo "--- the operator'"'"'s ifdown" >> /tmp/rec.log; ubus call network.interface down '"'"'{ "interface": "wg0" }'"'"'; rm -rf /sys/class/net/wg0 /tmp/.link-wg0 /tmp/.wgstate-wg0' > /tmp/.karace; }
+# MODE=showfail: as fastother, and 'wg show' of the keepalives fails (as for want of memory)
+[ "$MODE" = showfail ] && : > /tmp/.wg-ka-show-fail
 if [ "$MODE" = stuck ]; then
 	# MODE=stuck: as slowset, but the previous retry ignores TERM and its lookup takes 50 s: it is killed with that command
 	echo 'sleep 50; wg set wg0 peer P1 endpoint 203.0.113.77:51820 persistent-keepalive 0' > /tmp/slowwg.sh
@@ -744,7 +773,7 @@ case "$MODE" in secondcut|emptycut) true ;; *) false ;; esac && { start-stop-dae
 # MODE=fastother: as slowother, but the older retry loops over a 'wg set' of P1 with keepalive 0 whose lookup takes 2 s
 # and then sets the keepalive again: stopped, it ends within 3 s (not late), most likely just after the first, with no
 # list of a round of its own (the PID file's retry is asleep)
-[ "$MODE" = fastother ] && { echo 'sleep 2; wg set wg0 peer P1 endpoint 203.0.113.77:51820 persistent-keepalive 0' > /tmp/slowwg.sh
+case "$MODE" in fastother|showfail) true ;; *) false ;; esac && { echo 'sleep 2; wg set wg0 peer P1 endpoint 203.0.113.77:51820 persistent-keepalive 0' > /tmp/slowwg.sh
 	start-stop-daemon -S -b -m -p /tmp/.oldpid2 -x /bin/sh -- -c 'trap "exit 0" TERM; while :; do sh /tmp/slowwg.sh; wg set wg0 peer P1 persistent-keepalive 25; done' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0; sleep 1; }
 [ "$MODE" = second ] && ( sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 </dev/null >/dev/null 2>&1 & echo $! > /tmp/.oldpid2 )
 case "$MODE" in dirgone|dirnew|opgone|midup) echo $old > /tmp/wgx/wg0.retry.pid ;; lookup) ;; *) echo $old > /tmp/wireguard/wg0.retry.pid ;; esac
@@ -843,7 +872,8 @@ if [ "$MODE" = wait ]; then
 	kill $nf 2>/dev/null
 fi
 sed 's/^/  out: /' /tmp/postinst.out >> /tmp/rec.log
-case "$MODE" in cutset|fastother) sed 's/^/  wgstate-postinst: /' /tmp/.wgstate-wg0 >> /tmp/rec.log ;; esac
+[ "$MODE" = keeprace ] && { n=0; while [ ! -f /tmp/.setup-done ] && [ $n -lt 40 ]; do sleep 1; n=$((n+1)); done; echo "--- the operator's ifup: ifindex $(cat /sys/class/net/wg0/ifindex)" >> /tmp/rec.log; }
+case "$MODE" in cutset|fastother|showfail|keepfail|keeprace) sed 's/^/  wgstate-postinst: /' /tmp/.wgstate-wg0 >> /tmp/rec.log ;; esac
 sleep 1
 [ "$MODE" = instcut ] && sleep 3
 # netifd acts on the last request: after a 'down' with no 'up' after it, its teardown deletes the link
@@ -866,8 +896,8 @@ if [ -n "$p" ] && [ -d /proc/$p ]; then
 	[ -d /proc/$p ] && echo "--- new retry still running" >> /tmp/rec.log
 fi
 sed 's/^/  wgstate: /' /tmp/.wgstate-wg0 >> /tmp/rec.log
-if [ "$MODE" = slowset ] || [ "$MODE" = stuck ] || [ "$MODE" = slowother ] || [ "$MODE" = stuckother ] || [ "$MODE" = fastother ]; then
-	case "$MODE" in slowother|stuckother|fastother) old=$(cat /tmp/.oldpid2) ;; esac
+if [ "$MODE" = slowset ] || [ "$MODE" = stuck ] || [ "$MODE" = slowother ] || [ "$MODE" = stuckother ] || [ "$MODE" = fastother ] || [ "$MODE" = showfail ]; then
+	case "$MODE" in slowother|stuckother|fastother|showfail) old=$(cat /tmp/.oldpid2) ;; esac
 	n=0; while kill -0 $old 2>/dev/null && [ $n -lt 45 ]; do sleep 1; n=$((n+1)); done
 	# (stuck: past the end of the killed command's 50 s, had it gone on)
 	case "$MODE" in stuck|stuckother) sleep 20 ;; esac
@@ -1152,6 +1182,31 @@ def postinst_checks(nohostroute, rec, mode=""):
                  "for the name it had just resolved (down, up), nothing owed after", "--- legacy retry alive" not in rec
                  and re.findall(r"^ubus call network.interface (down|up) ", again, re.M)[-2:] == ["down", "up"]
                  and "--- /tmp/wireguard left" not in rec and "--- owed records: 0" in rec)]
+    if mode == "keepfail":
+        return [("postinst rc 0, the previous handler's retry has ended", "--- postinst rc=0" in rec and "--- legacy retry alive" not in rec),
+                ("nohostroute 1, nothing pending, P1's keepalive off and setting it again fails: the interface is set up "
+                 "again (down, up), which gives P1 its keepalive; nothing owed after", last[-2:] == ["down", "up"]
+                 and "--- owed records: 0" in rec and any("could not be set again" in l for l in rec))]
+    if mode == "keeprace":
+        return [("postinst rc 0, the previous handler's retry has ended", "--- postinst rc=0" in rec and "--- legacy retry alive" not in rec),
+                ("the operator's ifup reached its point (as the postinst set P1's keepalive) and set wg0 up (link 12)",
+                 any(l.startswith("--- the operator's ifup: ") and "as the postinst" in l for l in rec)
+                 and "--- the operator's ifup: ifindex 12" in rec),
+                ("the new link keeps the keepalive the operator configured (10), not the one the postinst had read (25)",
+                 "  wgstate-postinst: P1 203.0.113.5:51820 10" in rec)]
+    if mode in ("keepgone", "keepgonepend"):
+        ups = [i for i, l in enumerate(rec) if l.startswith("ubus call network.interface up ")]
+        stop = rec.index("--- the operator's ifdown") if "--- the operator's ifdown" in rec else -1
+        return [("postinst rc 0; the operator's ifdown came as the postinst set P1's keepalive (the case reached its point)",
+                 "--- postinst rc=0" in rec and stop >= 0),
+                ("the link is gone: nothing is set up again (no 'up' after the operator's ifdown), nothing owed",
+                 not any(i > stop for i in ups) and "--- owed records: 0" in rec)]
+    if mode == "showfail":
+        return [("postinst rc 0; both previous retries have ended", "--- postinst rc=0" in rec
+                 and "--- legacy retry alive" not in rec and "--- older retry alive" not in rec),
+                ("the keepalives can't be read (wg show) after a retry was stopped: the interface is set up again (down, "
+                 "up), not handed over with P1's keepalive maybe off", last[-2:] == ["down", "up"]
+                 and not any(l.startswith("--- new retry running: ") for l in rec))]
     if mode == "fastother":
         return [("postinst rc 0; both previous retries have ended", "--- postinst rc=0" in rec
                  and "--- legacy retry alive" not in rec and "--- older retry alive" not in rec),
@@ -1349,7 +1404,8 @@ def main():
                 "stalerec-1", "unsafestale-1", "wgfail-1", "wgonce-0", "learned-1", "learned-0", "midtry-0", "sameip-0", "wgfail-0", "cutrow-1",
                 "dirgone-1", "dirnew-1", "second-1", "opgone-1", "midup-0", "lookup-1",
                 "secondcut-1", "replay-0", "slowset-1", "stuck-1", "slowother-1", "emptycut-1", "stuckother-1",
-                "cutset-1", "norecup-0", "norecpid-0", "norecok-0", "fastother-1", "nodir-1"):
+                "cutset-1", "norecup-0", "norecpid-0", "norecok-0", "fastother-1", "nodir-1",
+                "keepfail-1", "keeprace-1", "showfail-1", "keepgone-1", "keepgonepend-1"):
         name = ("postinst-legacy-" + key) if not key[0].isdigit() and key != "nolink" else ("postinst-legacy-retry-nohostroute-" + key)
         if o.only and name != o.only:
             continue

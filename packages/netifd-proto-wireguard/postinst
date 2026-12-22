@@ -59,7 +59,9 @@ routes_owed() {
 # rekeep IF: a previous retry stopped in a 'wg set' that set a peer's endpoint with keepalive 0 (as it sets it first)
 # ended before it set the keepalive again. Every peer of IF whose endpoint_host is a name gets its configured keepalive
 # at the setup, resolved or not (both handlers), so one that is off now is set again (which, as there, sends the first
-# keepalive). 1 when that failed, 2 when 'wg show' did
+# keepalive). 1 when that failed, 2 when 'wg show' did: either way the caller sets the interface up again instead (its
+# setup gives each peer its keepalive), as nothing else would (this handler's retry sets a keepalive only once a name
+# resolves). Run under IF's lock, for the link the previous retry served (see keeps)
 rekeep() {
   _ka=$(wg show "$1" persistent-keepalive 2>/dev/null) || return 2
   peer_rows "$1" | while read -r _rk _re _ra; do
@@ -108,14 +110,36 @@ handoff() {
     done < "$WG_RUN/$1.pending.handoff"
     rm -f "$WG_RUN/$1.pending.handoff"
     [ "$stale" = 0 ] || { rm -f "$WG_RUN/$1.pending"; exit 4; }
-    # (a failing 'wg show' matters only when the retry was stopped in a round of tries: its list of the next round there)
-    rekeep "$1"; case $? in 1) exit 1 ;; 2) [ ! -e "$2.new" ] || exit 1 ;; esac
+    # (another previous retry, stopped just after a 'wg set', leaves no list of a round of its own: a failing 'wg show'
+    # counts too; but for a link gone or replaced meanwhile: a teardown waits only 3 s for the lock, then goes on)
+    rekeep "$1" || { [ "$(cat "/sys/class/net/$1/ifindex" 2>/dev/null)" = "$x" ] || exit 0; exit 1; }
     # in a session of its own (as netifd's child is outside any terminal): not opkg's process group, which a hangup of
     # the installer's terminal or a ^C while opkg goes on would end, the retry with it
     rm -f "$WG_RUN/$1.retry.pid"
     # shellcheck disable=SC2016 # expanded by the retry's shell
     INCLUDE_ONLY=1 start-stop-daemon -S -b -m -p "$WG_RUN/$1.retry.pid" -x /bin/sh -- \
       -c 'trap "now=1" URG; . "$4" && wireguard_retry_endpoints "$1" "$2" "$3"' "$WG_RETRY" "$1" "$x" "$n" "$H" 7>&- || exit 1
+  )
+}
+# keeps IF LINK: rekeep for LINK, the link the previous retry served, under IF's lock (no setup or teardown of it
+# meanwhile): a link set up since (or one being set up) has the keepalives of the configuration its setup read, not one
+# read here before it. 0 also when IF has no link or a newer one (nothing of the previous retry's left there); 1 when it
+# failed: the interface is set up again
+keeps() {
+  [ -x /usr/bin/wg ] || return 1
+  [ -f "$H" ] || return 1
+  (
+    # shellcheck disable=SC2034 # read by the handler it sources
+    INCLUDE_ONLY=1
+    # shellcheck source=/dev/null
+    . "$H" || exit 1
+    wireguard_rundir || exit 1
+    wireguard_lock "$1"
+    c=$(cat "/sys/class/net/$1/ifindex" 2>/dev/null)
+    case "$c" in ''|*[!0-9]*) exit 0 ;; esac
+    [ "$c" = "$2" ] || exit 0
+    # (a link gone or replaced meanwhile, as above: an ifdown isn't undone)
+    rekeep "$1" || { [ "$(cat "/sys/class/net/$1/ifindex" 2>/dev/null)" = "$2" ] || exit 0; exit 1; }
   )
 }
 # restart IF LINK: the interface set up again, its 'down' and 'up' one step in a session of its own (as the handoff's
@@ -325,9 +349,9 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     # nothing pending: with nohostroute 1 nothing is left to do; otherwise it may have just resolved a name and not
     # yet set the interface up again for the endpoint's host route, which is done here
     elif [ "$h" = 1 ]; then
-      # (the link the previous retry served only)
-      [ "$cx" != "$x" ] || rekeep "$i"
-      settle "$i" "$x"; continue
+      # (the link the previous retry served only; a keepalive that can't be set again is given by a restart)
+      if [ "$cx" != "$x" ] || keeps "$i" "$x"; then settle "$i" "$x"; continue; fi
+      echo "wireguard: $i: a peer's keepalive, left off by the previous handler's retry, could not be set again"
     fi
     # recorded, it is made below; else here
     owe "$i" "restart:$x" && continue
