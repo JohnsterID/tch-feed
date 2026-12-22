@@ -102,3 +102,21 @@
   and then costs a needless restart; that takes a second previous retry of the interface. The restart's detached shell
   removes the record once netifd took the restart (or found a newer link), so an installer cut short after that and an
   `ifdown` since no longer have the next run set the interface up again.
+- `2026.12.15-1` (review round 17): a previous retry stopped in a round of tries (its list of the next round there) may
+  have been in a `wg set` that set a pending peer's endpoint with keepalive 0, and ended before it set the keepalive
+  again; with `nohostroute 1` that peer was handed over with its keepalive off, which stayed off while its name failed.
+  A peer whose `endpoint_host` is a name and whose keepalive is off now gets its configured one again (1 to 65535) on
+  the link the previous retry served, at the handover or when nothing was pending: the setup gives every such peer its
+  keepalive, resolved or not, so off means that `wg set`, also from another previous retry stopped just after one. A
+  failing `wg show` there has the interface set up again instead when the retry was stopped in a round.
+  When the record of the work owed can't be written (no run directory of root's own, a full tmpfs), the postinst no
+  longer stops that interface's previous retries: stopped, an installer cut short after that, or a restart netifd didn't
+  take, left the work with nothing to finish it. They are left running with their files, as before this package (the
+  configuration stays on their command line until they end), and said so; a retry found only by its command line whose
+  `/tmp/wireguard` is renamed, gone or another user's is still stopped and its interface set up again (left running, it
+  would end at its next try without trying, or go on with rows another user can change), unless this handler has no
+  run directory at all (its setup can't run then, and a restart would leave the tunnel down): then it is stopped only,
+  and said so; once the record can be written, an `ifup`
+  sets the interface up under this handler, and they end at their next try (a reinstall of the same version is refused
+  by the prerm while a WireGuard interface exists; the next upgrade's postinst stops them). A change of `nohostroute` in UCI since the setup is not followed by the retry's own policy:
+  the setup that the previous retry's restart runs reads `nohostroute` from UCI as well, so the result is the same.

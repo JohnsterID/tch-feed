@@ -56,6 +56,20 @@ routes_owed() {
   done
   return 1
 }
+# rekeep IF: a previous retry stopped in a 'wg set' that set a peer's endpoint with keepalive 0 (as it sets it first)
+# ended before it set the keepalive again. Every peer of IF whose endpoint_host is a name gets its configured keepalive
+# at the setup, resolved or not (both handlers), so one that is off now is set again (which, as there, sends the first
+# keepalive). 1 when that failed, 2 when 'wg show' did
+rekeep() {
+  _ka=$(wg show "$1" persistent-keepalive 2>/dev/null) || return 2
+  peer_rows "$1" | while read -r _rk _re _ra; do
+    case "$_ra" in ''|*[!0-9]*) continue ;; esac
+    [ "$_ra" -ge 1 ] && [ "$_ra" -le 65535 ] || continue
+    [ "$(echo "$_ka" | awk -v k="$_rk" '$1 == k { print $2 }')" = off ] || continue
+    wg set "$1" peer "$_rk" persistent-keepalive "$_ra" || exit 1
+    echo "wireguard: $1: a peer's keepalive, left off by the previous handler's retry, set again" || true
+  done
+}
 # handoff IF PENDING IFINDEX: this handler's retry takes over the pending peers of IF (its setup's own launch, see $H),
 # under IF's lock (no setup or teardown of it meanwhile). IFINDEX is the link the previous retry served: a newer one
 # is a setup's since, whose own retry has the peers it didn't resolve. A pending peer that has an endpoint goes over too:
@@ -94,6 +108,8 @@ handoff() {
     done < "$WG_RUN/$1.pending.handoff"
     rm -f "$WG_RUN/$1.pending.handoff"
     [ "$stale" = 0 ] || { rm -f "$WG_RUN/$1.pending"; exit 4; }
+    # (a failing 'wg show' matters only when the retry was stopped in a round of tries: its list of the next round there)
+    rekeep "$1"; case $? in 1) exit 1 ;; 2) [ ! -e "$2.new" ] || exit 1 ;; esac
     # in a session of its own (as netifd's child is outside any terminal): not opkg's process group, which a hangup of
     # the installer's terminal or a ^C while opkg goes on would end, the retry with it
     rm -f "$WG_RUN/$1.retry.pid"
@@ -160,7 +176,9 @@ do_restart() {
 # it stays when netifd didn't take the 'down' or the 'up' (the tunnel may be down), for the next run (the package
 # installed again or its next upgrade; opkg configure doesn't run it again). That one leaves an interface set up again
 # since (an ifup: a newer link) alone; an ifdown since can't be told from the missing 'up', and is undone. A restart
-# netifd took removes the record itself (see restart). ($od empty: no directory of our own, nothing recorded.)
+# netifd took removes the record itself (see restart). When the record can't be written ($od empty: no directory of
+# our own; a full tmpfs), nothing of that interface's is stopped (unrec), but for a retry found only by its command line
+# whose files are no longer its own (see there).
 # shellcheck disable=SC2034,SC1090 # (INCLUDE_ONLY is read by the handler it sources)
 od=$( INCLUDE_ONLY=1; [ -f "$H" ] && . "$H" >/dev/null 2>&1 && wireguard_rundir >/dev/null 2>&1 && echo "$WG_RUN" )
 # owe IF [restart:]LINK: 1 when the record couldn't be written (no directory of our own, a full tmpfs); written whole (a
@@ -170,6 +188,14 @@ owe() {
   { printf '%s\n' "$2" > "$od/.$1.legacy-owed.$$" && mv -f "$od/.$1.legacy-owed.$$" "$od/$1.legacy-owed"; } 2>/dev/null && return 0
   rm -f "$od/.$1.legacy-owed.$$"
   return 1
+}
+# unrec IF: the work IF's previous retry owes can't be recorded: that retry is left running with its files, as before
+# this package (stopped, an installer cut short after that, or a restart netifd didn't take, would leave the work owed
+# and nothing to finish it). A record of an older link is void, and goes
+unrec() {
+  paid "$1"
+  kept="$kept$1 "
+  echo "wireguard: $1: the work of the previous handler's retry can't be recorded (${od:-no run directory of our own}): that retry is left running (its command line keeps the interface's configuration, private key included, until it ends); once /var/run/wireguard-netifd can be written, 'ifup $1' sets $1 up under this handler, and that retry ends at its next try"
 }
 owed() { [ -n "$od" ] && [ -f "$od/$1.legacy-owed" ] && [ ! -L "$od/$1.legacy-owed" ]; }
 # owes IF LINK: a record of IF's work for this very link stands (one of an older link is void: IF was set up since)
@@ -247,6 +273,7 @@ if [ -e "$d" ] || [ -L "$d" ]; then
   w=0
   while [ "$w" -lt 15 ] && setups_running; do sleep 1; w=$((w + 1)); done
 fi
+kept=" " # the interfaces whose previous retry is left running (unrec)
 done=" " # IF=LINK: the interfaces whose previous retry's work is handed on, or was none, for that link
 if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
   seen=" "
@@ -263,8 +290,7 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     if legacy_retry "$pid" "$i"; then
       x=$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)
       pre=0; owes "$i" "$x" && pre=1
-      # (not recorded: no record of an older link stays either)
-      [ "$pre" = 1 ] || owe "$i" "$x" || paid "$i"
+      [ "$pre" = 1 ] || owe "$i" "$x" || { unrec "$i"; continue; }
       # (gone in the meantime: it ended by itself, its work done; unless an earlier run stopped it)
       stop "$pid" || [ "$pre" = 1 ] || { paid "$i"; continue; }
     elif owed "$i"; then
@@ -299,6 +325,8 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     # nothing pending: with nohostroute 1 nothing is left to do; otherwise it may have just resolved a name and not
     # yet set the interface up again for the endpoint's host route, which is done here
     elif [ "$h" = 1 ]; then
+      # (the link the previous retry served only)
+      [ "$cx" != "$x" ] || rekeep "$i"
       settle "$i" "$x"; continue
     fi
     # recorded, it is made below; else here
@@ -306,7 +334,13 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     echo "wireguard: restarting $i, whose peer endpoint the previous handler was still retrying"
     do_restart "$i" "$x" && paid "$i"
   done
-  rm -f "$d"/*.retry.pid "$d"/*.pending "$d"/*.pending.new
+  # (but the files of a retry left running)
+  for f in "$d"/*.retry.pid "$d"/*.pending "$d"/*.pending.new; do
+    i=${f##*/}
+    case "$i" in *.retry.pid) i=${i%.retry.pid} ;; *.pending.new) i=${i%.pending.new} ;; *) i=${i%.pending} ;; esac
+    case "$kept" in *" $i "*) continue ;; esac
+    rm -f "$f"
+  done
   rmdir "$d" 2>/dev/null
 fi
 # A previous handler's retry that the PID files above didn't name: /tmp/wireguard isn't root's own directory (another
@@ -316,6 +350,7 @@ fi
 # in progress is netifd's child), the handler's setup of an interface, with its output on /dev/null (a name's lookup left
 # by a setup netifd killed has the same command line, and netifd's log pipe). Each is stopped, and its interface set up
 # again, which resolves its names afresh (its pending list is not read), but for:
+# - an interface whose work can't be recorded (unrec), its retries left running where their files are still theirs;
 # - an interface settled above, for the link it still has (an older retry of it that appeared since the stops above);
 # - one without a link: it was taken down (an ifdown), and this doesn't bring it up (a record an earlier run left
 #   still does, below), or this retry is setting it up again itself (its
@@ -333,6 +368,7 @@ for s in /proc/[0-9]*; do
   case "$i" in ''|*[!A-Za-z0-9_.-]*) continue ;; esac
   x=$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)
   case "$done" in *" $i=$x "*) stop "$pid"; continue ;; esac
+  case "$kept" in *" $i "*) continue ;; esac
   if [ -z "$x" ]; then
     k=0; a=0
     while [ "$k" -lt 35 ] && kill -0 "$pid" 2>/dev/null; do
@@ -344,9 +380,24 @@ for s in /proc/[0-9]*; do
     stop "$pid"
     continue
   fi
-  # recorded first; a record that can't be written leaves the restart to this run (below)
+  # recorded first (the restart is made below). When that can't be done, a retry is left running (unrec) only if its
+  # files are there for it, in root's own /tmp/wireguard; otherwise (that directory renamed, gone or another user's) it
+  # would end at its next try without trying, or go on with rows another user can change: it is stopped, and the
+  # interface set up again by this run (below)
   pre=0; o=1
-  if owes "$i" "$x"; then pre=1; else owe "$i" "restart:$x" || { paid "$i"; o=0; }; fi
+  if owes "$i" "$x"; then pre=1
+  elif ! owe "$i" "restart:$x"; then
+    if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ -f "$d/$i.pending" ] && [ ! -L "$d/$i.pending" ]; then
+      unrec "$i"; continue
+    fi
+    paid "$i"; o=0
+    # (no run directory of our own at all: this handler's setup can't run, and a restart would leave the tunnel down)
+    if [ -z "$od" ]; then
+      stop "$pid"
+      echo "wireguard: $i: a previous handler's retry, whose files are not root's own, was stopped; $i is not set up again (this handler has no run directory of its own): fix /var/run/wireguard-netifd, then 'ifup $i'"
+      continue
+    fi
+  fi
   if ! stop "$pid"; then
     # (gone in the meantime: it ended by itself, its work done; a record of an earlier run stays)
     [ "$pre" = 1 ] || paid "$i"
