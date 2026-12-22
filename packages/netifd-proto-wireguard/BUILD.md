@@ -129,3 +129,16 @@
   was stopped). An `ifdown` that netifd takes between an `up` of the restart's that it didn't take and the next try is
   undone by that try: netifd shows the operator's `down` and the restart's own alike, and without the tries one lost
   request leaves the tunnel down.
+- `2026.12.15-1` (review round 19): the handover and the keepalive repair no longer go on without the interface's lock
+  when something else has held it for 30 s (a setup or teardown stuck that long; the handler's own steps go on without
+  it then). Without the lock, the link checked there could be replaced before it was acted on, so a newer link got the
+  keepalive read before an `ifup` changed it. The interface is set up again instead once the lock is free, and a newer
+  link by then is left alone. A restart decided in this run, while the previous retry's link was still there after the retry
+  the PID file names had ended and no previous retry was caught setting the interface up again (one removes the PID
+  file before its own `down`), now leaves the interface down when that link is gone before the restart's own `down`:
+  an `ifdown` came in between (or an `ifup`, whose setup then makes the link). Before, the restart's `up`
+  brought the tunnel back. An earlier run's record still sets an interface without a link up again, and so does a
+  restart for a previous retry stopped in its own `down` and `up` or caught in the middle of a command, because that
+  `down` can't be told from an `ifdown` (rounds 13, 14 and 18). The restart's own wait for the lock still goes on after
+  30 s. A setup that replaces the link between the restart's check and its `down` is then set up once more from its
+  configuration.
