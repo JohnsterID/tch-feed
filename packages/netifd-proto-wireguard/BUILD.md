@@ -74,7 +74,8 @@
   (`/var/run/wireguard-netifd/IF.legacy-owed`, with the link it served) before it stops that retry, and removes the
   record once the work is done, so a run after one cut short finishes it. The record also stays when netifd didn't take
   the restart's `down` or `up` (the `up` is tried three times): the next run (the package installed again, or upgraded)
-  sets the interface up again, unless an `ifup` has since (a newer link), or it is disabled or no longer configured.
+  sets the interface up again, unless an `ifup` has since (a newer link), or it is disabled or no longer configured
+  (in netifd, round 20).
   An `ifdown` in between can't be told from the missing `up`, and is undone by that run.
 - `2026.12.15-1` (review round 14): the hotplug hook wakes the retry with SIGURG (ignored by default), not SIGUSR1: a wake
   while the new shell still read the handler (WAN coming up as the setup ends) ended the retry, and the name was never
@@ -142,3 +143,19 @@
   `down` can't be told from an `ifdown` (rounds 13, 14 and 18). The restart's own wait for the lock still goes on after
   30 s. A setup that replaces the link between the restart's check and its `down` is then set up once more from its
   configuration.
+- `2026.12.15-1` (review round 20): an `ifdown` while the postinst stopped the retry the PID file names (after it had
+  read the link) was undone: with no link left once that retry had ended, the restart wasn't one this run decided with
+  its link there. It now leaves the interface down when that retry's PID file is still there (the retry removes it
+  before its own `down`), no earlier run's record stands, and no other previous retry was stopped beside it (one of
+  those may have sent a `down` of its own; the interface is then set up again as before). An interface that had no link
+  already before the stop is now left down too (before, it was set up again). A previous retry found by its command line
+  (its `/tmp/wireguard` renamed, gone or another user's) is now stopped once it sleeps between two tries (two looks, up
+  to 35 s, as one without a link already was, and once more just before the stop); stopped asleep, it had no `down` of
+  its own under way, so an `ifdown` before the restart's `down` is no longer undone there either. One found busy keeps
+  its interface's restart from being taken so for the rest of the run, whatever other retries of it sleep (the
+  independent review: a second retry asleep had undone that). Whether a restart is still owed is now decided by
+  netifd's own interfaces (`ubus call network.interface dump`): a WireGuard interface netifd still runs is set up again
+  even when UCI has it disabled or removed and that isn't applied yet (before, the work was dropped while the tunnel ran
+  on without the previous retry, so its names were no longer tried); one netifd no longer has owes nothing. UCI is read
+  only when netifd can't be asked. Kept as it is: an `ifdown` that netifd takes between the restart's own `down` and its
+  `up` is undone by that `up`; netifd shows both `down` requests alike (as with `/sbin/ifup`'s own `down` and `up`).
