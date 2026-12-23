@@ -197,11 +197,11 @@
   drops the work that round 20 restored.
 - `2026.12.15-1` (review round 23): the restart's worker turns a record of its link that doesn't say a restart (a
   keepalive repair, `keep:LINK`, or a handover, `hand:LINK`) into one just before its `down`, and sends no `down`
-  when that can't be written (its answer then an empty file, which a full tmpfs still takes): the record stays as it
-  was, and the tunnel up, for the next run. Before, a failed write followed by a refused `up` left the tunnel down and
+  when that can't be written (its answer then an empty file, which a tmpfs out of blocks still takes): the record
+  stays as it was, and the tunnel up, for the next run. Before, a failed write followed by a refused `up` left the tunnel down and
   the next run dropped the repair's record for want of a link. The hold's watcher lets a held retry go only once the
   postinst has ended (it looks each second), in a session of its own (start-stop-daemon), so a kill of the installer's
-  whole process group doesn't leave the retry stopped: a CONT before the TERM let a retry woken meanwhile send its own
+  whole process group doesn't leave the retry stopped (but see round 24): a CONT before the TERM let a retry woken meanwhile send its own
   `down`, which the TERM then cut short of its `up`. A previous retry stopped asleep on a link this handler made has its
   keepalives repaired while it is still held, before the stop: when nothing could be recorded (a full tmpfs), a cut in
   the repair leaves the retry, let go, for the next run to find while it still sleeps (in part: at its next try it
@@ -218,3 +218,36 @@
   wasn't NEW set it up again (now exit 5: when the link was there as this run looked, the restart is NEW). A handover
   record overwritten by the scan for a previous retry of the same link, which then ends by itself, is left as it is:
   the run that wrote the record had stopped every such retry.
+- `2026.12.15-1` (review round 24): a handover whose record (`hand:LINK`) can't be written (a full tmpfs) still starts
+  this handler's retry, and the record of the stop goes just after. Before, a run cut short after that start left the
+  record, and a rerun handed the same rows over again once that retry had resolved them and ended, setting a working
+  endpoint to a later answer of the name; a cut between the start and the removal still does (a restart instead would
+  run the setup on the full tmpfs, which can leave the tunnel without its key). A link gone under the handover's lock
+  (an operator's `ifdown`, while the link was there as the run looked) now owes nothing, and its record goes at once.
+  Before, the record stayed for the restart's worker to pay, so a worker that couldn't start, or a run cut short
+  before it, left a record that the next run set up again (it can't tell that `ifdown` from a `down` of its own). When
+  netifd can't be asked for its interfaces, a recorded interface with no link of its name is left alone too, its
+  record kept for a run that can ask netifd, unless this run's restart of it is NEW (the worker pays the record) or
+  this run wrote the record after reading the link it names (a WireGuard interface netifd had, set up again; the
+  independent reviews). An edit back to WireGuard, not applied yet, leaves netifd running another kind of interface
+  under that name, and a restart that isn't NEW took it down and up. Limits kept, and now said:
+  - An earlier run's record is left as well when the next run can't ask netifd and the link is gone: one whose `up`
+    netifd didn't take, or a plain record of a previous retry stopped in its own `down`. The tunnel stays down until a
+    run that can ask (or `ifup`), as it can't be told from that other interface (the independent reviews).
+  - Older than this round (the independent reviews): a second previous retry of the same interface, found only by its
+    command line, that sends its own `down` at its TERM and ends within 3 s, before its `up`, can leave the tunnel down
+    (the restart counted NEW, or the link gone under the handover's lock, or gone only after the handover). Telling
+    it from a second retry stopped asleep needs a hold and a look before each such stop; counting every such stop
+    against NEW undid an operator's `ifdown` beside a second retry asleep, so it is left as it was.
+  - The hold's watcher is a subshell in the installer's process group when it can't be started in a session of its own
+    (a tmpfs out of inodes, where `mktemp -d` fails). A kill of that whole group ends it, and the held retry stays
+    stopped until the next run of this script, which lets it go and finishes the work.
+  - A tmpfs out of inodes takes no answer from the restart's worker, not even an empty file. Usually the restart's own
+    `mktemp -d` fails first, and the restart is reported failed at once; when the inodes run out after that, the
+    worker sends no `down`, the record and the tunnel stay as they were, and the postinst waits its 40 s and reports
+    the restart as failed.
+  - The restart's worker still sends its `down` without the lock when the lock is held for 30 s or its file can't be
+    opened (rounds 19 and 21). A restart is what is owed, and a setup that replaces the link meanwhile is set up once
+    more from its configuration.
+  - A keepalive repair that a cut stops, with nothing recorded (a full tmpfs), stays lost when the retry wakes before a
+    rerun (round 23).
