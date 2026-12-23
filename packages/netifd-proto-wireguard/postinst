@@ -90,7 +90,7 @@ locked() {
 # configuration still asks for go over (the same name, port and keepalive): a link this handler has set up again
 # since doesn't get back an endpoint taken out of it. A row the configuration no longer asks for (exit 4) has the
 # interface set up again instead, from its configuration, as when anything here fails (exit 1), or the lock can't be
-# had (exit 3).
+# had (exit 3). No link (exit 5): taken down meanwhile (an ifdown, a reload, or a 'down' whose 'up' follows).
 handoff() {
   [ -x /usr/bin/wg ] || return 1
   [ -f "$H" ] || return 1
@@ -103,27 +103,36 @@ handoff() {
     wireguard_rundir || exit 1
     locked "$1" || exit 3
     x=$(cat "/sys/class/net/$1/ifindex" 2>/dev/null)
-    case "$x" in ''|*[!0-9]*) exit 1 ;; esac
+    case "$x" in ''|*[!0-9]*) exit 5 ;; esac
     [ "$x" = "$3" ] || exit 0
     # netifd may have set the interface up again under this handler already: its own retry has the peers then
     if [ -f "$WG_RUN/$1.retry.pid" ]; then
       read -r p < "$WG_RUN/$1.retry.pid"
       [ -n "$p" ] && wireguard_is_retry "$p" "$1" && exit 0
     fi
+    # (a list gone meanwhile was this handler's own, made again from (see the records below): its retry has resolved
+    # the names since and ended)
+    [ -s "$2" ] || exit 0
     want=$(peer_rows "$1")
-    cp "$2" "$WG_RUN/$1.pending.handoff" || exit 1
-    : > "$WG_RUN/$1.pending" || exit 1
+    cp "$2" "$WG_RUN/$1.pending.handoff" || { [ -e "$2" ] || exit 0; exit 1; }
+    # (written beside this handler's list and put in its place whole: a run cut short meanwhile, or a row the
+    # configuration no longer asks for, leaves that list as it was, which may be the one read here: see the records)
+    : > "$WG_RUN/$1.pending.w" || exit 1
     stale=0
     # (a last line without its end, cut by a full tmpfs, counts too)
     while read -r k e a || [ -n "$k" ]; do
       echo "$want" | grep -qxF -e "$k $e $a" || { stale=1; break; }
-      echo "$k $e $a" >> "$WG_RUN/$1.pending" || exit 1
+      echo "$k $e $a" >> "$WG_RUN/$1.pending.w" || { rm -f "$WG_RUN/$1.pending.w"; exit 1; }
     done < "$WG_RUN/$1.pending.handoff"
     rm -f "$WG_RUN/$1.pending.handoff"
-    [ "$stale" = 0 ] || { rm -f "$WG_RUN/$1.pending"; exit 4; }
+    [ "$stale" = 0 ] || { rm -f "$WG_RUN/$1.pending.w"; exit 4; }
+    mv -f "$WG_RUN/$1.pending.w" "$WG_RUN/$1.pending" || { rm -f "$WG_RUN/$1.pending.w"; exit 1; }
     # (another previous retry, stopped just after a 'wg set', leaves no list of a round of its own: a failing 'wg show'
     # counts too; but for a link gone or replaced meanwhile: a teardown waits only 3 s for the lock, then goes on)
     rekeep "$1" || { [ "$(cat "/sys/class/net/$1/ifindex" 2>/dev/null)" = "$x" ] || exit 0; exit 1; }
+    # (recorded as handed over before the retry starts: a run cut short after that doesn't hand the same rows over
+    # again once this retry has resolved them and ended; see the records below. Not recorded, it may)
+    owe "$1" "hand:$3" || :
     # in a session of its own (as netifd's child is outside any terminal): not opkg's process group, which a hangup of
     # the installer's terminal or a ^C while opkg goes on would end, the retry with it
     rm -f "$WG_RUN/$1.retry.pid"
@@ -159,10 +168,12 @@ keeps() {
 # a link other than that one is a setup's since (its names resolved afresh, its own retry for the rest), which isn't
 # taken down. The check and the 'down' are made under IF's lock, which this handler's setup holds while it replaces the
 # link (let go before the 'up', whose setup takes it); when it can't be had in 30 s, or its file can't be opened, they
-# go on without it, as the handler's own steps do (a restart is what is owed). The 'up' follows a failed 'down' too (one whose answer timed out
-# may still be carried out) and is tried three times: a tunnel isn't left down for one lost request. Waited for up to
-# 40 s (the lock waits up to 30); 0 restarted, 2 left alone (a newer link), 3 left alone (NEW, and no link), 1 failed or
-# didn't end in time. NEW: decided by this run, where no previous retry can have sent a 'down' of its own: with LINK
+# go on without it, as the handler's own steps do (a restart is what is owed). The 'up' follows a failed 'down' too
+# (one whose answer timed out may still be carried out) and is tried three times: a tunnel isn't left down for one
+# lost request. Waited for up to
+# 40 s (the lock waits up to 30); 0 restarted, 2 left alone (a newer link), 3 left alone (NEW, and no link), 4 left
+# alone (the record, of a keepalive repair or a handover, couldn't be made a restart's), 1 failed or didn't end in
+# time. NEW: decided by this run, where no previous retry can have sent a 'down' of its own: with LINK
 # still there once the PID file's previous retry had ended, or no link at all then while its PID file is still there
 # (it removes that file first, also when stopped by others; no other retry stopped beside it), or for a retry found by
 # its command line that was stopped asleep (see asleep); and no previous retry caught setting the interface up again or
@@ -181,15 +192,18 @@ restart() {
     # by the next run)
     made() {
       [ -n "$4" ] && [ -f "$4/$1.legacy-owed" ] && [ ! -L "$4/$1.legacy-owed" ] || return 0
-      o=$(cat "$4/$1.legacy-owed") && { [ "${o#restart:}" = "$3" ] || [ "$o" = "keep:$3" ]; } && rm -f "$4/$1.legacy-owed"
+      o=$(cat "$4/$1.legacy-owed") && { [ "${o#restart:}" = "$3" ] || [ "$o" = "keep:$3" ] || [ "$o" = "hand:$3" ]; } && rm -f "$4/$1.legacy-owed"
     }
     if [ -n "$c" ] && [ "$c" != "$3" ]; then made "$@"; echo newer > "$2/rc"; exit 0; fi
     if [ -z "$c" ] && [ -n "$5" ]; then made "$@"; echo gone > "$2/rc"; exit 0; fi
-    # (a keepalive repair owed for this link becomes a restart just before its down: from there on a missing link may
-    # be this down of its own, which the next run must set up again)
-    if [ -n "$4" ] && [ -f "$4/$1.legacy-owed" ] && [ ! -L "$4/$1.legacy-owed" ] && [ "$(cat "$4/$1.legacy-owed")" = "keep:$3" ]; then
-      { printf "restart:%s\n" "$3" > "$4/.$1.legacy-owed.w" && mv -f "$4/.$1.legacy-owed.w" "$4/$1.legacy-owed"; } 2>/dev/null
-    fi
+    # (a record of this link of a keepalive repair or a handover, which says no restart is owed, becomes a restart
+    # just before the down: from there on a missing link may be this down of its own, which the next run must set up
+    # again. When that record cannot be written, no down is sent: the record stays as it was, for the next run, and
+    # the tunnel stays up. Its answer is an empty file, which a full tmpfs still takes)
+    if [ -n "$4" ] && [ -f "$4/$1.legacy-owed" ] && [ ! -L "$4/$1.legacy-owed" ]; then case "$(cat "$4/$1.legacy-owed")" in "keep:$3"|"hand:$3")
+      { printf "restart:%s\n" "$3" > "$4/.$1.legacy-owed.w" && mv -f "$4/.$1.legacy-owed.w" "$4/$1.legacy-owed"; } 2>/dev/null ||
+        { rm -f "$4/.$1.legacy-owed.w" 2>/dev/null; : > "$2/norec"; exit 0; } ;;
+    esac; fi
     ubus call network.interface down "{ \"interface\": \"$1\" }"; r=$?
     exec 7>&-
     n=1
@@ -201,10 +215,10 @@ restart() {
     echo "$r" > "$2/rc"' \
     wg-postinst-restart "$1" "$t" "$2" "$od" "$3" || { rm -rf "$t"; return 1; }
   k=0
-  while [ ! -s "$t/rc" ] && [ "$k" -lt 40 ]; do sleep 1; k=$((k + 1)); done
-  r=$(cat "$t/rc" 2>/dev/null)
+  while [ ! -s "$t/rc" ] && [ ! -e "$t/norec" ] && [ "$k" -lt 40 ]; do sleep 1; k=$((k + 1)); done
+  r=$(cat "$t/rc" 2>/dev/null); [ -e "$t/norec" ] && r=norec
   rm -rf "$t"
-  case "$r" in 0) return 0 ;; newer) return 2 ;; gone) return 3 ;; esac
+  case "$r" in 0) return 0 ;; newer) return 2 ;; gone) return 3 ;; norec) return 4 ;; esac
   return 1
 }
 # do_restart IF LINK [NEW]: restart, reported; 1 when the interface is still to be set up again
@@ -214,6 +228,7 @@ do_restart() {
     0) return 0 ;;
     2) echo "wireguard: $1 was set up again since (a newer link), which resolved its peer endpoints afresh: left up"; return 0 ;;
     3) echo "wireguard: $1 had no link (taken down since, or being set up again by netifd): not set up again here"; return 0 ;;
+    4) echo "wireguard: $1: its record of the work owed could not be updated (${od:-no run directory of our own}; a full tmpfs?): not restarted, the work still recorded for the next run of this script ('ifup $1' sets $1 up again now)"; return 1 ;;
   esac
   echo "wireguard: $1 could not be restarted (ubus); run 'ifup $1' to resolve its peer endpoint again"
   return 1
@@ -223,7 +238,9 @@ do_restart() {
 # stop and before the handoff or the restart leaves the record, and the next run of this script (opkg configure, or
 # the package installed again) finishes the work from it. "restart:" before the link: what is owed is the interface
 # set up again (decided; the previous retry's files may be gone); "keep:" before it: a keepalive repair of that link
-# (see ours), the interface set up again only when that fails. The record goes once the work is done or handed on;
+# (see ours), the interface set up again only when that fails; "hand:" before it: the pending peers handed to this
+# handler's retry, for that link (see handoff), owed while this handler's list for it is still there and no retry of
+# its runs (the handover made again then). The record goes once the work is done or handed on;
 # it stays when netifd didn't take the 'down' or the 'up' (the tunnel may be down), for the next run (the package
 # installed again or its next upgrade; opkg configure doesn't run it again). That one leaves an interface set up again
 # since (an ifup: a newer link) alone; an ifdown since can't be told from the missing 'up', and is undone. A restart
@@ -271,7 +288,7 @@ legacy_retry() {
 }
 # ours IF LINK: LINK is a link this handler made (its setup records it, $od/IF.link): IF was set up again under it since
 # the files were replaced, and a previous handler's retry served an older link. Asleep (see asleep, held for the last
-# look), such a retry owes nothing but a keepalive: it would end at its next try, and that setup resolved the names
+# look and the repair), such a retry owes nothing but a keepalive: it would end at its next try, and that setup resolved the names
 # afresh (with a retry of its own for those that failed); a round of tries it ran across that setup ended, but a
 # keepalive it set to 0 there may be off still (setting it again can fail, and that handler goes on): set again (see
 # keeps), or, when that fails, the interface is set up again (NEW: such a retry sent no 'down'). Rows of the older
@@ -306,12 +323,24 @@ stop() {
   while kill -0 "$1" 2>/dev/null && [ "$_kw" -lt 5 ]; do sleep 1; _kw=$((_kw + 1)); done
   return 0
 }
-# hold PID: PID held (SIGSTOP) for the last look before its stop, which lets it go on (TERM, then CONT); let go all the
-# same by a watcher of its own, which an installer cut short (its process group hung up, or the postinst killed)
-# doesn't end: every 10 s until PID or this script has ended, so once more after either (a script stalled for 10 s
-# between the watcher's start and the STOP, then cut, doesn't leave the retry held; the watcher is started first)
+# hold PID: PID held (SIGSTOP) for the last look before its stop, which lets it go on (TERM, then CONT), and for the
+# keepalive repair before it (see ours); let go all the same, within a second of this script's end, by a watcher of
+# its own, which an installer cut short (its process group hung up or killed, or the postinst killed) doesn't end: in
+# a session of its own, as the restart's worker (when that can't be started at all, a subshell, which a hangup
+# doesn't end, but a kill of the whole group does; start-stop-daemon -b answers before its daemon has started).
+# While the installer itself is stopped or blocked, the retry stays held: it serves an older link, and owes nothing
+# meanwhile.
+# Not before that end: a retry let go before its TERM may wake into a 'down' of its own, which the TERM then cuts
+# short of its 'up' (a script stalled meanwhile). The watcher is started first, and ends with PID
 hold() {
-  ( trap '' HUP INT TERM; while sleep 10; kill -CONT "$1" 2>/dev/null && kill -0 $$ 2>/dev/null; do :; done ) </dev/null >/dev/null 2>&1 &
+  if _ht=$(mktemp -d /tmp/wg-postinst.XXXXXX); then
+    # shellcheck disable=SC2016 # expanded by the watcher's shell
+    start-stop-daemon -S -b -m -p "$_ht/pid" -x /bin/sh -- -c '
+      trap "" HUP INT TERM
+      while kill -0 "$1" 2>/dev/null; do kill -0 "$2" 2>/dev/null || { kill -CONT "$1" 2>/dev/null; break; }; sleep 1; done
+      rm -rf "$3"' wg-postinst-hold "$1" $$ "$_ht" || { rm -rf "$_ht"; _ht=""; }
+  fi
+  [ -n "$_ht" ] || { ( trap '' HUP INT TERM; while kill -0 "$1" 2>/dev/null; do kill -0 $$ 2>/dev/null || { kill -CONT "$1" 2>/dev/null; break; }; sleep 1; done ) </dev/null >/dev/null 2>&1 & }
   kill -STOP "$1" 2>/dev/null
 }
 # keptoff IF LINK: a previous retry of IF's older link was stopped asleep on LINK, this handler's (see ours): 0 when
@@ -404,9 +433,13 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
           # earlier run's restart for this link isn't overwritten, and is paid if the repair succeeds)
           pq=0; owes "$i" "$x" && pq=1
           [ "$pq" = 1 ] || owe "$i" "keep:$x" || pq=2
+          # (repaired while it is held, before the stop: held, it sets nothing meanwhile. A run cut short in the repair
+          # leaves the record for the next run; with none (it couldn't be written), the retry, let go by the watcher,
+          # for the next run to find while it still sleeps: at its next try it ends, its link an older one)
+          kr=0; keptoff "$i" "$x" || kr=1
           stop "$pid"
           # (paid, not settled: another previous retry of IF, below, is looked at as this one was)
-          if keptoff "$i" "$x"; then
+          if [ "$kr" = 0 ]; then
             paid "$i"
             echo "wireguard: $i was set up again under this handler since: the previous handler's retry, of an older link, stopped asleep (nothing of its is owed)"
             continue
@@ -429,8 +462,8 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
       stop "$pid" || [ "$pre" = 1 ] || { paid "$i"; continue; }
     elif owed "$i"; then
       pre=1; x=$(cat "$od/$i.legacy-owed")
-      # (an earlier run's restart, or keepalive repair: made below)
-      case "$x" in restart:*|keep:*) continue ;; esac
+      # (an earlier run's restart, keepalive repair, or handover: made, or found done, below)
+      case "$x" in restart:*|keep:*|hand:*) continue ;; esac
     else
       continue
     fi
@@ -464,6 +497,11 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
         echo "wireguard: $i: a peer endpoint the previous handler was retrying is no longer configured as it was"
       elif [ "$r" = 3 ]; then
         echo "wireguard: $i: its lock was held for 30 s (a setup or teardown of it), or can't be opened: set up again instead of the handover"
+      elif [ "$r" = 5 ] && [ "$cx" = "$x" ]; then
+        # (the link was there when this run looked, and the retry stopped not setting it up again: taken down since,
+        # under the handover's lock, which a restart that isn't NEW would undo)
+        echo "wireguard: $i: taken down during the handover"
+        do_restart "$i" "$x" 1 && paid "$i"; continue
       fi
     # nothing pending: with nohostroute 1 nothing is left to do; otherwise it may have just resolved a name and not
     # yet set the interface up again for the endpoint's host route, which is done here
@@ -533,8 +571,9 @@ for s in /proc/[0-9]*; do
       # (recorded before the stop, "keep:" as above; a record that stands for that link already is left as it is)
       pq=0; owes "$i" "$x" && pq=1
       [ "$pq" = 1 ] || owe "$i" "keep:$x" || pq=2
+      kr=0; keptoff "$i" "$x" || kr=1
       stop "$pid"
-      if keptoff "$i" "$x"; then
+      if [ "$kr" = 0 ]; then
         [ "$pq" = 0 ] && paid "$i"
         echo "wireguard: $i was set up again under this handler since: a previous handler's retry of an older link stopped asleep (nothing of its is owed)"; continue
       fi
@@ -625,6 +664,31 @@ if [ -n "$od" ]; then
       # sent a 'down' of its own)
       g=1; case "$busy" in *" $i "*) g="" ;; esac
       do_restart "$i" "$x" "$g" && paid "$i"
+      continue ;;
+    esac
+    # (a handover made by a run cut short before its record went: done when this handler's list is gone (its retry
+    # resolved the names and ended; or a teardown removed it), or the link is gone or replaced since; else made again
+    # from that list, which handoff finds done when a retry of this handler's runs (it has the list), and when that
+    # fails the interface is set up again, NEW: no previous retry is left that could have sent a 'down' of its own
+    # (this handler's retry may have, with nohostroute not 1, and sends its 'up' after it).
+    # The list and the record stay until the restart is made: a restart not made leaves the work to the next run)
+    case "$x" in hand:*)
+      x=${x#hand:}
+      if [ "$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)" != "$x" ] || [ ! -s "$od/$i.pending" ] || [ -L "$od/$i.pending" ]; then
+        echo "wireguard: $i: an earlier run's handover to this handler's retry stands (its peers resolved since, or $i set up again or taken down)"
+        paid "$i"; continue
+      fi
+      handoff "$i" "$od/$i.pending" "$x"; r=$?
+      if [ "$r" = 0 ]; then
+        echo "wireguard: $i: this handler's background retry has, or has resolved, the peer endpoints an earlier run handed over"
+        paid "$i"; continue
+      fi
+      [ "$r" = 4 ] && echo "wireguard: $i: a peer endpoint the previous handler was retrying is no longer configured as it was"
+      [ "$r" = 3 ] && echo "wireguard: $i: its lock was held for 30 s (a setup or teardown of it), or can't be opened: set up again instead of the handover"
+      # (the record stays a handover's: the worker makes it a restart just before its 'down', and a run cut short
+      # before that leaves the handover, NEW, to the next, which finds it done when the link is gone since)
+      echo "wireguard: restarting $i, whose peer endpoint the previous handler was still retrying"
+      do_restart "$i" "$x" 1 && paid "$i"
       continue ;;
     esac
     x=${x#restart:}

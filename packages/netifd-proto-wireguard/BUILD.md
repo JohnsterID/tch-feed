@@ -195,3 +195,26 @@
   the tunnel down, since the setup reads UCI, as every setup of it does; the previous handler's own retry sets the
   interface up again just the same once a name resolves (checked on a DJA0231), and leaving the interface as it is
   drops the work that round 20 restored.
+- `2026.12.15-1` (review round 23): the restart's worker turns a record of its link that doesn't say a restart (a
+  keepalive repair, `keep:LINK`, or a handover, `hand:LINK`) into one just before its `down`, and sends no `down`
+  when that can't be written (its answer then an empty file, which a full tmpfs still takes): the record stays as it
+  was, and the tunnel up, for the next run. Before, a failed write followed by a refused `up` left the tunnel down and
+  the next run dropped the repair's record for want of a link. The hold's watcher lets a held retry go only once the
+  postinst has ended (it looks each second), in a session of its own (start-stop-daemon), so a kill of the installer's
+  whole process group doesn't leave the retry stopped: a CONT before the TERM let a retry woken meanwhile send its own
+  `down`, which the TERM then cut short of its `up`. A previous retry stopped asleep on a link this handler made has its
+  keepalives repaired while it is still held, before the stop: when nothing could be recorded (a full tmpfs), a cut in
+  the repair leaves the retry, let go, for the next run to find while it still sleeps (in part: at its next try it
+  ends, its link an older one, and then nothing is left to say the repair was owed, as before; seen on a DJA0231). The handover records itself (`hand:LINK`) just before this handler's retry starts,
+  and writes that retry's list beside the old one, putting it in place whole: a run cut short after the start no
+  longer hands the same rows over again once that retry has resolved them and ended (which set a working endpoint to
+  a later answer of the name), and one cut short in a handover made again from that list no longer loses its rows.
+  The independent reviews found the list truncated in place, a handover's record not made a restart before the
+  worker's `down`, the answer lost on a full tmpfs, the group kill, and a restart when this handler's retry ended
+  just before the handover was made again (the list gone: done). They also found two ways an operator's `ifdown` was
+  undone, one older than this round: a handover made again from an earlier run's list wrote a restart's record before
+  its restart (now left to the worker, so a run cut short before it leaves the handover, which the next run finds
+  done once the link is gone), and a link gone under the handover's lock counted as a failure, so a restart that
+  wasn't NEW set it up again (now exit 5: when the link was there as this run looked, the restart is NEW). A handover
+  record overwritten by the scan for a previous retry of the same link, which then ends by itself, is left as it is:
+  the run that wrote the record had stopped every such retry.
