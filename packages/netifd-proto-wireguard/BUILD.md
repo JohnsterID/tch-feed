@@ -159,3 +159,21 @@
   on without the previous retry, so its names were no longer tried); one netifd no longer has owes nothing. UCI is read
   only when netifd can't be asked. Kept as it is: an `ifdown` that netifd takes between the restart's own `down` and its
   `up` is undone by that `up`; netifd shows both `down` requests alike (as with `/sbin/ifup`'s own `down` and `up`).
+- `2026.12.15-1` (review round 21): an interface's lock file that can't be opened (something else at
+  `/var/run/wireguard-netifd/IF.lock`, a directory say) now counts as a lock not had: the handover and the keepalive
+  repair set the interface up again instead, as for a lock held 30 s (before, they went on without it). The restart's
+  own wait still goes on without the lock then, as the handler's steps do (round 19). A previous retry found asleep for
+  the stop is held (SIGSTOP) from the last look until its TERM, so a wake just after that look can't start its own
+  `down` (that `down` left the tunnel down after a stop that counted as made asleep); a watcher of its own lets it go
+  on after 10 s, so an installer cut short never leaves it held, and a retry left running gets a CONT. The setup
+  records the link it made (`/var/run/wireguard-netifd/IF.link`, its ifindex; forgotten at its teardown and by the
+  prerm, since the kernel hands an ifindex out again: after 128 a DJA0231 went back to 25). A previous retry of an
+  interface since set up again under this handler serves an older link: held asleep, it is stopped with nothing owed
+  (before, its pending peers were handed to the new link and the tunnel was set up again for nothing); found busy, it
+  may have set a peer of the new link or sent its own `down`, and the interface is set up again; each other previous
+  retry of that interface is looked at the same way (the independent reviews: a busy one was stopped with nothing
+  owed, then a second one found by its command line beside one stopped asleep). A previous retry found
+  by its command line with no link and busy is left to finish (it may be setting the interface up again itself; its
+  `down` can wait longer than the 35 s for it to sleep only when ubusd stalls, since ubus gives up on netifd's answer
+  after 30 s); before, it was stopped before its `up`. When netifd can't be asked for its interfaces, the interface is
+  set up again all the same: UCI can't say what netifd runs (a disabled interface not yet applied was dropped).

@@ -2,10 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Without this handler netifd can't tear a wireguard interface down, so refuse while one exists.
 [ -n "$IPKG_INSTROOT" ] && exit 0
+# The links the handler's setups recorded ($d/IF.link, see wireguard.sh) are forgotten whenever this package goes:
+# a handler before 2026.12.15-1 installed in its place wouldn't remove one, and this kernel hands out an ifindex again
+# (after 128 it went back to 25 on a DJA0231), so a record left behind could later name such a handler's link.
+d=/var/run/wireguard-netifd
+forget() { [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && rm -f "$d"/*.link; }
 # opkg also runs the old package's prerm on an upgrade ("upgrade <new version>"); only a removal is refused.
-[ "$1" = upgrade ] && exit 0
+[ "$1" = upgrade ] && { forget; exit 0; }
 if ip -o link show type wireguard 2>/dev/null | grep -q .; then
   echo "wireguard interfaces exist; bring them down first (ifdown <interface>)" >&2
   exit 1
 fi
+forget
 exit 0

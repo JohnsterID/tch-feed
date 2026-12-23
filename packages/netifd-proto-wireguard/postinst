@@ -73,12 +73,13 @@ rekeep() {
     echo "wireguard: $1: a peer's keepalive, left off by the previous handler's retry, set again" || true
   done
 }
-# locked IF: IF's lock taken, as wireguard_lock takes it (descriptor 7), but never without it: 1 when another held it
-# for 30 s (a setup or teardown of IF stuck that long), where wireguard_lock goes on without it. The caller then sets
-# the interface up again instead: without the lock, a link checked here could be replaced before it is acted on
+# locked IF: IF's lock taken, as wireguard_lock takes it (descriptor 7), but never without it (there being no flock at
+# all aside, as there): 1 when another held it for 30 s (a setup or teardown of IF stuck that long), or its file can't
+# be opened, where wireguard_lock goes on without it. The caller then sets the interface up again instead: without the lock, a link checked here could be
+# replaced before it is acted on
 locked() {
   command -v flock >/dev/null 2>&1 || return 0
-  command exec 7>>"$WG_RUN/$1.lock" || return 0
+  command exec 7>>"$WG_RUN/$1.lock" || return 1
   flock -w 30 7
 }
 # handoff IF PENDING IFINDEX: this handler's retry takes over the pending peers of IF (its setup's own launch, see $H),
@@ -157,7 +158,8 @@ keeps() {
 # 'down' cuts) doesn't leave the tunnel down. LINK is the ifindex of the link the previous retry served (empty: none):
 # a link other than that one is a setup's since (its names resolved afresh, its own retry for the rest), which isn't
 # taken down. The check and the 'down' are made under IF's lock, which this handler's setup holds while it replaces the
-# link (let go before the 'up', whose setup takes it). The 'up' follows a failed 'down' too (one whose answer timed out
+# link (let go before the 'up', whose setup takes it); when it can't be had in 30 s, or its file can't be opened, they
+# go on without it, as the handler's own steps do (a restart is what is owed). The 'up' follows a failed 'down' too (one whose answer timed out
 # may still be carried out) and is tried three times: a tunnel isn't left down for one lost request. Waited for up to
 # 40 s (the lock waits up to 30); 0 restarted, 2 left alone (a newer link), 3 left alone (NEW, and no link), 1 failed or
 # didn't end in time. NEW: decided by this run, where no previous retry can have sent a 'down' of its own: with LINK
@@ -259,12 +261,25 @@ legacy_retry() {
   case "$(tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline")" in *"wireguard.sh wireguard setup $2 "*) return 0 ;; esac
   return 1
 }
+# ours IF LINK: LINK is a link this handler made (its setup records it, $od/IF.link): IF was set up again under it since
+# the files were replaced, and a previous handler's retry served an older link. Asleep (see asleep, held for the last
+# look), such a retry owes nothing: it would end at its next try, and that setup resolved the names afresh (with a
+# retry of its own for those that failed); a round of tries it ran across that setup was done in full, keepalive
+# included (rows of the older configuration set on the new link, with nohostroute 1 and the configuration changed
+# meanwhile, stay as they would with the previous handler alone). Busy, it may have checked its link before the new
+# one came, and be setting a peer of the new link ('wg set' by the interface's name, keepalive 0 first) or have sent
+# its own 'down': the interface is set up again then, not NEW
+ours() {
+  case "$2" in ''|*[!0-9]*) return 1 ;; esac
+  [ -n "$od" ] && [ -f "$od/$1.link" ] && [ ! -L "$od/$1.link" ] && [ "$(cat "$od/$1.link" 2>/dev/null)" = "$2" ]
+}
 # stop PID: TERM, and wait for it to end (its TERM trap ends it once the command it is in returns: a ubus call, which
 # times out after 30 s; a 'wg set' with one lookup of a name), up to 40 s; then it is killed, the commands it runs first:
 # no other retry is started while one of its 'wg set' calls can still set a peer (keepalive 0 first, as it does). 1 when
-# it was gone already
+# it was gone already. (A retry held for a look, below, goes on once it has its TERM: it runs nothing more)
 stop() {
   kill "$1" 2>/dev/null || return 1
+  kill -CONT "$1" 2>/dev/null
   k=0
   while kill -0 "$1" 2>/dev/null && [ "$k" -lt 40 ]; do sleep 1; k=$((k + 1)); done
   kill -0 "$1" 2>/dev/null || return 0
@@ -281,6 +296,27 @@ stop() {
   while kill -0 "$1" 2>/dev/null && [ "$_kw" -lt 5 ]; do sleep 1; _kw=$((_kw + 1)); done
   return 0
 }
+# hold PID: PID held (SIGSTOP) for the last look before its stop, which lets it go on (TERM, then CONT); let go after
+# 10 s all the same by a watcher of its own, which an installer cut short (its process group hung up, or the postinst
+# killed) doesn't end: a retry is never left held (the watcher is started first)
+hold() {
+  ( trap '' HUP INT TERM; sleep 10; kill -CONT "$1" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  kill -STOP "$1" 2>/dev/null
+}
+# asleep PID: 0 once PID sleeps between two tries (that sleep its only child, at two looks: one left over from a wake
+# may be there during its 'up' too), 1 when it didn't within 35 s or has ended
+asleep() {
+  _sk=0; _sa=0
+  while [ "$_sk" -lt 35 ] && kill -0 "$1" 2>/dev/null; do
+    _sc=$(pgrep -P "$1")
+    if [ -n "$_sc" ] && [ "$_sc" = "$(pgrep -P "$1" -f 'sleep [0-9]')" ]; then _sa=$((_sa + 1)); else _sa=0; fi
+    [ "$_sa" -lt 2 ] || return 0
+    sleep 1; _sk=$((_sk + 1))
+  done
+  return 1
+}
+# sleeping PID: one look of asleep's (just before PID is stopped: a wake since the looks above is seen, its sleep gone)
+sleeping() { _sc=$(pgrep -P "$1"); [ -n "$_sc" ] && [ "$_sc" = "$(pgrep -P "$1" -f 'sleep [0-9]')" ]; }
 # others IF PID LINK: IF's previous retries other than PID that only their command line names (as found below) are stopped
 # before anything else is decided for IF: one of them in a 'wg set' could still set a peer after this handler's retry
 # took it, or after the check of host routes. late=1 when one was in the middle of a command (it took 3 s or more to
@@ -334,12 +370,22 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     case "$seen" in *" $i "*) continue ;; esac
     seen="$seen$i "
     f="$d/$i.retry.pid"
-    pid=""; pre=0
+    pid=""; pre=0; sx=""
     [ -f "$f" ] && [ ! -L "$f" ] && read -r pid < "$f"
     if legacy_retry "$pid" "$i"; then
       x=$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)
+      sx=""
+      if ours "$i" "$x"; then
+        if asleep "$pid" && hold "$pid" && sleeping "$pid"; then
+          # (paid, not settled: another previous retry of IF, below, is looked at as this one was)
+          stop "$pid"; paid "$i"
+          echo "wireguard: $i was set up again under this handler since: the previous handler's retry, of an older link, stopped asleep (nothing of its is owed)"
+          continue
+        fi
+        kill -CONT "$pid" 2>/dev/null; sx=1
+      fi
       pre=0; owes "$i" "$x" && pre=1
-      [ "$pre" = 1 ] || owe "$i" "$x" || { unrec "$i"; continue; }
+      [ "$pre" = 1 ] || owe "$i" "$x" || { kill -CONT "$pid" 2>/dev/null; unrec "$i"; continue; }
       # (gone in the meantime: it ended by itself, its work done; unless an earlier run stopped it)
       stop "$pid" || [ "$pre" = 1 ] || { paid "$i"; continue; }
     elif owed "$i"; then
@@ -359,8 +405,10 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
     [ "$pre" = 0 ] && [ -z "$cx" ] && [ -f "$f" ] && [ ! -L "$f" ] && [ "$ost" = 0 ] && g=1
     h=$(uci -q get "network.$i.nohostroute")
     p="$d/$i.pending"
+    if [ -n "$sx" ]; then
+      echo "wireguard: $i was set up again under this handler since, and the previous handler's retry of an older link was busy (it may have set a peer of the new link, or sent its own 'down'): set up again"; g=""
     # (with a link only: one taken down since stays down)
-    if [ "$late" = 1 ] && case "$cx" in ''|*[!0-9]*) false ;; esac; then
+    elif [ "$late" = 1 ] && case "$cx" in ''|*[!0-9]*) false ;; esac; then
       echo "wireguard: $i: another retry of the previous handler's was stopped while setting a peer"
       x=$cx; g=""
     # (its PID file goes alone just before it sets the interface up again; at its normal end, with the pending list)
@@ -376,7 +424,7 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
       elif [ "$r" = 4 ]; then
         echo "wireguard: $i: a peer endpoint the previous handler was retrying is no longer configured as it was"
       elif [ "$r" = 3 ]; then
-        echo "wireguard: $i: its lock was held for 30 s (a setup or teardown of it): set up again instead of the handover"
+        echo "wireguard: $i: its lock was held for 30 s (a setup or teardown of it), or can't be opened: set up again instead of the handover"
       fi
     # nothing pending: with nohostroute 1 nothing is left to do; otherwise it may have just resolved a name and not
     # yet set the interface up again for the endpoint's host route, which is done here
@@ -386,7 +434,7 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
       keeps "$i" "$x"; r=$?
       [ "$r" = 0 ] && { settle "$i" "$x"; continue; }
       if [ "$r" = 3 ]; then
-        echo "wireguard: $i: its lock was held for 30 s (a setup or teardown of it): set up again instead of the keepalive repair"
+        echo "wireguard: $i: its lock was held for 30 s (a setup or teardown of it), or can't be opened: set up again instead of the keepalive repair"
       else
         echo "wireguard: $i: a peer's keepalive, left off by the previous handler's retry, could not be set again"
       fi
@@ -413,29 +461,19 @@ fi
 # by a setup netifd killed has the same command line, and netifd's log pipe). Each is stopped, and its interface set up
 # again, which resolves its names afresh (its pending list is not read), but for:
 # - an interface whose work can't be recorded (unrec), its retries left running where their files are still theirs;
-# - an interface settled above, for the link it still has (an older retry of it that appeared since the stops above);
+# - an interface settled above, for the link it still has (an older retry of it that appeared since the stops above):
+#   stopped, nothing owed; and one set up again under this handler since (see ours), if the retry is asleep;
 # - one without a link: it was taken down (an ifdown), and this doesn't bring it up (a record an earlier run left
-#   still does, below), or this retry is setting it up again itself (its
-#   'down' made, its 'up' to come), which it is left to finish.
-# Apart from those of an interface settled above (stopped at once), each is stopped once it sleeps between two tries
-# (see asleep), or after 35 s. One stopped asleep had nothing of its own under way, a 'down' least of all: its
+#   still does, below), or this retry is setting it up again itself (its 'down' made, its 'up' to come), which it is
+#   left to finish: stopped only once it sleeps between two tries, else left running (as before this package; let go
+#   on if an installer cut short left it held).
+# Apart from those of an interface settled above (stopped at once) and those left to finish, each is stopped once it
+# sleeps between two tries (see asleep), or after 35 s. One stopped asleep had nothing of its own under way, a 'down' least of all: its
 # interface's restart is NEW (see restart), unless a record stands for that link already (an earlier run's, or this
 # run's, whose own NEW stays as it was); one stopped otherwise may have sent its own 'down', and the restart of its
-# interface is not NEW, for the rest of this run (busy), whatever other retries of it are found asleep later.
-# asleep PID: 0 once PID sleeps between two tries (that sleep its only child, at two looks: one left over from a wake
-# may be there during its 'up' too), 1 when it didn't within 35 s or has ended
-asleep() {
-  _sk=0; _sa=0
-  while [ "$_sk" -lt 35 ] && kill -0 "$1" 2>/dev/null; do
-    _sc=$(pgrep -P "$1")
-    if [ -n "$_sc" ] && [ "$_sc" = "$(pgrep -P "$1" -f 'sleep [0-9]')" ]; then _sa=$((_sa + 1)); else _sa=0; fi
-    [ "$_sa" -lt 2 ] || return 0
-    sleep 1; _sk=$((_sk + 1))
-  done
-  return 1
-}
-# sleeping PID: one look of asleep's (just before PID is stopped: a wake since the looks above is seen, its sleep gone)
-sleeping() { _sc=$(pgrep -P "$1"); [ -n "$_sc" ] && [ "$_sc" = "$(pgrep -P "$1" -f 'sleep [0-9]')" ]; }
+# interface is not NEW, for the rest of this run (busy), whatever other retries of it are found asleep later. Asleep
+# means asleep at its TERM: it is held for the last look (see hold), and goes on only once it has its TERM, whose trap
+# ends it before its next command (a wake just after the look reaches no 'down' of its own).
 ifs=" "
 busy=" " # the interfaces with a retry found below that wasn't asleep
 for s in /proc/[0-9]*; do
@@ -449,14 +487,27 @@ for s in /proc/[0-9]*; do
   case "$i" in ''|*[!A-Za-z0-9_.-]*) continue ;; esac
   x=$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)
   case "$done" in *" $i=$x "*) stop "$pid"; continue ;; esac
-  case "$kept" in *" $i "*) continue ;; esac
+  ob=""
+  if ours "$i" "$x"; then
+    if asleep "$pid" && hold "$pid" && sleeping "$pid"; then
+      stop "$pid"; echo "wireguard: $i was set up again under this handler since: a previous handler's retry of an older link stopped asleep (nothing of its is owed)"; continue
+    fi
+    kill -CONT "$pid" 2>/dev/null; kill -0 "$pid" 2>/dev/null || continue
+    ob=1; unfresh "$i"; busy="$busy$i "
+    echo "wireguard: $i was set up again under this handler since, and a previous handler's retry of an older link was busy (it may have set a peer of the new link, or sent its own 'down'): set up again"
+  fi
+  case "$kept" in *" $i "*) kill -CONT "$pid" 2>/dev/null; continue ;; esac
   if [ -z "$x" ]; then
-    asleep "$pid" || { unfresh "$i"; busy="$busy$i "; }
-    stop "$pid"
+    if asleep "$pid"; then
+      stop "$pid"
+    else
+      unfresh "$i"; busy="$busy$i "; kill -CONT "$pid" 2>/dev/null
+      kill -0 "$pid" 2>/dev/null && echo "wireguard: $i has no link, and a previous handler's retry of it is busy (it may be setting $i up again itself): left to finish (its command line keeps the interface's configuration, private key included, until it ends)"
+    fi
     continue
   fi
   # (looked at before anything is recorded: an installer cut short in this wait leaves the retry running, as before)
-  z=0; asleep "$pid" && z=1
+  z=0; [ -n "$ob" ] || { asleep "$pid" && z=1; }
   # (it ended by itself meanwhile, its work done: nothing recorded for it; a record of an earlier run stays)
   kill -0 "$pid" 2>/dev/null || continue
   # recorded first (the restart is made below). When that can't be done, a retry is left running (unrec) only if its
@@ -467,7 +518,7 @@ for s in /proc/[0-9]*; do
   if owes "$i" "$x"; then pre=1
   elif ! owe "$i" "restart:$x"; then
     if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ -f "$d/$i.pending" ] && [ ! -L "$d/$i.pending" ]; then
-      unrec "$i"; continue
+      kill -CONT "$pid" 2>/dev/null; unrec "$i"; continue
     fi
     paid "$i"; o=0
     # (no run directory of our own at all: this handler's setup can't run, and a restart would leave the tunnel down)
@@ -477,8 +528,10 @@ for s in /proc/[0-9]*; do
       continue
     fi
   fi
-  # (looked at once more just before the stop: a wake after that look reaches no 'down' before the TERM trap ends it)
-  sleeping "$pid" || z=0
+  # (looked at once more just before the stop, held meanwhile: it can't wake into a 'down' of its own between that look
+  # and its TERM, which stop sends before it lets it go on)
+  [ "$z" = 1 ] && { hold "$pid" || z=0; }
+  [ "$z" = 1 ] && { sleeping "$pid" || z=0; }
   [ "$z" = 1 ] || { unfresh "$i"; busy="$busy$i "; }
   if ! stop "$pid"; then
     # (gone in the meantime: it ended by itself, its work done; a record of an earlier run stays)
@@ -498,8 +551,8 @@ done
 # The interfaces recorded above, and those an earlier run of this script recorded and was cut short in, or couldn't set
 # up again: each is set up again, which resolves its names afresh. Nothing is owed for an interface netifd doesn't have
 # as a WireGuard one (disabled or no longer configured, and applied); a change to the configuration not applied yet
-# leaves netifd's interface as it was, its work owed. Only when netifd can't be asked is the configuration read
-# instead
+# leaves netifd's interface as it was, its work owed. When netifd can't be asked, the interface is set up again all
+# the same (the configuration can't say what netifd runs): a restart netifd doesn't take leaves the work owed
 if [ -n "$od" ]; then
   for f in "$od"/*.legacy-owed; do
     if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
@@ -508,14 +561,9 @@ if [ -n "$od" ]; then
     x=$(cat "$f"); x=${x#restart:}
     # (asked each time: a reload during the restarts before this one is seen)
     nd=$(ubus call network.interface dump 2>/dev/null) && [ -n "$(echo "$nd" | jsonfilter -e '@.interface' 2>/dev/null)" ] || nd=""
-    if [ -n "$nd" ]; then
-      c=$(echo "$nd" | jsonfilter -e "@.interface[@.interface='$i'].proto" 2>/dev/null)
-    else
-      c=$(uci -q get "network.$i.proto")
-      # (netifd takes nothing but "1" for disabled)
-      [ "$(uci -q get "network.$i.disabled")" = 1 ] && c=""
-    fi
-    if [ "$c" != wireguard ]; then
+    if [ -z "$nd" ]; then
+      echo "wireguard: netifd can't be asked whether $i is still a WireGuard interface: set up again all the same"
+    elif [ "$(echo "$nd" | jsonfilter -e "@.interface[@.interface='$i'].proto" 2>/dev/null)" != wireguard ]; then
       echo "wireguard: $i is disabled or no longer configured: not set up again"
       paid "$i"; continue
     fi

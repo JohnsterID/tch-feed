@@ -31,7 +31,8 @@
 #    included, as an argument of the handler, and a subshell would keep it in /proc/PID/cmdline, which any
 #    local user can read, for as long as a name doesn't resolve;
 #  - the setup and teardown of an interface hold its lock (wireguard_lock), which the package's postinst takes
-#    too when it hands a previous handler's pending peers to this handler's retry.
+#    too when it hands a previous handler's pending peers to this handler's retry; the setup records the link it
+#    made ($WG_RUN/IF.link, its ifindex), which tells the postinst a previous handler's retry serves an older one.
 # The UCI schema is otherwise the upstream one: interface options private_key, listen_port, addresses,
 # mtu, fwmark, ip6prefix, nohostroute, tunlink; wireguard_<interface> peer sections with public_key,
 # preshared_key, allowed_ips, route_allowed_ips, endpoint_host, endpoint_port, persistent_keepalive, disabled.
@@ -110,7 +111,7 @@ wireguard_is_retry() {
 	return 1
 }
 
-# Stops a background endpoint retry of interface $1 (by the PID it recorded) and forgets its peers.
+# Stops a background endpoint retry of interface $1 (by the PID it recorded) and forgets its peers and its link.
 wireguard_stop_retry() {
 	local pidfile="${WG_RUN}/$1.retry.pid" pid
 	if [ -f "${pidfile}" ]; then
@@ -118,7 +119,7 @@ wireguard_stop_retry() {
 		[ -n "${pid}" ] && wireguard_is_retry "${pid}" "$1" && kill "${pid}" 2>/dev/null
 		rm -f "${pidfile}"
 	fi
-	rm -f "${WG_RUN}/$1.pending" "${WG_RUN}/$1.pending.new"
+	rm -f "${WG_RUN}/$1.pending" "${WG_RUN}/$1.pending.new" "${WG_RUN}/$1.link"
 }
 
 # Applies the endpoint names deferred by proto_wireguard_setup_peer, all peers in parallel, one
@@ -380,6 +381,7 @@ proto_wireguard_setup() {
 		proto_setup_failed "${config}"
 		exit 1
 	fi
+	cat "/sys/class/net/${config}/ifindex" > "${WG_RUN}/${config}.link" 2>/dev/null
 
 	if [ "${mtu}" ]; then
 		ip link set mtu "${mtu}" dev "${config}"
