@@ -177,3 +177,21 @@
   `down` can wait longer than the 35 s for it to sleep only when ubusd stalls, since ubus gives up on netifd's answer
   after 30 s); before, it was stopped before its `up`. When netifd can't be asked for its interfaces, the interface is
   set up again all the same: UCI can't say what netifd runs (a disabled interface not yet applied was dropped).
+- `2026.12.15-1` (review round 22): a previous retry of an older link stopped asleep on a link this handler made no
+  longer counts as owing nothing outright: a round of its across that setup can have set a peer of the new link with
+  keepalive 0 and failed to set the keepalive again (that handler goes on after a failed `wg set`), so the keepalives
+  are set again under the interface's lock, or the interface is set up again when that fails. The work is recorded
+  before the stop as a keepalive repair of that link (`keep:LINK` in `IF.legacy-owed`), so an installer cut short in
+  the repair leaves it to the next run, which repairs the same link or, with the link gone or replaced since, does
+  nothing (an ifdown isn't undone). When the repair fails, the record stays a repair until the restart's worker,
+  just before its `down`, makes it a restart (from there on a missing link may be that `down`'s). The three
+  independent reviews found the work lost to a cut, then recorded as a restart, then turned into one too early. The
+  hold's watcher sends its CONT every 10 s until the retry or the postinst has ended, so a postinst
+  stalled for 10 s between starting the watcher and the STOP, then cut, no longer leaves the retry stopped. When
+  netifd can't be asked for its interfaces, a recorded interface that the configuration no longer has as a WireGuard
+  one (its protocol changed, or taken out) is left alone with its record kept, for a run that can ask netifd: it may be
+  another kind of interface under the same name now (before, it was taken down and up; a disabled WireGuard interface
+  not yet applied is still set up again, round 21). Kept: a restart under `enabled 0` committed but not applied takes
+  the tunnel down, since the setup reads UCI, as every setup of it does; the previous handler's own retry sets the
+  interface up again just the same once a name resolves (checked on a DJA0231), and leaving the interface as it is
+  drops the work that round 20 restored.

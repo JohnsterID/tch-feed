@@ -181,10 +181,15 @@ restart() {
     # by the next run)
     made() {
       [ -n "$4" ] && [ -f "$4/$1.legacy-owed" ] && [ ! -L "$4/$1.legacy-owed" ] || return 0
-      o=$(cat "$4/$1.legacy-owed") && [ "${o#restart:}" = "$3" ] && rm -f "$4/$1.legacy-owed"
+      o=$(cat "$4/$1.legacy-owed") && { [ "${o#restart:}" = "$3" ] || [ "$o" = "keep:$3" ]; } && rm -f "$4/$1.legacy-owed"
     }
     if [ -n "$c" ] && [ "$c" != "$3" ]; then made "$@"; echo newer > "$2/rc"; exit 0; fi
     if [ -z "$c" ] && [ -n "$5" ]; then made "$@"; echo gone > "$2/rc"; exit 0; fi
+    # (a keepalive repair owed for this link becomes a restart just before its down: from there on a missing link may
+    # be this down of its own, which the next run must set up again)
+    if [ -n "$4" ] && [ -f "$4/$1.legacy-owed" ] && [ ! -L "$4/$1.legacy-owed" ] && [ "$(cat "$4/$1.legacy-owed")" = "keep:$3" ]; then
+      { printf "restart:%s\n" "$3" > "$4/.$1.legacy-owed.w" && mv -f "$4/.$1.legacy-owed.w" "$4/$1.legacy-owed"; } 2>/dev/null
+    fi
     ubus call network.interface down "{ \"interface\": \"$1\" }"; r=$?
     exec 7>&-
     n=1
@@ -217,7 +222,8 @@ do_restart() {
 # served), in this handler's own run directory (checked as the handler checks it): an installer cut short after the
 # stop and before the handoff or the restart leaves the record, and the next run of this script (opkg configure, or
 # the package installed again) finishes the work from it. "restart:" before the link: what is owed is the interface
-# set up again (decided; the previous retry's files may be gone). The record goes once the work is done or handed on;
+# set up again (decided; the previous retry's files may be gone); "keep:" before it: a keepalive repair of that link
+# (see ours), the interface set up again only when that fails. The record goes once the work is done or handed on;
 # it stays when netifd didn't take the 'down' or the 'up' (the tunnel may be down), for the next run (the package
 # installed again or its next upgrade; opkg configure doesn't run it again). That one leaves an interface set up again
 # since (an ifup: a newer link) alone; an ifdown since can't be told from the missing 'up', and is undone. A restart
@@ -245,6 +251,8 @@ unrec() {
 owed() { [ -n "$od" ] && [ -f "$od/$1.legacy-owed" ] && [ ! -L "$od/$1.legacy-owed" ]; }
 # owes IF LINK: a record of IF's work for this very link stands (one of an older link is void: IF was set up since)
 owes() { owed "$1" && _ox=$(cat "$od/$1.legacy-owed") && [ "${_ox#restart:}" = "$2" ]; }
+# keeping IF LINK: the record stands as a keepalive repair of this very link (an earlier run's, cut short in it)
+keeping() { owed "$1" && [ "$(cat "$od/$1.legacy-owed")" = "keep:$2" ]; }
 paid() { [ -z "$od" ] || [ -d "$od/$1.legacy-owed" ] || rm -f "$od/$1.legacy-owed"; }
 # settle IF LINK: IF's previous retry's work is handed on, or was none, for LINK (without a link, IF's other previous
 # retries are treated as any other's below)
@@ -263,10 +271,12 @@ legacy_retry() {
 }
 # ours IF LINK: LINK is a link this handler made (its setup records it, $od/IF.link): IF was set up again under it since
 # the files were replaced, and a previous handler's retry served an older link. Asleep (see asleep, held for the last
-# look), such a retry owes nothing: it would end at its next try, and that setup resolved the names afresh (with a
-# retry of its own for those that failed); a round of tries it ran across that setup was done in full, keepalive
-# included (rows of the older configuration set on the new link, with nohostroute 1 and the configuration changed
-# meanwhile, stay as they would with the previous handler alone). Busy, it may have checked its link before the new
+# look), such a retry owes nothing but a keepalive: it would end at its next try, and that setup resolved the names
+# afresh (with a retry of its own for those that failed); a round of tries it ran across that setup ended, but a
+# keepalive it set to 0 there may be off still (setting it again can fail, and that handler goes on): set again (see
+# keeps), or, when that fails, the interface is set up again (NEW: such a retry sent no 'down'). Rows of the older
+# configuration set on the new link, with nohostroute 1 and the configuration changed meanwhile, stay as they would
+# with the previous handler alone. Busy, it may have checked its link before the new
 # one came, and be setting a peer of the new link ('wg set' by the interface's name, keepalive 0 first) or have sent
 # its own 'down': the interface is set up again then, not NEW
 ours() {
@@ -296,12 +306,25 @@ stop() {
   while kill -0 "$1" 2>/dev/null && [ "$_kw" -lt 5 ]; do sleep 1; _kw=$((_kw + 1)); done
   return 0
 }
-# hold PID: PID held (SIGSTOP) for the last look before its stop, which lets it go on (TERM, then CONT); let go after
-# 10 s all the same by a watcher of its own, which an installer cut short (its process group hung up, or the postinst
-# killed) doesn't end: a retry is never left held (the watcher is started first)
+# hold PID: PID held (SIGSTOP) for the last look before its stop, which lets it go on (TERM, then CONT); let go all the
+# same by a watcher of its own, which an installer cut short (its process group hung up, or the postinst killed)
+# doesn't end: every 10 s until PID or this script has ended, so once more after either (a script stalled for 10 s
+# between the watcher's start and the STOP, then cut, doesn't leave the retry held; the watcher is started first)
 hold() {
-  ( trap '' HUP INT TERM; sleep 10; kill -CONT "$1" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+  ( trap '' HUP INT TERM; while sleep 10; kill -CONT "$1" 2>/dev/null && kill -0 $$ 2>/dev/null; do :; done ) </dev/null >/dev/null 2>&1 &
   kill -STOP "$1" 2>/dev/null
+}
+# keptoff IF LINK: a previous retry of IF's older link was stopped asleep on LINK, this handler's (see ours): 0 when
+# nothing of its is owed (no keepalive it left off there, or one set again: keeps); else 1, reported, and the interface
+# is to be set up again
+keptoff() {
+  keeps "$1" "$2"
+  case $? in
+    0) return 0 ;;
+    3) echo "wireguard: $1: its lock was held for 30 s (a setup or teardown of it), or can't be opened: set up again instead of the keepalive repair" ;;
+    *) echo "wireguard: $1: a peer's keepalive, left off by the previous handler's retry, could not be set again" ;;
+  esac
+  return 1
 }
 # asleep PID: 0 once PID sleeps between two tries (that sleep its only child, at two looks: one left over from a wake
 # may be there during its 'up' too), 1 when it didn't within 35 s or has ended
@@ -377,21 +400,37 @@ if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ]; then
       sx=""
       if ours "$i" "$x"; then
         if asleep "$pid" && hold "$pid" && sleeping "$pid"; then
+          # (recorded before the stop, as below: the repair is owed, "keep:", for a run cut short in it; a record of an
+          # earlier run's restart for this link isn't overwritten, and is paid if the repair succeeds)
+          pq=0; owes "$i" "$x" && pq=1
+          [ "$pq" = 1 ] || owe "$i" "keep:$x" || pq=2
+          stop "$pid"
           # (paid, not settled: another previous retry of IF, below, is looked at as this one was)
-          stop "$pid"; paid "$i"
-          echo "wireguard: $i was set up again under this handler since: the previous handler's retry, of an older link, stopped asleep (nothing of its is owed)"
+          if keptoff "$i" "$x"; then
+            paid "$i"
+            echo "wireguard: $i was set up again under this handler since: the previous handler's retry, of an older link, stopped asleep (nothing of its is owed)"
+            continue
+          fi
+          # (made below, its repair tried once more; NEW, as it sent no 'down': its record a keepalive repair still,
+          # which only the restart's worker makes a restart, just before its 'down')
+          [ "$pq" = 1 ] && continue
+          [ "$pq" = 0 ] && { fresh="$fresh$i=$x "; continue; }
+          echo "wireguard: restarting $i, whose peer's keepalive the previous handler's retry had left off"
+          do_restart "$i" "$x" 1 && paid "$i"
           continue
         fi
         kill -CONT "$pid" 2>/dev/null; sx=1
       fi
-      pre=0; owes "$i" "$x" && pre=1
+      # (a repair an earlier run owed for this link stands too: replaced by what is decided below, not dropped if this
+      # retry ends by itself meanwhile)
+      pre=0; owes "$i" "$x" && pre=1; keeping "$i" "$x" && pre=1
       [ "$pre" = 1 ] || owe "$i" "$x" || { kill -CONT "$pid" 2>/dev/null; unrec "$i"; continue; }
       # (gone in the meantime: it ended by itself, its work done; unless an earlier run stopped it)
       stop "$pid" || [ "$pre" = 1 ] || { paid "$i"; continue; }
     elif owed "$i"; then
       pre=1; x=$(cat "$od/$i.legacy-owed")
-      # (an earlier run's restart: made below)
-      case "$x" in restart:*) continue ;; esac
+      # (an earlier run's restart, or keepalive repair: made below)
+      case "$x" in restart:*|keep:*) continue ;; esac
     else
       continue
     fi
@@ -462,7 +501,8 @@ fi
 # again, which resolves its names afresh (its pending list is not read), but for:
 # - an interface whose work can't be recorded (unrec), its retries left running where their files are still theirs;
 # - an interface settled above, for the link it still has (an older retry of it that appeared since the stops above):
-#   stopped, nothing owed; and one set up again under this handler since (see ours), if the retry is asleep;
+#   stopped, nothing owed; and one set up again under this handler since (see ours), if the retry is asleep (but a
+#   keepalive it left off, set again or, when that fails, the interface set up again);
 # - one without a link: it was taken down (an ifdown), and this doesn't bring it up (a record an earlier run left
 #   still does, below), or this retry is setting it up again itself (its 'down' made, its 'up' to come), which it is
 #   left to finish: stopped only once it sleeps between two tries, else left running (as before this package; let go
@@ -490,7 +530,19 @@ for s in /proc/[0-9]*; do
   ob=""
   if ours "$i" "$x"; then
     if asleep "$pid" && hold "$pid" && sleeping "$pid"; then
-      stop "$pid"; echo "wireguard: $i was set up again under this handler since: a previous handler's retry of an older link stopped asleep (nothing of its is owed)"; continue
+      # (recorded before the stop, "keep:" as above; a record that stands for that link already is left as it is)
+      pq=0; owes "$i" "$x" && pq=1
+      [ "$pq" = 1 ] || owe "$i" "keep:$x" || pq=2
+      stop "$pid"
+      if keptoff "$i" "$x"; then
+        [ "$pq" = 0 ] && paid "$i"
+        echo "wireguard: $i was set up again under this handler since: a previous handler's retry of an older link stopped asleep (nothing of its is owed)"; continue
+      fi
+      # (as one stopped asleep below: NEW unless a record stood for that link already, or a retry of it was busy)
+      [ "$pq" = 1 ] && continue
+      case "$busy" in *" $i "*) ;; *) unfresh "$i"; fresh="$fresh$i=$x " ;; esac
+      [ "$pq" = 2 ] && case "$ifs" in *" $i="*) ;; *) ifs="$ifs$i=$x " ;; esac
+      continue
     fi
     kill -CONT "$pid" 2>/dev/null; kill -0 "$pid" 2>/dev/null || continue
     ob=1; unfresh "$i"; busy="$busy$i "
@@ -552,17 +604,38 @@ done
 # up again: each is set up again, which resolves its names afresh. Nothing is owed for an interface netifd doesn't have
 # as a WireGuard one (disabled or no longer configured, and applied); a change to the configuration not applied yet
 # leaves netifd's interface as it was, its work owed. When netifd can't be asked, the interface is set up again all
-# the same (the configuration can't say what netifd runs): a restart netifd doesn't take leaves the work owed
+# the same if the configuration has it as a WireGuard interface (it can't say what netifd runs: a disable not applied
+# yet leaves the work owed); one it no longer has as such (its protocol changed, or taken out) may be another kind of
+# interface under the same name now, which isn't taken down: it is left alone, its work still recorded, for a run that
+# can ask netifd. A restart netifd doesn't take leaves the work owed
 if [ -n "$od" ]; then
   for f in "$od"/*.legacy-owed; do
     if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
     i=${f##*/}; i=${i%.legacy-owed}
     case "$i" in ''|*[!A-Za-z0-9_.-]*) rm -f "$f"; continue ;; esac
-    x=$(cat "$f"); x=${x#restart:}
+    x=$(cat "$f")
+    # (a keepalive repair owed, by a run cut short in it: for that link only, which a previous retry stopped asleep
+    # had sent no 'down' of: one gone or replaced since took its keepalives with it, and an ifdown isn't undone)
+    case "$x" in keep:*)
+      x=${x#keep:}
+      [ "$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)" = "$x" ] || { paid "$i"; continue; }
+      if keptoff "$i" "$x"; then paid "$i"; continue; fi
+      echo "wireguard: restarting $i, whose peer's keepalive the previous handler's retry had left off"
+      # (NEW: the retry was stopped asleep; but not after a busy retry of IF found by its command line, which may have
+      # sent a 'down' of its own)
+      g=1; case "$busy" in *" $i "*) g="" ;; esac
+      do_restart "$i" "$x" "$g" && paid "$i"
+      continue ;;
+    esac
+    x=${x#restart:}
     # (asked each time: a reload during the restarts before this one is seen)
     nd=$(ubus call network.interface dump 2>/dev/null) && [ -n "$(echo "$nd" | jsonfilter -e '@.interface' 2>/dev/null)" ] || nd=""
     if [ -z "$nd" ]; then
-      echo "wireguard: netifd can't be asked whether $i is still a WireGuard interface: set up again all the same"
+      if [ "$(uci -q get "network.$i.proto")" != wireguard ]; then
+        echo "wireguard: netifd can't be asked whether $i is still a WireGuard interface, and its configuration no longer has it as one: left alone, its work still recorded for the next run of this script ('ifup $i' if it is one)"
+        continue
+      fi
+      echo "wireguard: netifd can't be asked whether $i is still a WireGuard interface: set up again all the same (its configuration has it as one)"
     elif [ "$(echo "$nd" | jsonfilter -e "@.interface[@.interface='$i'].proto" 2>/dev/null)" != wireguard ]; then
       echo "wireguard: $i is disabled or no longer configured: not set up again"
       paid "$i"; continue
