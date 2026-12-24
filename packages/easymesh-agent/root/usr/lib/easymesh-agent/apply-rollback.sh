@@ -37,7 +37,9 @@
 # changes one of its packages is refused (refused_guarded) until that boot has
 # restored them, or until `retire` gives the guard up (the transaction is then
 # rollback_failed). A rollback whose files verified but whose guard can't be
-# removed is rollback_retrying too.
+# removed is rollback_retrying too. So is a guard that can still restore when
+# the transaction's record in tmpfs is gone (a boot whose hook couldn't write
+# it there): `status` says so from the guard itself, and `retire` settles it.
 #
 # It never touches flash banks, /proc/banktable, mtd, passwords or keys: batch
 # lines that name a password/key-like option are refused, and reload lines are
@@ -1246,6 +1248,20 @@ open_id() {
 }
 
 cmd_status() {
+	# no record in tmpfs (a reboot whose boot hook couldn't write the state there), and a guard that still holds its
+	# backups: it owns a restore (the hook keeps it, and itself, for the next boot), so the transaction isn't settled,
+	# whatever the files are now
+	if valid_id "${1:-}" && [ ! -d "$ROOT/$1" ] && { [ -f "$GUARD_DIR/$1/pkgs" ] || [ -f "$GUARD_DIR/$1.tmp/pkgs" ]; }; then
+		say "id=$1"
+		say "state=rollback_retrying"
+		say "boot_guard=armed"
+		if [ -f "$HOOK" ]; then
+			say "note=its record in $ROOT is gone (the router has booted since), but its boot guard can still restore it: the next boot restores the files from before it, unless 'apply-rollback.sh retire $1' gives the guard up first ($GUARD_DIR/$1)"
+		else
+			say "note=its record in $ROOT is gone (the router has booted since), and its boot guard can still restore it, but no boot hook is left to: 'apply-rollback.sh retire $1' gives the guard up ($GUARD_DIR/$1)"
+		fi
+		exit 0
+	fi
 	# after a reboot (tmpfs gone), a transaction whose boot-guard restore failed is known from its lasting record: its
 	# guard directory without pkgs (a guard is only ever renamed into place with them)
 	if valid_id "${1:-}" && [ ! -d "$ROOT/$1" ] && [ -d "$GUARD_DIR/$1" ] && [ ! -f "$GUARD_DIR/$1/pkgs" ]; then
@@ -1476,6 +1492,9 @@ cmd_retire() {
 	_rs=$(get_state "$ROOT/$ID")
 	_gr=0
 	{ [ -f "$GUARD_DIR/$ID/pkgs" ] || [ -f "$GUARD_DIR/$ID.tmp/pkgs" ]; } && _gr=1
+	# no record in tmpfs (a reboot whose hook couldn't write the state there): a guard that can still restore is
+	# rollback_retrying, as status says, and restored when the hook's record in its directory says so
+	[ -z "$DIR" ] && [ "$_gr" = 1 ] && _rs=rollback_retrying
 	if [ "$_gr" = 0 ] && [ "$_rs" != rollback_retrying ]; then
 		say "retired=$ID"
 		[ -n "$DIR" ] && say "state=$_rs"
@@ -1485,7 +1504,13 @@ cmd_retire() {
 	[ "$(cat "$ROOT/lock/id" 2>/dev/null)" != "$ID" ] || die 3 "$ID holds apply-rollback's lock: it runs (or abort/unlock it first)"
 	# read again past the lock check: a rollback that ended meanwhile (its guard kept) is rollback_retrying only now
 	_rs=$(get_state "$ROOT/$ID")
-	if [ "$_rs" = rollback_retrying ] && [ ! -f "$DIR/restored" ]; then
+	[ -z "$DIR" ] && [ "$_gr" = 1 ] && _rs=rollback_retrying
+	_rd=0
+	if [ -n "$DIR" ]; then [ -f "$DIR/restored" ] && _rd=1
+	elif [ "$(cat "$GUARD_DIR/$ID/failed" 2>/dev/null)" = restored ] || [ "$(cat "$GUARD_DIR/$ID.tmp/failed" 2>/dev/null)" = restored ]; then
+		_rd=1
+	fi
+	if [ "$_rs" = rollback_retrying ] && [ "$_rd" = 0 ]; then
 		# the record first: a guard without its pkgs restores nothing (as the boot hook leaves one), then its backups go
 		for _gd in "$GUARD_DIR/$ID" "$GUARD_DIR/$ID.tmp"; do
 			[ -d "$_gd" ] || continue
@@ -1505,11 +1530,39 @@ cmd_retire() {
 		[ "$(cat "$GUARD_DIR/$ID/failed" 2>/dev/null)" = retired ] ||
 			die 5 "the boot guard of $ID is given up, but its record ($GUARD_DIR/$ID/failed) could not be written (run retire again)"
 		sync
-		set_state rollback_failed || die 5 "the boot guard of $ID is given up, but rollback_failed could not be recorded (run retire again)"
+		# (with no record in tmpfs, the guard's record alone says so: status reads it as rollback_failed)
+		if [ -n "$DIR" ]; then
+			set_state rollback_failed || die 5 "the boot guard of $ID is given up, but rollback_failed could not be recorded (run retire again)"
+		fi
 		log "retire: the boot guard was given up by hand; the restore was never verified: rollback_failed (the files" \
 			"stay as they are)"
 		say "retired=$ID"
 		say "state=rollback_failed"
+		exit 0
+	fi
+	# no record in tmpfs, and the boot hook's record says it restored the files: that record stays (the guard's directory
+	# without pkgs or backups, failed = restored), so status still says rolled_back_at_boot (a later run of the hook
+	# removes it); without it, nothing would tell the restore from a change kept
+	if [ -z "$DIR" ] && [ "$_rd" = 1 ]; then
+		# (the record goes under $ID first, while pkgs still marks the guard: a rename that fails leaves it as it was,
+		# for retire to try again)
+		if [ -d "$GUARD_DIR/$ID.tmp" ] && [ ! -d "$GUARD_DIR/$ID" ]; then
+			mv "$GUARD_DIR/$ID.tmp" "$GUARD_DIR/$ID" 2>/dev/null ||
+				die 5 "the boot guard of $ID could not be moved to $GUARD_DIR/$ID (run retire again)"
+		fi
+		for _gd in "$GUARD_DIR/$ID" "$GUARD_DIR/$ID.tmp"; do
+			[ -d "$_gd" ] || continue
+			rm -f "${_gd:?}/pkgs"
+			[ ! -e "$_gd/pkgs" ] || die 5 "the boot guard of $ID could not be removed"
+			rm -f "${_gd:?}"/*.raw
+		done
+		[ -d "$GUARD_DIR/$ID.tmp" ] && rm -rf "${GUARD_DIR:?}/${ID:?}.tmp"
+		[ "$(cat "$GUARD_DIR/$ID/failed" 2>/dev/null)" = restored ] || { printf 'restored\n' >"$GUARD_DIR/$ID/failed"; } 2>/dev/null
+		[ "$(cat "$GUARD_DIR/$ID/failed" 2>/dev/null)" = restored ] ||
+			die 5 "the boot guard of $ID is given up, but its record ($GUARD_DIR/$ID/failed) could not be written (run retire again)"
+		sync
+		say "retired=$ID"
+		say "state=rolled_back_at_boot"
 		exit 0
 	fi
 	# out of the hook's sight first (a rename), as remove_guard

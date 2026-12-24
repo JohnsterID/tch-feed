@@ -215,24 +215,46 @@ end
 -- into the interface lists TS restores (except the one it was moved to). An option TS never changed is not
 -- asserted, and a released option is not planned again (15 Nov 2026: the teardown used to empty the ifname the user
 -- had moved the SSID back into).
+-- An option may hold more than one value of TS's: those a change whose rollback failed (rollback_failed) left in place
+-- are TS's too (<statedir>/foreign.rbfail, kept until TS ends), so the teardown, or a later plan, puts them back. One
+-- that only such a change held may also be at its pre-TS value (its files restored after all, or a later change put it
+-- back): that is TS's too. A line that isn't PKG.SEC.OPT<TAB>VALUE (a write cut short) is skipped.
 local held, held_out, released_ssid, released = {}, {}, {}, {}
+local rbonly = {}
+local function read_held(fn, rb)
+  local f = io.open(fn)
+  if not f then return end
+  for l in f:lines() do
+    local k, v = l:match("^([^\t]+)\t(.*)$")
+    if k and k:match("^[^.]+%.[^.]+%.[^.]+$") then
+      if not held[k] then held[k] = {}; if rb then rbonly[k] = true end
+      elseif not rb then rbonly[k] = nil end
+      held[k][v] = true
+    end
+  end
+  f:close()
+end
+local function joined(v) return table.concat(words(v), " ") end
 do
   -- TS_PLAN_FOREIGN: another record of them (ts.sh's recovery passes the admitted transaction's; unset or empty: this one)
   local fp = os.getenv("TS_PLAN_FOREIGN")
-  local f = io.open((fp and fp ~= "") and fp or (sdir .. "/foreign"))
-  if f then
-    for l in f:lines() do local k, v = l:match("^([^\t]+)\t(.*)$"); if k then held[k] = v end end
-    f:close()
+  read_held((fp and fp ~= "") and fp or (sdir .. "/foreign"), false)
+  read_held(sdir .. "/foreign.rbfail", true)
+  for k in pairs(rbonly) do
+    local p_, s_, o_ = k:match("^([^.]+)%.([^.]+)%.([^.]+)$")
+    held[k][joined(pre:get(p_, s_, o_))] = true
   end
 end
-local function joined(v) return table.concat(words(v), " ") end
-for path, v in pairs(held) do
+for path, vs in pairs(held) do
   local p_, s_, o_ = path:match("^([^.]+)%.([^.]+)%.([^.]+)$")
   local cur = joined(sys:get(p_, s_, o_))
-  if cur ~= v then
+  if not vs[cur] then
     if active then
-      refuse(path .. " was changed outside TS since the last apply (now '" .. cur .. "', TS set '" .. v ..
-        "'); put it back, or tear TS down first")
+      local tv = {}
+      for v in pairs(vs) do tv[#tv + 1] = v end
+      table.sort(tv)
+      refuse(path .. " was changed outside TS since the last apply (now '" .. cur .. "', TS set '" ..
+        table.concat(tv, "' or '") .. "'); put it back, or tear TS down first")
     end
     held[path] = nil
     released[path] = true

@@ -67,7 +67,13 @@ backup, staging, guard or arm), also on a signal; a signal while it restores let
 still restore after a failed restore (its `pkgs` couldn't be removed at boot, or a runtime restore whose files didn't
 verify) is `rollback_retrying`, not settled: ts.sh keeps the change pending, a later change of the same packages is
 refused (`refused_guarded`) until a boot has restored them, `forget` keeps it (exit 3), and `retire ID` gives up such a
-guard (or one a power cut left without its transaction) for an operator who keeps the files as they are. A worker or
+guard (or one a power cut left without its transaction) for an operator who keeps the files as they are. A guard
+that can still restore is `rollback_retrying` also when the transaction's record in tmpfs is gone (a boot whose
+hook couldn't make its directory there): `status` says so from the guard itself, so ts.sh keeps both layouts'
+rules rather than take the files for a confirmed layout, and `retire` settles it as above (one the hook restored
+keeps the hook's record, `failed` = `restored`, so `status` says `rolled_back_at_boot` until the next boot's hook
+removes it; one that never restored, also a guard a cut installation left, keeps its directory without `pkgs` as
+the record that it was given up, `rollback_failed`, until `forget`). A worker or
 abort that can't record itself as the lock's owner leaves no lock and changes nothing; a lock left by a transaction
 abort gave up is taken as stale by the next start. ts.sh lists a boot guard's record before it drops the transaction
 and removes it after, from a list (`ts.forget`) that outlives a teardown; `cleanup` doesn't wait for a running apply
@@ -75,7 +81,14 @@ and removes it after, from a list (`ts.forget`) that outlives a teardown; `clean
 `rollback_failed` layout's until `recovered` or a teardown. `retire` checks the record it leaves (`failed` =
 `retired`) and fails, to be run again, when it can't write it. The USB copy of a
 transaction's state follows the local state, never ahead of it.
-`lost_live` and `rollback_failed` put both layouts' rules in at once, and keep their record when they can't.
+`lost_live` and `rollback_failed` put both layouts' rules in at once, and keep their record when they can't. They also
+keep the stock options the failed change's plan holds (`foreign.rbfail`, written whole, synced and renamed into place,
+past `recovered`, until a plan's own files replace the failed change's: a confirm with no boot guard left, or an
+`unchanged` plan with nothing armed; a finish or a new snapshot drops it too): where it left them, their values are
+TS's too, so a teardown puts them back (it used to leave an interface's `ifname` list as the failed change had made
+it). An option only the failed change held is TS's at its pre-TS value as well (its files restored after all, or a
+later change put it back), so later plans aren't refused for it; a cut line of the record is skipped. A transaction an
+older version admitted (no `armed.want`) has no such record.
 `ts.sh links` re-syncs the rules under the apply lock when they are due (with a change on its way, the apply syncs
 them). The lock files stay in `/var/lock`, also when the package is removed. A teardown
 holds the apply lock until its rules are removed. Writers of the wanted layout take turns under

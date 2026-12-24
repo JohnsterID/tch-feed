@@ -1020,6 +1020,8 @@ network.ts_20.force_link='1'"""
               'if [ -f /tmp/w/mv-fail-boot ] && [ "$2" = /etc/config/network ]; then case "$1" in */.network.ar-boot) exit 1 ;; esac; fi\n'
               # every restore of the boot guard fails (/tmp/w/mv-fail-boot-all: a full or read-only overlay)
               'if [ -f /tmp/w/mv-fail-boot-all ]; then case "$1" in /etc/config/.*.ar-boot) exit 1 ;; esac; fi\n'
+              # round 28: only the boot guard's restore of wireless fails (network is restored first)
+              'if [ -f /tmp/w/mv-fail-boot-wl ] && [ "$2" = /etc/config/wireless ]; then case "$1" in */.wireless.ar-boot) exit 1 ;; esac; fi\n'
               # a power cut just after a confirm saved the layout (/tmp/w/mv-cut): ts.sh is killed there
               'if [ -f /tmp/w/mv-cut ] && [ "$2" = /etc/easymesh-agent/ts/applied ]; then rm -f /tmp/w/mv-cut; /bin/mv "$@"; '
               'kill -9 $PPID; exit 1; fi\n'
@@ -1064,7 +1066,7 @@ network.ts_20.force_link='1'"""
                   "revert-stalled", "revert-go", "rm-fail-pkgs", "rm-fail-forget", "a1.out", "a2.out", "b.out",
                   "uci-import-fail", "cut-timer-stall-keep", "lock-id-dir", "mv-fail-restore", "rm-stall-lock", "rm-lock-stalled",
                   "rm-lock-go", "rm-stall-hook", "hook-stalled", "hook-go", "rm-fail-guard", "mv-fail-guard", "aa1x.out",
-                  "aa1y.out", "aa3.out", "rm-partial-guard", "mv-fail-guard-id", "rm-busy-guard"):
+                  "aa1y.out", "aa3.out", "rm-partial-guard", "mv-fail-guard-id", "rm-busy-guard", "mkdir-fail-boot", "mv-fail-boot-wl"):
             if os.path.exists(w(n)):
                 os.remove(w(n))
         for n, t in SHIMS.items():
@@ -1462,7 +1464,10 @@ network.ts_20.force_link='1'"""
                    "if [ -f /tmp/w/mv-fail-restore ]; then case \"$1\" in /etc/config/.*.ar-restore) exit 1 ;; esac; fi\n"
                    "exec /bin/busybox mv \"$@\"\n"),
         # round 8: the timer stalls just before it takes its claim (its worker killed), until /tmp/w/claim-go
-        "bin/mkdir": ("#!/bin/sh\nif [ -f /tmp/w/lock-id-dir ] && [ \"$1\" = /tmp/apply-rollback/lock ]; then /bin/busybox mkdir \"$1\" || exit 1; "
+        "bin/mkdir": ("#!/bin/sh\n"
+                      # round 28: the boot hook can't make a transaction's directory in tmpfs (mkdir-fail-boot)
+                      "if [ -f /tmp/w/mkdir-fail-boot ] && [ \"$1\" = -p ]; then case \"$2\" in /tmp/apply-rollback/ts-*) exit 1 ;; esac; fi\n"
+                      "if [ -f /tmp/w/lock-id-dir ] && [ \"$1\" = /tmp/apply-rollback/lock ]; then /bin/busybox mkdir \"$1\" || exit 1; "
                       "/bin/busybox mkdir \"$1/id\"; exit 0; fi\n"
                       "if [ -f /tmp/w/claim-stall ]; then case \"$1 $(tr '\\0' ' ' </proc/$PPID/cmdline 2>/dev/null)\" in */timer.claim*' _timer '*)\n"
                       "rm -f /tmp/w/claim-stall; d=${1%/timer.claim}; kill -9 $(cat $d/worker.pid) 2>/dev/null; touch /tmp/w/claim-stalled; "
@@ -2094,13 +2099,20 @@ network.ts_20.force_link='1'"""
                "echo z7msg=$(grep -o 'can still restore \\[[^]]*\\]' /tmp/apply-rollback/ts-z7a/log | head -n 1); "
                "mkdir /tmp/apply-rollback/lock && echo ts-orphan > /tmp/apply-rollback/lock/id; " + REAL_AR + " retire ts-orphan "
                ">/dev/null 2>&1; echo rr1=$? g1=$(ls $d/pkgs 2>/dev/null | wc -l); rm -rf /tmp/apply-rollback/lock; "
-               + REAL_AR + " retire ts-orphan; echo rr2=$? g2=$(ls -d $d 2>/dev/null | wc -l); " + BSTART.format(id="ts-z7b", g=0)
+               + REAL_AR + " retire ts-orphan; echo rr2=$? g2=$(ls -d $d 2>/dev/null | wc -l) p2=$(ls $d/pkgs 2>/dev/null | wc -l) "
+               "f2=$(cat $d/failed 2>/dev/null); " + REAL_AR + " status ts-orphan | sed -n 's/^state=/st2=/p'; "
+               + BSTART.format(id="ts-z7b", g=0)
                + "arw ts-z7b 'reloaded refused_guarded failed_batch'; " + REAL_AR + " rollback-now ts-z7b >/dev/null 2>&1; "
-               "arw ts-z7b 'rolled_back rollback_failed refused_guarded failed_batch'; rm -rf $d /tmp/apply-rollback/lock", timeout=400)
+               "arw ts-z7b 'rolled_back rollback_failed refused_guarded failed_batch'; "
+               + REAL_AR + " forget ts-orphan >/dev/null; echo g3=$(ls -d $d 2>/dev/null | wc -l); rm -rf $d /tmp/apply-rollback/lock",
+               timeout=400)
+    # (round 28: with no record in tmpfs, retire leaves the guard's directory without pkgs as the record that it was
+    # given up, rollback_failed, as for a transaction whose record is there, until 'forget')
     rep.check("apply-rollback: a boot guard left without its transaction refuses changes of its packages until 'retire' "
-              "(refused while that transaction holds the lock)",
+              "(refused while that transaction holds the lock); retire leaves its record (rollback_failed) until 'forget'",
               "ts-z7a=refused_guarded" in o and "z7msg=can still restore [network wireless]" in o and "rr1=3 g1=1" in o
-              and "retired=ts-orphan" in o and "rr2=0 g2=0" in o
+              and "retired=ts-orphan" in o and "rr2=0 g2=1 p2=0 f2=retired" in o and "st2=rollback_failed" in o
+              and "g3=0" in o
               and "ts-z7b=reloaded" in o, rd("log")[-600:] + "\n" + o)
     # Z8 (independent review): a TERM while the timer restores doesn't cut the restore short (the state would stay
     # rolling_back with the lock held)
@@ -2167,8 +2179,9 @@ network.ts_20.force_link='1'"""
                "hook=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l) orphan=$(ls -d $d 2>/dev/null | wc -l); "
                "[ \"$(ars ts-aa3)\" = reloaded ] && { " + REAL_AR + " rollback-now ts-aa3 >/dev/null; arw ts-aa3 'rolled_back rollback_failed'; }; "
                "rm -rf $d /etc/apply-rollback/ts-aa3 /etc/uci-defaults/99-apply-rollback /tmp/apply-rollback/lock", timeout=400)
+    # (round 28: the orphan's directory stays without pkgs, as the record that it was given up: see Z7)
     rep.check("apply-rollback retire: a guard installed while retire runs keeps the boot hook",
-              "ts-aa3=reloaded" in o and "rrc=0" in o and "guard=1 hook=1 orphan=0" in o, rd("log")[-600:] + "\n" + o)
+              "ts-aa3=reloaded" in o and "rrc=0" in o and "guard=1 hook=1 orphan=1" in o, rd("log")[-600:] + "\n" + o)
     # AA3b (independent review): retire alone leaves the hook (it takes no lock); preflight doesn't count a hook without a
     # guard (a gate that checks preflight refuses a present one), and the boot runs it to no effect and removes it
     fresh3()
@@ -2639,6 +2652,204 @@ network.ts_20.force_link='1'"""
               and re.search(r"^last3=failed .*\(tried again in 30 s\)$", o, re.M) and "held1=1" in o and "held2=2" in o
               and "gone1=1" in o and "early=0 tries4=1/" in o and "last5=confirmed" in o and WL0("ad2"),
               rd("log")[-1500:] + "\nad2 %s\n" % eb("ad2") + o)
+    # --- review round 28 (reproduced on the code before the fix)
+    # AE1 (architecture, major): at a boot the guard's restore fails, its pkgs can't be removed, and the hook can't make
+    # the transaction's directory in tmpfs, so its rollback_retrying isn't written anywhere. apply-rollback must still say
+    # that the guard owns a restore: ts.sh must not take the files (the change's layout) as confirmed and drop the
+    # applied layout's rules. The next boot restores the files, and ts.sh then settles it as rolled back, with the
+    # applied layout's rules
+    fresh3()
+    ne = sh(NET)[1].strip()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "echo st0=$(ars $i); for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do "
+               "kill -9 $(cat $f) 2>/dev/null; done; sleep 1; touch /tmp/w/mv-fail-boot-all /tmp/w/rm-fail-pkgs /tmp/w/mkdir-fail-boot; "
+               + BOOT + "rm -f /tmp/w/mv-fail-boot-all /tmp/w/rm-fail-pkgs /tmp/w/mkdir-fail-boot; "
+               "echo dir1=$(ls -d /tmp/apply-rollback/$i 2>/dev/null | wc -l) g1=$(ls /etc/apply-rollback/$i/pkgs 2>/dev/null | wc -l) "
+               "hook1=$(ls /etc/uci-defaults/99-apply-rollback 2>/dev/null | wc -l) net1=$(" + NET + "); "
+               + REAL_AR + " status $i 2>&1 | sed -n 's/^/ar1 /p'; " + LASTL + "; cp /tmp/w/eb/EM_TS /tmp/w/eb.ae1; "
+               + BOOT + "echo st2=$(ars $i) net2=$(" + NET + "); " + LASTL + "; cp /tmp/w/eb/EM_TS /tmp/w/eb.ae1b; "
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=400)
+    rep.check("apply-rollback boot guard: a failed restore whose record can't be made, nor its state in tmpfs: status says "
+              "the guard still owns a restore (rollback_retrying), ts.sh keeps both layouts' rules and doesn't take it as "
+              "confirmed; the next boot restores it, and ts.sh settles it with the applied layout's rules",
+              "st0=reloaded" in o and "dir1=0 g1=1 hook1=1" in o and ne and ("net1=%s\n" % ne) not in o
+              and "ar1 state=rollback_retrying" in o and "ar1 boot_guard=armed" in o
+              and not re.search(r"^confirmed ", o, re.M) and re.search(r"^rollback_retrying ts-", o, re.M)
+              and WL0("ae1") and all(l in eb("ae1") for l in eb("before")) and eb("before")
+              and "st2=rolled_back_at_boot" in o and ("net2=%s\n" % ne) in o
+              and re.search(r"^rolled_back_at_boot ts-", o, re.M) and all(l in eb("ae1b") for l in eb("before")) and not WL0("ae1b"),
+              rd("log")[-400:] + "\nae1 %s\nae1b %s\n" % (eb("ae1"), eb("ae1b")) + o)
+    # AE2: the same guard given up by 'retire' before the next boot: rollback_failed (its restore never verified), with
+    # the record a failed boot restore leaves; ts.sh reads it as such (both layouts' rules, then the record dropped), and
+    # the next boot restores nothing
+    fresh3()
+    ne = sh(NET)[1].strip()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-all /tmp/w/rm-fail-pkgs /tmp/w/mkdir-fail-boot; "
+               + BOOT + "rm -f /tmp/w/mv-fail-boot-all /tmp/w/rm-fail-pkgs /tmp/w/mkdir-fail-boot; "
+               "echo dir1=$(ls -d /tmp/apply-rollback/$i 2>/dev/null | wc -l) g1=$(ls /etc/apply-rollback/$i/pkgs 2>/dev/null | wc -l); "
+               + REAL_AR + " retire $i 2>&1 | sed -n 's/^/rt /p'; " + REAL_AR + " status $i 2>&1 | sed -n 's/^/ar2 /p'; "
+               + LASTL + "; cp /tmp/w/eb/EM_TS /tmp/w/eb.ae2; echo rec=$(ls -d /etc/apply-rollback/$i 2>/dev/null | wc -l); "
+               + BOOT + "echo net2=$(" + NET + "); rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=400)
+    rep.check("apply-rollback retire: that guard (no record in tmpfs) given up is rollback_failed, with its record; ts.sh "
+              "keeps both layouts' rules and drops the record; the next boot restores nothing",
+              "dir1=0 g1=1" in o and "rt retired=ts-" in o and "rt state=rollback_failed" in o
+              and "ar2 state=rollback_failed" in o and "ar2 boot_guard=record (retired)" in o
+              and not re.search(r"^confirmed ", o, re.M) and re.search(r"^rollback_failed ts-", o, re.M)
+              and WL0("ae2") and all(l in eb("ae2") for l in eb("before")) and eb("before") and "rec=0" in o
+              and ne and re.search(r"^net2=\S", o, re.M) and ("net2=%s\n" % ne) not in o,
+              rd("log")[-400:] + "\nae2 %s\n" % eb("ae2") + o)
+    # AE3: the boot restore verifies, but the guard can't be renamed nor its pkgs removed (its record says restored), and
+    # tmpfs gets nothing: rollback_retrying (restored) until 'retire', which settles it as rolled back
+    fresh3()
+    ne = sh(NET)[1].strip()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-guard /tmp/w/rm-fail-pkgs /tmp/w/mkdir-fail-boot; "
+               + BOOT + "rm -f /tmp/w/mv-fail-guard /tmp/w/rm-fail-pkgs /tmp/w/mkdir-fail-boot; "
+               "echo dir1=$(ls -d /tmp/apply-rollback/$i 2>/dev/null | wc -l) g1=$(ls /etc/apply-rollback/$i/pkgs 2>/dev/null | wc -l) "
+               "f1=$(cat /etc/apply-rollback/$i/failed 2>/dev/null) net1=$(" + NET + "); "
+               + REAL_AR + " status $i 2>&1 | sed -n 's/^/ar1 /p'; " + LASTL + "; "
+               + REAL_AR + " retire $i 2>&1 | sed -n 's/^/rt /p'; " + REAL_AR + " status $i 2>&1 | sed -n 's/^/ar2 /p'; "
+               "echo g2=$(ls -A /etc/apply-rollback/$i 2>/dev/null | tr '\\n' ' ')/; " + LASTL + "; cp /tmp/w/eb/EM_TS /tmp/w/eb.ae3; "
+               + BOOT + "echo g3=$(ls -d /etc/apply-rollback/$i 2>/dev/null | wc -l); "
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=400)
+    # (review of the fix: retire keeps the hook's record that the files were restored, so status still says so and ts.sh
+    # doesn't have to go by the files, which an edit since may have changed; the next boot's hook removes the record)
+    rep.check("apply-rollback retire: a verified boot restore whose guard stays (no record in tmpfs) is rollback_retrying "
+              "until 'retire', which keeps the hook's record (rolled_back_at_boot); ts.sh then keeps the applied layout's "
+              "rules alone, and the next boot removes the record",
+              "dir1=0 g1=1 f1=restored" in o and ne and ("net1=%s\n" % ne) in o and "ar1 state=rollback_retrying" in o
+              and re.search(r"^rollback_retrying ts-", o, re.M) and "rt retired=ts-" in o and "rt state=rolled_back_at_boot" in o
+              and "ar2 state=rolled_back_at_boot" in o and "g2=failed /" in o and re.search(r"^rolled_back_at_boot ts-", o, re.M)
+              and "g3=0" in o and not re.search(r"^confirmed ", o, re.M)
+              and all(l in eb("ae3") for l in eb("before")) and eb("before") and not WL0("ae3"),
+              rd("log")[-400:] + "\nae3 %s\n" % eb("ae3") + o)
+    # AE4 (found on the router in round 28): the boot guard's restore fails (rollback_failed: the files stay as the change
+    # made them, wl0_1 out of Guest1), then a teardown: the stock options the failed change moved are put back as well
+    # (Guest1's ifname gets wl0_1 again), as after a teardown of a confirmed change
+    fresh3()
+    rc, o = sh("cp /etc/config/network /tmp/w/ae4.net; cp /etc/config/wireless /tmp/w/ae4.wl; " + SETUP + MAN + T60 + RA
+               + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); echo st0=$(ars $i); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-all; " + BOOT + "rm -f /tmp/w/mv-fail-boot-all; "
+               "echo st1=$(ars $i) g1=$(uci -q get network.Guest1.ifname)/; " + LASTL + "; " + AUTO + TS + "teardown; echo trc=$?; "
+               "n=0; while [ -d /etc/easymesh-agent/ts ] && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; "
+               "echo g2=$(uci -q get network.Guest1.ifname)/ wn=$(uci -q get wireless.wl0_1.network) ts=$(ls -d /etc/easymesh-agent/ts 2>/dev/null); "
+               "cmp -s /etc/config/network /tmp/w/ae4.net && echo net-same; cmp -s /etc/config/wireless /tmp/w/ae4.wl && echo wl-same; "
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=500)
+    rep.check("ts: a teardown after a failed boot restore (the change's files stay) puts back the stock options that "
+              "change moved (network and wireless as before TS)",
+              "st0=reloaded" in o and "st1=rollback_failed g1=/" in o and re.search(r"^rollback_failed ts-", o, re.M)
+              and "trc=0" in o and "g2=wl0_1/" in o and "wn=Guest1" in o and "net-same" in o and "wl-same" in o,
+              rd("log")[-800:] + "\n" + o)
+    # AE4b: the same with 'recovered' first (the order of the run on the router): the record of those options outlives it, and the
+    # teardown still puts them back
+    fresh3()
+    rc, o = sh("cp /etc/config/network /tmp/w/ae4.net; cp /etc/config/wireless /tmp/w/ae4.wl; " + SETUP + MAN + T60 + RA
+               + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-all; " + BOOT + "rm -f /tmp/w/mv-fail-boot-all; " + LASTL + "; "
+               + TS + "recovered; echo rrc=$?; " + AUTO + TS + "teardown; echo trc=$?; "
+               "n=0; while [ -d /etc/easymesh-agent/ts ] && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; "
+               "echo g2=$(uci -q get network.Guest1.ifname)/ ts=$(ls -d /etc/easymesh-agent/ts 2>/dev/null); "
+               "cmp -s /etc/config/network /tmp/w/ae4.net && echo net-same; cmp -s /etc/config/wireless /tmp/w/ae4.wl && echo wl-same; "
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=500)
+    rep.check("ts: 'recovered', then a teardown after a failed boot restore: the stock options the failed change moved are "
+              "put back (network and wireless as before TS)",
+              re.search(r"^rollback_failed ts-", o, re.M) and "rrc=0" in o and "trc=0" in o and "g2=wl0_1/" in o
+              and "net-same" in o and "wl-same" in o, rd("log")[-800:] + "\n" + o)
+    # AE5: after that failed boot restore, 'reload' brings the wanted layout up: the stock options where the failed change
+    # left them are TS's (not 'changed outside TS'), and the plan confirms that layout. It passed before the fix too: it
+    # guards the plan's reading of more than one held value
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-all; " + BOOT + "rm -f /tmp/w/mv-fail-boot-all; " + LASTL + "; "
+               + AUTO + M + "reload; n=0; while [ $n -lt 120 ]; do case \"$(cat /etc/easymesh-agent/ts/last)\" in confirmed\\ *|unchanged*|refused*|failed*) break ;; esac; "
+               "sleep 1; n=$((n+1)); done; echo last2=$(cat /etc/easymesh-agent/ts/last); "
+               "cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied && echo applied-is-want; echo wn=$(" + NET + "); "
+               + TS + "teardown >/dev/null 2>&1; n=0; while [ -d /etc/easymesh-agent/ts ] && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; "
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=500)
+    rep.check("ts: 'reload' after a failed boot restore brings the wanted layout up (not refused as changed outside TS)",
+              re.search(r"^rollback_failed ts-", o, re.M) and re.search(r"^last2=(confirmed|unchanged)", o, re.M)
+              and "applied-is-want" in o and "refused" not in o, rd("log")[-800:] + "\n" + o)
+    # AE6 (review of the fix, F1a): the boot restore puts network back but not wireless (rollback_failed): Guest1's ifname
+    # is at its pre-TS value, which only the failed change's record held. 'reload' must not refuse it as changed outside
+    # TS (that record's value alone was TS's), and brings the wanted layout up
+    WAITL = "n=0; while [ $n -lt 120 ]; do case \"$(cat /etc/easymesh-agent/ts/last)\" in confirmed\\ *|unchanged*|refused*|failed*) break ;; esac; sleep 1; n=$((n+1)); done; "
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-wl; " + BOOT + "rm -f /tmp/w/mv-fail-boot-wl; "
+               "echo st1=$(ars $i) g1=$(uci -q get network.Guest1.ifname)/ wn1=$(" + NET + "); " + LASTL + "; "
+               + AUTO + M + "reload; " + WAITL + "echo last2=$(cat /etc/easymesh-agent/ts/last); "
+               "cmp -s /etc/easymesh-agent/ts/want /etc/easymesh-agent/ts/applied && echo applied-is-want; "
+               "echo g2=$(uci -q get network.Guest1.ifname)/ wn2=$(" + NET + "); "
+               + TS + "teardown >/dev/null 2>&1; n=0; while [ -d /etc/easymesh-agent/ts ] && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; "
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=500)
+    rep.check("ts: after a boot restore of network alone (rollback_failed), 'reload' isn't refused for an option at its "
+              "pre-TS value that only the failed change held, and brings the wanted layout up",
+              "st1=rollback_failed g1=wl0_1/ wn1=ts_20" in o and re.search(r"^last2=confirmed", o, re.M) and "applied-is-want" in o
+              and "g2=/ wn2=ts_20" in o and "refused" not in o, rd("log")[-800:] + "\n" + o)
+    # AE7 (review of the fix, F1b): the failed change's files stay (rollback_failed); a later change takes wl0_1 back to the
+    # primary VID (confirmed), so its options are at their pre-TS values again and no confirmed record holds them: a
+    # further 'reload' plans nothing and isn't refused
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-all; " + BOOT + "rm -f /tmp/w/mv-fail-boot-all; " + LASTL + "; "
+               + AUTO + M + "isolate_ap add 1 1 2 wl0_1; " + WAITL + "echo last2=$(cat /etc/easymesh-agent/ts/last); "
+               "echo g2=$(uci -q get network.Guest1.ifname)/ wn2=$(" + NET + "); "
+               "rm -f /etc/easymesh-agent/ts/last; " + M + "reload; " + WAITL + "echo last3=$(cat /etc/easymesh-agent/ts/last); "
+               + TS + "teardown >/dev/null 2>&1; n=0; while [ -d /etc/easymesh-agent/ts ] && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; "
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=500)
+    rep.check("ts: after rollback_failed, a later confirmed change that puts the failed change's options back to their "
+              "pre-TS values leaves later plans free (not refused as changed outside TS)",
+              re.search(r"^rollback_failed ts-", o, re.M) and re.search(r"^last2=confirmed", o, re.M)
+              and "g2=wl0_1/ wn2=Guest1" in o and re.search(r"^last3=(unchanged|confirmed)", o, re.M) and "refused" not in o,
+              rd("log")[-800:] + "\n" + o)
+    # AE8 (review of the fix, F2): a line of the failed change's record cut short by a write (it isn't PKG.SEC.OPT) is
+    # skipped: the teardown still runs and puts the options back
+    fresh3()
+    rc, o = sh("cp /etc/config/network /tmp/w/ae8.net; " + SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; "
+               "i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-all; " + BOOT + "rm -f /tmp/w/mv-fail-boot-all; " + LASTL + "; "
+               "F=/etc/easymesh-agent/ts/foreign.rbfail; [ -s $F ] && echo rec=1; { printf 'wireless.wl0'; cat $F; } > $F.x && mv $F.x $F; "
+               "head -n 1 $F | tr '\\t' '|'; " + AUTO + TS + "teardown; echo trc=$?; "
+               "n=0; while [ -d /etc/easymesh-agent/ts ] && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; "
+               "echo g2=$(uci -q get network.Guest1.ifname)/ ts=$(ls -d /etc/easymesh-agent/ts 2>/dev/null); "
+               "cmp -s /etc/config/network /tmp/w/ae8.net && echo net-same; "
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=500)
+    rep.check("ts: a cut line in the failed change's record of held options is skipped; the teardown runs and puts them back",
+              "rec=1" in o and re.search(r"^wireless\.wl0[a-z]", o, re.M) and "trc=0" in o and "g2=wl0_1/" in o
+              and "net-same" in o, rd("log")[-800:] + "\n" + o)
+    # AE9 (round 2 of the review of the fix, R2-1): after rollback_failed, a later change is confirmed (no boot guard
+    # left) and puts the failed change's options back to their pre-TS values: they are the operator's again. A GUI edit
+    # of one to a third value isn't refused by the next plan, and one to the failed change's value isn't undone
+    fresh3()
+    rc, o = sh(SETUP + MAN + T60 + RA + ARS + M + "isolate_ap add 1 20 2 wl0_1; i=$(cat /etc/easymesh-agent/ts/armed.id); "
+               "for f in /tmp/apply-rollback/$i/timer.pid /tmp/apply-rollback/$i/worker.pid; do kill -9 $(cat $f) 2>/dev/null; "
+               "done; sleep 1; touch /tmp/w/mv-fail-boot-all; " + BOOT + "rm -f /tmp/w/mv-fail-boot-all; " + LASTL + "; "
+               "F=/etc/easymesh-agent/ts/foreign.rbfail; [ -s $F ] && echo rec1=1; "
+               + AUTO + M + "isolate_ap add 1 1 2 wl0_1; " + WAITL + "echo last2=$(cat /etc/easymesh-agent/ts/last); "
+               "echo rec2=$(ls $F 2>/dev/null | wc -l); "
+               "uci set network.Guest1.ifname='wl0_1 wl0_3'; uci commit network; "
+               "rm -f /etc/easymesh-agent/ts/last; " + M + "reload; " + WAITL + "echo last3=$(cat /etc/easymesh-agent/ts/last); "
+               "echo g3=$(uci -q get network.Guest1.ifname)/; "
+               "uci delete network.Guest1.ifname; uci commit network; "
+               "rm -f /etc/easymesh-agent/ts/last; " + M + "reload; " + WAITL + "echo last4=$(cat /etc/easymesh-agent/ts/last); "
+               "echo g4=$(uci -q get network.Guest1.ifname)/; "
+               + TS + "teardown >/dev/null 2>&1; n=0; while [ -d /etc/easymesh-agent/ts ] && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done; "
+               "rm -rf /etc/apply-rollback/$i /etc/uci-defaults/99-apply-rollback", timeout=600)
+    rep.check("ts: once a later change is confirmed over a failed one's files, the failed change's held options are the "
+              "operator's again: a GUI edit of one isn't refused or undone by the next plan",
+              re.search(r"^rollback_failed ts-", o, re.M) and "rec1=1" in o and re.search(r"^last2=confirmed", o, re.M)
+              and "rec2=0" in o and re.search(r"^last3=(unchanged|confirmed)", o, re.M) and "g3=wl0_1 wl0_3/" in o
+              and re.search(r"^last4=(unchanged|confirmed)", o, re.M) and "g4=/" in o and "refused" not in o,
+              rd("log")[-800:] + "\n" + o)
     for rel in RSHIMS:
         f = p.path(rel)
         os.remove(f)

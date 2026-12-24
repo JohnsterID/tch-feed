@@ -127,6 +127,8 @@ want_put() {
 
 snapshot() {
 	[ -d "$S/pre" ] && return 0
+	# (a record of a failed change's held options is the last TS session's: a finish cut short, or an older version's)
+	rm -f "$S/foreign.rbfail" "$S/foreign.rbfail.tmp"
 	mkdir -p "$S/pre.tmp" || return 1
 	for _p in $PKGS_ALL; do
 		[ -f "/etc/config/$_p" ] || { log "snapshot: /etc/config/$_p missing"; return 1; }
@@ -294,7 +296,16 @@ armed_id() { cat "$S/armed.id" 2>/dev/null || cut -d' ' -f1 "$R/pending" 2>/dev/
 # left in place.
 rbfail_keep() {
 	[ -f "$S/armed.want" ] || return 0
-	mkdir -p "$S/rbfail" && cp "$S/armed.want" "$S/rbfail/$1.want"
+	mkdir -p "$S/rbfail" && cp "$S/armed.want" "$S/rbfail/$1.want" || return 1
+	# the stock options its plan holds: where it left them, their values are TS's too, so the teardown (or a later plan)
+	# puts them back. Kept past 'recovered' and the teardown's removal of $S/rbfail, until a plan's own files replace
+	# them (a confirm with no boot guard left, or an 'unchanged' plan with nothing armed: every option the record holds
+	# is then that plan's, or back at its pre-TS value and the operator's again) or TS ends (finish; a new snapshot
+	# starts without). Written whole, synced and renamed into place, so a cut write leaves the last record (a check run
+	# again adds the same lines once more: the plan reads them as a set)
+	[ -f "$S/armed.foreign" ] || return 0
+	{ { cat "$S/foreign.rbfail" 2>/dev/null; cat "$S/armed.foreign"; } >"$S/foreign.rbfail.tmp" && sync &&
+		mv "$S/foreign.rbfail.tmp" "$S/foreign.rbfail"; } || { rm -f "$S/foreign.rbfail.tmp"; return 1; }
 }
 
 # rbfail_last ID CONTEXT: after a failed transaction ID was reconciled: true when its rollback failed, and 'last' (the
@@ -338,6 +349,8 @@ confirmed_tail() {
 			"'$AR retire $1' gives the guard up first)"
 	else
 		setlast "$2"
+		# the files are this plan's now: a failed change's held options are no longer TS's (see rbfail_keep)
+		rm -f "$S/foreign.rbfail"
 	fi
 	pending_drop
 	rm -f "$R/pending.want"
@@ -495,6 +508,9 @@ reconcile_pending() {
 		eb_sync || log "apply: $_pid: the isolation rules of both layouts could not be installed"
 		_m="rollback_retrying $_pid (apply-rollback couldn't restore it, or its boot guard; that guard restores it at the next boot:"
 		_m="$_m reboot to finish it, or check the files and '$AR retire $_pid'; nothing else is applied until then)"
+		# (a guard whose boot hook has gone restores nothing at a boot: apply-rollback's status says so)
+		"$AR" status "$_pid" 2>/dev/null | grep -q '^note=.*no boot hook is left' &&
+			_m="rollback_retrying $_pid (its boot guard can still restore it, but no boot hook is left to: check the files and '$AR retire $_pid'; nothing else is applied until then)"
 		[ "$(cat "$S/last" 2>/dev/null)" = "$_m" ] || setlast "$_m" ;;
 	rolled_back* | refused_* | failed_batch | failed_guard | failed_arm | failed_backup | invalid | gone_unstarted | '')
 		eb_sync "$S/applied" || return 0
@@ -687,7 +703,9 @@ apply_once() {
 		setlast "unchanged"
 	fi
 	cp "$R/next.want" "$S/applied" 2>/dev/null
-	cp "$R/foreign" "$S/foreign" 2>/dev/null   # HEADFIX: the foreign options this plan holds
+	# HEADFIX: the foreign options this plan holds; with nothing armed, the files are this plan's: a failed change's held
+	# options are no longer TS's (see rbfail_keep)
+	{ cp "$R/foreign" "$S/foreign.tmp" && mv "$S/foreign.tmp" "$S/foreign" && ! armed && rm -f "$S/foreign.rbfail"; } 2>/dev/null
 	eb_sync
 	fw_gc
 	finish
@@ -751,7 +769,7 @@ finish() {
 	fi
 	# a boot-guard record still to be dropped gets another try (its list, $FL, outlives the state directory)
 	forget_retry
-	[ -d "$S/pre" ] || { rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred"
+	[ -d "$S/pre" ] || { rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/foreign.rbfail" "$S/foreign.rbfail.tmp" "$S/deferred"
 		rmdir "$S/want.lock" "$S" 2>/dev/null; return 0; }
 	_kept=""
 	for _p in $PKGS_ALL; do
@@ -767,7 +785,7 @@ finish() {
 	else
 		log "finish: TS removed; network firewall dhcp wireless are the pre-TS files again"
 	fi
-	rm -rf "${S:?}/pre" && rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/deferred" \
+	rm -rf "${S:?}/pre" && rm -f "$S/want" "$S/applied" "$S/last" "$S"/want.tmp* "$S/foreign" "$S/foreign.rbfail" "$S/foreign.rbfail.tmp" "$S/deferred" \
 		&& rmdir "$S/want.lock" "$S" 2>/dev/null
 	return 0
 }
