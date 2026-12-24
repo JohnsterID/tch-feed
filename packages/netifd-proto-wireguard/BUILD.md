@@ -238,16 +238,44 @@
     command line, that sends its own `down` at its TERM and ends within 3 s, before its `up`, can leave the tunnel down
     (the restart counted NEW, or the link gone under the handover's lock, or gone only after the handover). Telling
     it from a second retry stopped asleep needs a hold and a look before each such stop; counting every such stop
-    against NEW undid an operator's `ifdown` beside a second retry asleep, so it is left as it was.
+    against NEW undid an operator's `ifdown` beside a second retry asleep, so it is left as it was. (Round 25: no
+    previous handler's retry does this. Each removes the PID file, by its path, just before its own `down`, and with
+    that file gone the interface is set up again before any handover, not NEW. The test's second retry hadn't removed
+    it.)
   - The hold's watcher is a subshell in the installer's process group when it can't be started in a session of its own
     (a tmpfs out of inodes, where `mktemp -d` fails). A kill of that whole group ends it, and the held retry stays
-    stopped until the next run of this script, which lets it go and finishes the work.
+    stopped until the next run of this script, which lets it go and finishes the work (round 25: no hold then).
   - A tmpfs out of inodes takes no answer from the restart's worker, not even an empty file. Usually the restart's own
-    `mktemp -d` fails first, and the restart is reported failed at once; when the inodes run out after that, the
-    worker sends no `down`, the record and the tunnel stay as they were, and the postinst waits its 40 s and reports
-    the restart as failed.
+    `mktemp -d` fails first, and the restart is reported failed at once. When the inodes run out after that, a record
+    of a keepalive repair or a handover can't be made a restart's: the worker sends no `down`, the record and the
+    tunnel stay as they were, and the postinst waits its 40 s and reports the restart as failed. A `restart:` record
+    needs no such change (round 25, CodeRabbit): the worker sends its `down` and `up` all the same, and removes the
+    record when both are taken (which frees an inode for its answer; without one, the postinst reports the restart
+    as failed although it was made).
   - The restart's worker still sends its `down` without the lock when the lock is held for 30 s or its file can't be
     opened (rounds 19 and 21). A restart is what is owed, and a setup that replaces the link meanwhile is set up once
     more from its configuration.
   - A keepalive repair that a cut stops, with nothing recorded (a full tmpfs), stays lost when the retry wakes before a
     rerun (round 23).
+- `2026.12.15-1` (review round 25): a restart that couldn't be recorded (a full tmpfs) is made only once netifd's
+  interface of that name is known to be a WireGuard one, as for a recorded one: before, an earlier run's plain record
+  for an interface since made another kind under that name had that interface taken down and up. A restart
+  (or a keepalive repair) the later scan records, for a retry found only then, is still made at the end for such an
+  interface. The handover's retry is
+  looked for once `start-stop-daemon -b` has answered (up to 10 s, by its command line; or its list gone): that
+  answer comes before its daemon has started, and a retry that never ran (its fork or exec failed) left the peers it
+  was handed with no retry, the record paid. Now the interface is set up again instead. The handover also looks for a
+  retry of its own by its command line before it starts one, as a full tmpfs may have kept its PID file from being
+  written (the independent review); only a process of root's, in a session of its own, counts. A retry is held only once the hold's watcher is found running (by its command
+  line, looked for through `/proc` for about 5 s; `start-stop-daemon -b` puts it in a session of its own);
+  otherwise (`mktemp -d` fails on a tmpfs out of inodes, or the watcher never starts) it is taken as busy, and the
+  interface set up again: before, a fallback subshell in the installer's group, which a kill of that group ended,
+  left the retry stopped. With no link as the run looked and the PID file still there, the restart is NEW also when a
+  second previous retry was stopped beside it: each previous handler's retry removes that file before its own `down`,
+  so none sent one, and an `ifdown` beside a busy second retry stays down (the independent review; before, any second
+  retry stopped counted against NEW). Kept: a second retry that ends just after its stop with the PID file there
+  (in a `wg set`) sets no restart off, as before; one that takes 3 s or more does. A handover retry that ends at once
+  after its exec (its handler file can't be read) counts as started only when a look catches it; otherwise the
+  interface is set up again. The restarts for a keepalive this handler's link
+  lost, or for a retry the later scan stopped whose record couldn't be written, aren't asked of netifd: a link of this
+  handler's (or of that retry's) is there under the name.
