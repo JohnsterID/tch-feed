@@ -65,6 +65,14 @@ exit 0
     # (MODE=instcut: the installer is cut once its first 'down' has reached netifd: the postinst killed, its process
     # group hung up, as when opkg's terminal goes, or a session through this very tunnel)
     "ubus": "#!/bin/sh\n" + STUB_LOG + r'''# netifd's interfaces (wg0 a wireguard one, but after a reload that dropped it: /tmp/.netifd-nowg0)
+# (MODE=scanlate, herelate: a reload just after the first dump answered: wg0 made a static interface, its link deleted)
+if [ "$2 $3" = "network.interface dump" ] && [ -f /tmp/.latereload ]; then
+	rm -f /tmp/.latereload
+	echo '{"interface":[{"interface":"lan","up":true,"proto":"static"},{"interface":"wg0","up":true,"proto":"wireguard"}]}'
+	uci set network.wg0.proto=static; uci commit network; : > /tmp/.netifd-wg0static; rm -rf /sys/class/net/wg0 /tmp/.link-wg0
+	echo "--- a reload just after that dump: wg0 made a static interface (link deleted)" >> /tmp/rec.log
+	exit 0
+fi
 if [ "$2 $3" = "network.interface dump" ]; then
 	# (MODE=dumpfail: netifd can't be asked, as while it restarts)
 	[ -f /tmp/.dump-fail ] && { echo "Command failed: Request timed out" >&2; exit 7; }
@@ -701,7 +709,7 @@ mkdir -p /tmp/run
 printf '%s\n' "P1 - 25" "P2 198.51.100.7:51820 -" > /tmp/.wgstate-wg0
 # MODE=unsafe: /tmp/wireguard is another user's link to a directory of theirs (the handler before 2026.12.15-1 used
 # it all the same), so its PID and pending files can't be trusted
-case "$MODE" in unsafe|norec|norec2|nodir|unsafefail|unsafestale|wakegap|midlong) mkdir -m 0700 /tmp/wgx; ln -s wgx /tmp/wireguard ;; *) mkdir -m 0700 /tmp/wireguard ;; esac
+case "$MODE" in unsafe|norec|norec2|nodir|unsafefail|unsafestale|wakegap|midlong|scanproto|scanprotodump) mkdir -m 0700 /tmp/wgx; ln -s wgx /tmp/wireguard ;; scanlate) mkdir -m 0700 /tmp/wgx; ln -s wgx /tmp/wireguard ;; *) mkdir -m 0700 /tmp/wireguard ;; esac
 # MODE=wgfail: 'wg show' fails throughout the postinst; wgonce: its first query only (as short: P3 resolved, no host route)
 [ "$MODE" = wgfail ] && : > /tmp/.wg-show-fail
 [ "$MODE" = wgonce ] && echo once > /tmp/.wg-show-fail
@@ -713,7 +721,7 @@ case "$MODE" in unsafe|norec|norec2|nodir|unsafefail|unsafestale|wakegap|midlong
 # the postinst is run again);
 # norecok: as norecpid, not cut, and the record can be written again (the directory in its place gone) when the
 # postinst is run again
-case "$MODE" in norec|norec2|norecup|norecpid|norecok) mkdir -m 0700 /var/run/wireguard-netifd; mkdir /var/run/wireguard-netifd/wg0.legacy-owed ;; esac
+case "$MODE" in norec|norec2|norecup|norecpid|norecok|scanproto|scanprotodump|scanlate) mkdir -m 0700 /var/run/wireguard-netifd; mkdir /var/run/wireguard-netifd/wg0.legacy-owed ;; esac
 echo "P1 peer.example:51820 25" > /tmp/wireguard/wg0.pending
 # the literal endpoint's host route (netifd's host dependency, nohostroute 0); the next link gets ifindex 12
 [ "$NHR" = 1 ] || echo 198.51.100.7 > /tmp/.routes; echo 11 > /tmp/.ifindex
@@ -926,6 +934,26 @@ LEG
 	( sh /tmp/r1.sh ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 </dev/null >/dev/null 2>&1 & echo $! > /tmp/.oldpid )
 	( sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 </dev/null >/dev/null 2>&1 & echo $! > /tmp/.oldpid2 )
 	echo "--- R1 $(cat /tmp/.oldpid) R2 $(cat /tmp/.oldpid2) glob order: $(ls -d /proc/[0-9]* | grep -n -e "/$(cat /tmp/.oldpid)\$" -e "/$(cat /tmp/.oldpid2)\$" | tr '\n' ' ')" >> /tmp/rec.log
+elif [ "$MODE" = scanproto ] || [ "$MODE" = scanprotodump ]; then
+	# MODE=scanproto (round 27): as norec (/tmp/wireguard another user's link, the record of the work unwritable), the retry
+	# found by its command line busy (never asleep); as it is stopped, a reload applies an edit that made wg0 a static
+	# interface under the same name (netifd tears the WireGuard link down and runs its static wg0, with no device of that
+	# name), stood in for by its TERM trap. scanprotodump: the same, netifd can't be asked for its interfaces (the ubus stub)
+	cat > /tmp/r1.sh <<'LEG'
+trap 'uci set network.wg0.proto=static; uci commit network; : > /tmp/.netifd-wg0static; rm -rf /sys/class/net/wg0 /tmp/.link-wg0; echo "--- the retry stopped (busy); a reload made wg0 a static interface (link deleted)" >> /tmp/rec.log; exit 0' TERM
+while :; do :; done
+LEG
+	( sh /tmp/r1.sh ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 </dev/null >/dev/null 2>&1 & echo $! > /tmp/.oldpid )
+	[ "$MODE" = scanprotodump ] && : > /tmp/.dump-fail
+elif [ "$MODE" = scanlate ] || [ "$MODE" = herelate ]; then
+	# MODE=scanlate (round 27, independent review): as scanproto, but the reload comes just after the postinst has asked
+	# netifd (its dump answered: wg0 a WireGuard interface), before the restart's worker looks at the link (the ubus
+	# stub); the retry busy, its TERM trap ends it. herelate: the same with the record written (dirgone: /tmp/wireguard
+	# another user's directory, renamed by them since)
+	echo "trap 'exit 0' TERM; while :; do :; done" > /tmp/r1.sh
+	( sh /tmp/r1.sh ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 </dev/null >/dev/null 2>&1 & echo $! > /tmp/.oldpid )
+	[ "$MODE" = herelate ] && mv /tmp/wireguard /tmp/wgx
+	: > /tmp/.latereload
 elif [ "$MODE" = scanpre ] || [ "$MODE" = scanpost ]; then
 	# MODE=scanpre, scanpost (round 24, third independent review): as dirgone (the retry found by its command line only), the retry busy (never asleep), and at its TERM it
 	# sends its own 'down' (netifd's teardown deleting the link) and ends before its 'up'; netifd can't be asked.
@@ -970,7 +998,7 @@ elif [ "$MODE" = lookup ] || [ "$MODE" = protochg ] || [ "$MODE" = protoback ] |
 else
 	sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 &
 fi
-old=$!; case "$MODE" in scanpre|scanpost|unsafe|norec|norec2|nodir|unsafefail|unsafestale|dirgone|dirnew|opgone|midup|lookup|protochg|protoback|protoplain|protorecfail|protorecfaildump|scandown|unappdis|scanbusy|wakegap|midlong|dumpfail|oursdown|stopcut|stopcut2|holdstall|oursfail2|ourscut2|ourscutdown2|oursrepcut2|holdwake|keepcut2) old=$(cat /tmp/.oldpid) ;; esac
+old=$!; case "$MODE" in scanlate|herelate|scanproto|scanprotodump|scanpre|scanpost|unsafe|norec|norec2|nodir|unsafefail|unsafestale|dirgone|dirnew|opgone|midup|lookup|protochg|protoback|protoplain|protorecfail|protorecfaildump|scandown|unappdis|scanbusy|wakegap|midlong|dumpfail|oursdown|stopcut|stopcut2|holdstall|oursfail2|ourscut2|ourscutdown2|oursrepcut2|holdwake|keepcut2) old=$(cat /tmp/.oldpid) ;; esac
 # MODE=second: an older retry of wg0 is there as well (dirgone's), for a link replaced since
 # (secondcut: in a session of its own, as a retry started under netifd is outside the installer's process group)
 case "$MODE" in secondcut|emptycut) true ;; *) false ;; esac && { start-stop-daemon -S -b -m -p /tmp/.oldpid2 -x /bin/sh -- -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0; sleep 1; }
@@ -1024,7 +1052,7 @@ LEG
 # (shortdownother, round 24, second independent review: as shortdown, beside an older retry asleep that only its command
 # line names)
 case "$MODE" in second|stopdownother|shortdownother) true ;; *) false ;; esac && ( sh -c 'sleep 60; :' ./wireguard.sh wireguard setup wg0 '{"private_key":"KEY"}' wg0 </dev/null >/dev/null 2>&1 & echo $! > /tmp/.oldpid2 )
-case "$MODE" in oursdown) ;; scanpre|scanpost|dirgone|dirnew|opgone|midup|scandown|unappdis|scanbusy|dumpfail|stopcut|stopcut2|holdstall|oursfail2|ourscut2|ourscutdown2|oursrepcut2|holdwake|keepcut2) echo $old > /tmp/wgx/wg0.retry.pid ;; lookup|protochg|protoback|protoplain|protorecfail|protorecfaildump) ;; *) echo $old > /tmp/wireguard/wg0.retry.pid ;; esac
+case "$MODE" in oursdown) ;; herelate|scanpre|scanpost|dirgone|dirnew|opgone|midup|scandown|unappdis|scanbusy|dumpfail|stopcut|stopcut2|holdstall|oursfail2|ourscut2|ourscutdown2|oursrepcut2|holdwake|keepcut2) echo $old > /tmp/wgx/wg0.retry.pid ;; lookup|protochg|protoback|protoplain|protorecfail|protorecfaildump) ;; *) echo $old > /tmp/wireguard/wg0.retry.pid ;; esac
 # MODE=fastnolink (round 25, independent review): as fastother (the older retry busy, never asleep), and the operator took
 # wg0 down before the postinst (the PID file's retry asleep, its PID file there: no retry sent a 'down' of its own)
 [ "$MODE" = fastnolink ] && { ubus call network.interface down '{ "interface": "wg0" }'; rm -rf /sys/class/net/wg0 /tmp/.link-wg0; echo "--- the operator's ifdown before the postinst; PID file $([ -f /tmp/wireguard/wg0.retry.pid ] && echo there || echo gone)" >> /tmp/rec.log; }
@@ -1935,6 +1963,26 @@ def postinst_checks(nohostroute, rec, mode=""):
                  "busy retry (its setup sets P1's keepalive again), nothing owed", any(l.startswith("--- retry state 5 s after the kill: ") for l in rec)
                  and not any("retry state 5 s after the kill: T" in l for l in rec) and "--- legacy retry alive" not in rec
                  and last[-2:] == ["down", "up"] and "--- owed records: 0" in rec)]
+    if mode in ("scanlate", "herelate"):
+        return [("postinst rc 0; the previous retry, found by its command line only, busy, is stopped; "
+                 + ("its record unwritable" if mode == "scanlate" else "its record written") + "; a reload made wg0 a static "
+                 "interface just after the postinst asked netifd (the case reached its point)", "--- postinst rc=0" in rec
+                 and "--- legacy retry alive" not in rec
+                 and "--- a reload just after that dump: wg0 made a static interface (link deleted)" in rec
+                 and "--- ifindex  link gone" in rec),
+                ("the restart's worker asks netifd once more (no link, not NEW): wg0 isn't taken down or set up, said so, "
+                 "nothing owed", not cyc("\n".join(rec)) and "--- owed records: 0" in rec
+                 and any("now has it as no WireGuard interface" in l for l in rec if l.startswith("  out: ")))]
+    if mode in ("scanproto", "scanprotodump"):
+        return [("postinst rc 0; the previous retry, found by its command line only (its files another user's), busy, its "
+                 "record unwritable, is stopped, and a reload made wg0 a static interface under the same name meanwhile (no "
+                 "link of that name; " + ("netifd's dump says so" if mode == "scanproto" else "netifd can't be asked, the "
+                 "configuration says so") + ") (the case reached its point)", "--- postinst rc=0" in rec
+                 and "--- legacy retry alive" not in rec
+                 and "--- the retry stopped (busy); a reload made wg0 a static interface (link deleted)" in rec
+                 and "--- ifindex  link gone" in rec),
+                ("wg0 isn't taken down or set up (netifd's interface of that name is a static one), and said so: no 'down' "
+                 "or 'up'", not cyc("\n".join(rec)) and any("not set up again" in l or "left alone" in l for l in rec if l.startswith("  out: ")))]
     if mode in ("protorecfail", "protorecfaildump"):
         return [("postinst rc 0; an earlier run's plain record of wg0 stands, wg0 has no link (netifd runs another kind of "
                  "interface under that name: " + ("applied, its dump says so" if mode == "protorecfail" else
@@ -2333,7 +2381,7 @@ def main():
                 "convfail-1", "holdwake-0", "holdwake2-0", "keepcut-1", "keepcut2-1", "handcut-1", "rehandcut-1", "handrecfail-1",
                 "holdkill-1", "handend-1", "handdown-1", "predown-1",
                 "protoback-0", "handowefail-1", "holdkill2-1", "holdnopid-1", "predowncut-1", "downcutdump-0", "shortdownother-0", "protoplain-0", "scanpre-1", "scanpost-1",
-                "otherdown-1", "otherdownlate-1", "protorecfail-0", "protorecfaildump-0", "handnostart-1", "holdnostart-1", "holdspoof-1", "fastnolink-1", "fastdownstop-1", "spoof-1", "exitnow-1") + (
+                "otherdown-1", "otherdownlate-1", "protorecfail-0", "protorecfaildump-0", "scanproto-1", "scanproto-0", "scanprotodump-1", "scanlate-1", "herelate-1", "handnostart-1", "holdnostart-1", "holdspoof-1", "fastnolink-1", "fastdownstop-1", "spoof-1", "exitnow-1") + (
                 # (points kept, BUILD.md rounds 20 and 24: run with --only, not in the suite)
                 ("downgap-0", "keepcut3-1", "upfaildump-0") if o.only else ()):
         name = ("postinst-legacy-" + key) if not key[0].isdigit() and key != "nolink" else ("postinst-legacy-retry-nohostroute-" + key)

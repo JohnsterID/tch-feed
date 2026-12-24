@@ -280,5 +280,10 @@
   (in a `wg set`) sets no restart off, as before; one that takes 3 s or more does. A handover retry that ends at once
   after its exec (its handler file can't be read) counts as started only when a look catches it; otherwise the
   interface is set up again. The restarts for a keepalive this handler's link
-  lost, or for a retry the later scan stopped whose record couldn't be written, aren't asked of netifd: a link of this
-  handler's (or of that retry's) is there under the name.
+  lost aren't asked of netifd: a link of this handler's is there under the name. Since round 27 (CodeRabbit) a
+  restart for a retry the later scan stopped whose record couldn't be written is asked of netifd first, as a recorded
+  one is (before, a reload that made the interface another kind under the same name while that retry, busy, was being
+  stopped had that interface taken down and up; when netifd can't be asked, the configuration decides, and one left
+  alone is said to be unrecorded, with `ifup` to run if it is a WireGuard one). And the restart's worker, finding no
+  link for a restart that isn't NEW, asks netifd once more under the interface's lock: a reload between the caller's
+  question and the worker's look (the independent review) leaves another kind of interface alone too, nothing owed.

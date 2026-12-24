@@ -201,15 +201,16 @@ keeps() {
 # (one whose answer timed out may still be carried out) and is tried three times: a tunnel isn't left down for one
 # lost request. Waited for up to
 # 40 s (the lock waits up to 30); 0 restarted, 2 left alone (a newer link), 3 left alone (NEW, and no link), 4 left
-# alone (the record, of a keepalive repair or a handover, couldn't be made a restart's), 1 failed or didn't end in
-# time. NEW: decided by this run, where no previous retry can have sent a 'down' of its own: with LINK
+# alone (the record, of a keepalive repair or a handover, couldn't be made a restart's), 5 left alone (no link, and
+# netifd, asked once more under the lock, has IF as no WireGuard interface now: a reload since the caller asked), 1
+# failed or didn't end in time. NEW: decided by this run, where no previous retry can have sent a 'down' of its own: with LINK
 # still there once the PID file's previous retry had ended, or no link at all then while its PID file is still there
 # (it removes that file first, as each other previous retry of IF does, by that path, before its own 'down'), or for a
 # retry found by its command line that was stopped asleep (see asleep); and no previous retry caught setting the
 # interface up again or busy when stopped: a link gone before this restart's own 'down' was then taken down since (an ifdown), which isn't
 # undone. Without NEW (a record of an earlier run, which may have sent its 'down' already; or a previous retry that
 # may have), a missing link can't be told from such a 'down', and the interface is set up again. The record of this
-# work (below) is removed by the detached shell itself when it ends with 0, 2 or 3
+# work (below) is removed by the detached shell itself when it ends with 0, 2, 3 or 5
 restart() {
   t=$(mktemp -d /tmp/wg-postinst.XXXXXX) || return 1
   # shellcheck disable=SC2016 # expanded by the detached shell
@@ -225,6 +226,14 @@ restart() {
     }
     if [ -n "$c" ] && [ "$c" != "$3" ]; then made "$@"; echo newer > "$2/rc"; exit 0; fi
     if [ -z "$c" ] && [ -n "$5" ]; then made "$@"; echo gone > "$2/rc"; exit 0; fi
+    # (no link, and not NEW: netifd is asked once more, here under the lock, as the caller asked it before this worker
+    # started: a reload since then that made IF another kind of interface under that name (its link gone with it, which
+    # the teardown deletes under this lock) is not taken down and up; nothing is owed then. When netifd cannot answer,
+    # the decision of the caller stands)
+    if [ -z "$c" ] && d=$(ubus call network.interface dump 2>/dev/null) && [ -n "$(echo "$d" | jsonfilter -e "@.interface" 2>/dev/null)" ] &&
+      [ "$(echo "$d" | jsonfilter -e "@.interface[@.interface=\"$1\"].proto" 2>/dev/null)" != wireguard ]; then
+      made "$@"; echo notwg > "$2/rc"; exit 0
+    fi
     # (a record of this link of a keepalive repair or a handover, which says no restart is owed, becomes a restart
     # just before the down: from there on a missing link may be this down of its own, which the next run must set up
     # again. When that record cannot be written, no down is sent: the record stays as it was, for the next run, and
@@ -247,7 +256,7 @@ restart() {
   while [ ! -s "$t/rc" ] && [ ! -e "$t/norec" ] && [ "$k" -lt 40 ]; do sleep 1; k=$((k + 1)); done
   r=$(cat "$t/rc" 2>/dev/null); [ -e "$t/norec" ] && r=norec
   rm -rf "$t"
-  case "$r" in 0) return 0 ;; newer) return 2 ;; gone) return 3 ;; norec) return 4 ;; esac
+  case "$r" in 0) return 0 ;; newer) return 2 ;; gone) return 3 ;; norec) return 4 ;; notwg) return 5 ;; esac
   return 1
 }
 # do_restart IF LINK [NEW]: restart, reported; 1 when the interface is still to be set up again
@@ -257,6 +266,7 @@ do_restart() {
     0) return 0 ;;
     2) echo "wireguard: $1 was set up again since (a newer link), which resolved its peer endpoints afresh: left up"; return 0 ;;
     3) echo "wireguard: $1 had no link (taken down since, or being set up again by netifd): not set up again here"; return 0 ;;
+    5) echo "wireguard: $1 had no link, and netifd now has it as no WireGuard interface (made another kind of interface, disabled or taken out since): not set up again"; return 0 ;;
     4) echo "wireguard: $1: its record of the work owed could not be updated (${od:-no run directory of our own}; a full tmpfs?): not restarted, the work still recorded for the next run of this script ('ifup $1' sets $1 up again now)"; return 1 ;;
   esac
   echo "wireguard: $1 could not be restarted (ubus); run 'ifup $1' to resolve its peer endpoint again"
@@ -300,16 +310,18 @@ owes() { owed "$1" && _ox=$(cat "$od/$1.legacy-owed") && [ "${_ox#restart:}" = "
 # keeping IF LINK: the record stands as a keepalive repair of this very link (an earlier run's, cut short in it)
 keeping() { owed "$1" && [ "$(cat "$od/$1.legacy-owed")" = "keep:$2" ]; }
 paid() { [ -z "$od" ] || [ -d "$od/$1.legacy-owed" ] || rm -f "$od/$1.legacy-owed"; }
-# asked IF [K]: whether a restart of IF is to be made: 0 when netifd has IF as a WireGuard interface; when netifd can't
-# be asked, when the configuration has it as one and it has a link of that name, or K (its restart NEW, or this run
-# wrote the record after reading the link it names); 2 when netifd has it as no WireGuard interface (disabled or no
-# longer configured, and applied: nothing owed); 1 when it is left alone, its work still recorded (reported).
-# Asked each time: a reload during the restarts before this one is seen
+# asked IF [K [U]]: whether a restart of IF is to be made: 0 when netifd has IF as a WireGuard interface; when netifd
+# can't be asked, when the configuration has it as one and it has a link of that name, or K (its restart NEW, or this
+# run read the link it names: it wrote the record after that, or U, couldn't); 2 when netifd has it as no WireGuard
+# interface (disabled or no longer configured, and applied: nothing owed); 1 when it is left alone, its work still
+# recorded (U: not recorded at all), reported. Asked each time: a reload during the restarts before this one is seen
 asked() {
+  _aw="its work still recorded for the next run of this script"
+  [ -n "$3" ] && _aw="its work not recorded (${od:-no run directory of our own}; a full tmpfs?)"
   nd=$(ubus call network.interface dump 2>/dev/null) && [ -n "$(echo "$nd" | jsonfilter -e '@.interface' 2>/dev/null)" ] || nd=""
   if [ -z "$nd" ]; then
     if [ "$(uci -q get "network.$1.proto")" != wireguard ]; then
-      echo "wireguard: netifd can't be asked whether $1 is still a WireGuard interface, and its configuration no longer has it as one: left alone, its work still recorded for the next run of this script ('ifup $1' if it is one)"
+      echo "wireguard: netifd can't be asked whether $1 is still a WireGuard interface, and its configuration no longer has it as one: left alone, $_aw ('ifup $1' if it is one)"
       return 1
     fi
     # (without a link of that name, the configuration's word is not enough: an edit back to WireGuard not applied yet
@@ -318,7 +330,7 @@ asked() {
     # after reading the link it names is of a WireGuard interface netifd had: set up again. An earlier run's (an 'up'
     # netifd didn't take, or a plain record of a retry stopped in its own 'down') is left too, for a run that can ask)
     [ -n "$2" ] || if [ -z "$(cat "/sys/class/net/$1/ifindex" 2>/dev/null)" ]; then
-      echo "wireguard: netifd can't be asked whether $1 is still a WireGuard interface, and $1 has no link: left alone, its work still recorded for the next run of this script ('ifup $1' if it is one)"
+      echo "wireguard: netifd can't be asked whether $1 is still a WireGuard interface, and $1 has no link: left alone, $_aw ('ifup $1' if it is one)"
       return 1
     fi
     echo "wireguard: netifd can't be asked whether $1 is still a WireGuard interface: set up again all the same (its configuration has it as one)"
@@ -723,8 +735,11 @@ for s in /proc/[0-9]*; do
   [ "$o" = 1 ] && continue
   case "$ifs" in *" $i="*) ;; *) ifs="$ifs$i=$x " ;; esac
 done
-# (not recorded: set up again here)
+# (not recorded: set up again here. Asked first, as the recorded ones below: a reload since the scan read the link may
+# have made IF another kind of interface under that name (its link gone with it), which a restart that isn't NEW would
+# take down and up; when netifd can't be asked, the configuration decides, as for a record this run wrote)
 for e in $ifs; do
+  asked "${e%%=*}" 1 u; case $? in 1|2) continue ;; esac
   echo "wireguard: restarting ${e%%=*}, whose peer endpoint the previous handler was still retrying"
   g=""; case "$fresh" in *" $e "*) g=1 ;; esac
   do_restart "${e%%=*}" "${e#*=}" "$g"
