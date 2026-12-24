@@ -4,11 +4,20 @@
 # netifd-proto-wireguard: when an interface comes up (WAN, and with it DNS), wake the background endpoint
 # retries of wireguard interfaces whose peer endpoint names didn't resolve at setup (see wireguard.sh).
 [ "$ACTION" = ifup ] || exit 0
-for pidfile in /tmp/wireguard/*.retry.pid; do
+# the handler keeps them in a directory of its own (root's, 0700; see wireguard.sh); a PID counts only for
+# its interface's retry (the handler starts it with $0 wireguard-endpoint-retry and the interface first). SIGURG: ignored
+# by default, so a retry that has only just been started, its trap not set yet, isn't ended by it
+d=/var/run/wireguard-netifd
+[ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || exit 0
+for pidfile in "$d"/*.retry.pid; do
 	[ -f "$pidfile" ] || continue
 	wgif=${pidfile##*/}
-	[ "${wgif%.retry.pid}" = "$INTERFACE" ] && continue
+	wgif=${wgif%.retry.pid}
+	[ "$wgif" = "$INTERFACE" ] && continue
 	read -r pid < "$pidfile"
-	[ -n "$pid" ] && grep -q wireguard.sh "/proc/$pid/cmdline" 2>/dev/null && kill -USR1 "$pid" 2>/dev/null
+	[ -n "$pid" ] || continue
+	case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
+		*" wireguard-endpoint-retry $wgif "*) kill -URG "$pid" 2>/dev/null ;;
+	esac
 done
 exit 0

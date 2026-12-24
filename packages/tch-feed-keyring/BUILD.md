@@ -33,8 +33,8 @@ this directory: `scripts/check-release.py` refuses a keyring with any other key.
 - `usign` sha256: `06c881af5a90b54d09e56dd0092213878adc768cc161da81f4b129e80d1e638e`, 54,992 bytes, static PIE (the
   binary in every `tch-feed-keyring` since 2026.10.10). Two builds in different work directories gave the same
   bytes (22 Nov 2026).
-- `2026.12.12-1` ships the same files as `2026.11.16-1`; the control file gained `Maintainer` with an address, `Source` and
-  `SourceDateEpoch`.
+- `2026.12.12-1` ships the same files as `2026.11.16-1`; the control file gained `Maintainer` with an address, `Source`
+  and `SourceDateEpoch`.
 - `2026.12.13-1`: the feed address in `opkg.conf` is final, and the file explains `option no_check_certificate 1`;
   `tch-opkg update` says so when a download fails on a router without CA certificates. `usign` and the key are the same.
 - `2026.12.14-1`: `tch-opkg` adds the architectures of the installed packages that `opkg.conf` doesn't list. Without

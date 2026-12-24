@@ -81,6 +81,14 @@ def main():
         page = (site / "index.html").read_text() if site.is_dir() else ""
         check("its page names the key and the keyring's sha256",
               cr.KEY in page and hashlib.sha256(ring.read_bytes()).hexdigest() in page)
+        check("its links are relative and quoted", f'href="./{ring.name}"' in page and 'href="tch' not in page)
+        put("packages/x/control", b"Package: ../x\nVersion: 1\nArchitecture: all\n")
+        r = subprocess.run([sys.executable, str(REPO / "scripts/ipkg-build.py"), str(repo / "packages/x"),
+                            str(Path(tmp) / "x-out")], capture_output=True, text=True)
+        check("ipkg-build.py refuses a Package that is not a plain name", r.returncode and "not a plain name" in r.stderr
+              and not list(Path(tmp).glob("*.ipk")), r.stderr)
+        (repo / "packages/x/control").unlink()
+        (repo / "packages/x").rmdir()
         (first / "stray").unlink()
         part = feed()
         next(part.glob("a_*.ipk")).unlink()

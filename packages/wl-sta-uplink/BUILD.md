@@ -35,4 +35,7 @@ The user's documentation is `docs/wifi-uplink.md` and
 - `postinst` carries one old default forward: the pre-release versions before 2026.12.08 wrote `tx_rate '0'` into the
   configuration, and an upgrade from one of those turns exactly that value into `24`, once, and logs it.
 
+`2026.12.15-1`: a `wpa_supplicant` that is already running on `wlsta0` counts only if it runs as the same user as the
+script (root); a process of another account with that name no longer stops the start.
+
 Test: `tests/wl-sta-uplink/run.py --rootfs ROOTFS`.

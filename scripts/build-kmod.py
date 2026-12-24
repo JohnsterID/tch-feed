@@ -155,8 +155,8 @@ CRYPTO_GCM = {
 WL_STA = {
     "package": REPO / "packages/kmod-wl-sta",
     "cflags": "-I{bsp}/shared/opensource/include/bcm963xx",     # bcm_pkt_lengths.h, which linux/nbuff.h includes
-    "srcversion": "D77F19C13F420779B67B28A",
-    "module_sha256": "f44169a79741c240ba4a9676eafaae3632396f7b5c8ea5367c18c913d345e6d9",
+    "srcversion": "2709942EBB8ECA2FB9FBF62",
+    "module_sha256": "4ee660e213bddff93b1e54baca73c1982ffbebc08759c454d733c87ead40e3b5",
 }
 # modpost reads each .NAME.o.cmd line by line and stops, without an error, at a line longer than this; the module's
 # srcversion then misses that source file.
@@ -187,52 +187,97 @@ def tree_digest(root):
     return hashlib.sha256("".join(lines).encode()).hexdigest()
 
 
-def git_tree_id(tarball, top=""):
-    """The git tree id of a .tar.gz's content below directory TOP ("" = the archive's own root)."""
-    root = {}
-
-    def add(name, value):
-        node = root
-        parts = name.split("/")
-        for p in parts[:-1]:
-            node = node.setdefault(p, {})
-        if isinstance(value, dict):
-            node.setdefault(parts[-1], value)
-        else:
-            node[parts[-1]] = value
+def tar_tree(tf, top, what):
+    """The content of the open archive TF below directory TOP ("" = the archive's own root): a nested dict (name ->
+    dict for a directory, (git mode, blob id) for a file or symlink) and the members as (relative name, member).
+    Refuses what GNU tar could extract differently from this reading: unsafe names, a name given twice after
+    normalization (directories excepted), a member below a non-directory, member types other than directory, regular
+    file, symlink and hard link to an earlier file (GNU tar extracts unknown types as files), and a non-directory
+    TOP."""
+    root, members, files = {}, [], set()
 
     def blob(data):
         return hashlib.sha1(b"blob %d\0" % len(data) + data).digest()
 
-    with tarfile.open(tarball, "r:gz") as tf:
-        for m in tf:
-            name = os.path.normpath(m.name)
-            if name.startswith(("/", "../")) or name == "..":
-                raise BuildError(f"{tarball}: unsafe member {m.name}")
-            if top:
-                if name == top:
-                    continue
-                if not name.startswith(top + "/"):
-                    raise BuildError(f"{tarball}: {m.name} is outside {top}")
-                name = name[len(top) + 1:]
-            if name == ".":
+    for m in tf:
+        name = os.path.normpath(m.name)
+        if name.startswith(("/", "../")) or name == "..":
+            raise BuildError(f"{what}: unsafe member {m.name}")
+        if not (m.isdir() or m.isfile() or m.issym() or m.islnk()):
+            raise BuildError(f"{what}: {m.name} is not a directory, file or link")
+        if top:
+            if name == top:
+                if not m.isdir():
+                    raise BuildError(f"{what}: {m.name} is not a directory")
                 continue
-            if m.isdir():
-                add(name, {})
-            elif m.issym():
-                add(name, (b"120000", blob(m.linkname.encode())))
-            elif m.isfile() or m.islnk():
-                add(name, (b"100755" if m.mode & 0o100 else b"100644", blob(tf.extractfile(m).read())))
+            if not name.startswith(top + "/"):
+                raise BuildError(f"{what}: {m.name} is outside {top}")
+            name = name[len(top) + 1:]
+        if name == ".":
+            continue
+        node, parts = root, name.split("/")
+        for p in parts[:-1]:
+            node = node.setdefault(p, {})
+            if not isinstance(node, dict):
+                raise BuildError(f"{what}: {m.name} is below a non-directory")
+        old = node.get(parts[-1])
+        if m.isdir():
+            if old is None:
+                node[parts[-1]] = {}
+            elif not isinstance(old, dict):
+                raise BuildError(f"{what}: {m.name} is given twice")
+        elif old is not None:
+            raise BuildError(f"{what}: {m.name} is given twice")
+        elif m.issym():
+            node[parts[-1]] = (b"120000", blob(m.linkname.encode()))
+        else:
+            if m.islnk() and os.path.normpath(m.linkname) not in files:
+                raise BuildError(f"{what}: {m.name} links to {m.linkname}, not an earlier file")
+            node[parts[-1]] = (b"100755" if m.mode & 0o100 else b"100644", blob(tf.extractfile(m).read()))
+            files.add(os.path.normpath(m.name))
+        members.append((name, m))
+    return root, members
 
-    def tree(node):
-        rows = []
-        for n, v in node.items():
-            n = n.encode()
-            rows.append((n + b"/", b"40000 " + n + b"\0" + tree(v)) if isinstance(v, dict)
-                        else (n, v[0] + b" " + n + b"\0" + v[1]))
-        data = b"".join(r for _, r in sorted(rows))
-        return hashlib.sha1(b"tree %d\0" % len(data) + data).digest()
-    return tree(root).hex()
+
+def tree_id(node):
+    """The git tree id (raw) of a tar_tree dict."""
+    rows = []
+    for n, v in node.items():
+        n = n.encode()
+        rows.append((n + b"/", b"40000 " + n + b"\0" + tree_id(v)) if isinstance(v, dict)
+                    else (n, v[0] + b" " + n + b"\0" + v[1]))
+    data = b"".join(r for _, r in sorted(rows))
+    return hashlib.sha1(b"tree %d\0" % len(data) + data).digest()
+
+
+def git_tree_id(tarball, top=""):
+    """The git tree id of a .tar.gz's content below directory TOP ("" = the archive's own root)."""
+    with tarfile.open(tarball, "r:gz") as tf:
+        return tree_id(tar_tree(tf, top, tarball)[0]).hex()
+
+
+def extract(tf, members, dest):
+    """Write MEMBERS ((relative name, member) from tar_tree of the open TF) below DEST, a new directory: exactly the
+    members tar_tree read. Files get mode 755 or 644 as in the git tree (hard links become copies); tar_tree's checks
+    keep every write below DEST and off any link."""
+    dest, dirs = Path(dest), []
+    dest.mkdir(parents=True, exist_ok=True)
+    for name, m in members:
+        path = dest / name
+        if m.isdir():
+            path.mkdir(parents=True, exist_ok=True)
+            dirs.append((path, m.mtime))
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if m.issym():
+            os.symlink(m.linkname, path)
+        else:
+            with tf.extractfile(m) as src, open(path, "xb") as out:
+                shutil.copyfileobj(src, out)
+            path.chmod(0o755 if m.mode & 0o100 else 0o644)
+        os.utime(path, (m.mtime, m.mtime), follow_symlinks=False)
+    for path, mtime in reversed(dirs):
+        os.utime(path, (mtime, mtime))
 
 
 def bsp_top(path):
@@ -256,8 +301,18 @@ def check(path, want, what):
         raise BuildError(f"{what}: sha256 {got} != pinned {want} ({path})")
 
 
+def no_follow(path, flags):
+    # a log is never written through a symbolic link (WORK may be a directory that already exists)
+    return os.open(path, flags | os.O_NOFOLLOW, 0o666)
+
+
+def new_log(log):
+    with open(log, "w", opener=no_follow):
+        pass
+
+
 def run(cmd, log, cwd=None, env=None):
-    with open(log, "a") as handle:
+    with open(log, "a", opener=no_follow) as handle:
         handle.write("$ " + " ".join(cmd) + "\n")
         handle.flush()
         result = subprocess.run(cmd, cwd=cwd, env=env, stdout=handle, stderr=subprocess.STDOUT)
@@ -320,13 +375,22 @@ def prepare(work, bsp, stock_config, allow_other=False):
     if src.exists() or build.exists():
         raise BuildError(f"{work} already has a tree; use an empty WORK")
     work.mkdir(parents=True, exist_ok=True)
-    log.write_text("")
+    new_log(log)
     compiler_check(allow_other)
     top = bsp_top(bsp)
     check(stock_config, STOCK_CONFIG_SHA256, "stock kernel config (zcat /proc/config.gz)")
     src.mkdir()
-    run(["tar", "--force-local", "-xzf", str(Path(bsp).resolve()), "-C", str(src)]
-        + (["--strip-components=1"] if top else []) + [f"{top}/{m}" if top else m for m in BSP["members"]], log)
+    if top:
+        # The bundle is extracted here from the members whose tree id is checked again in the same reading, so the
+        # tree on disk is the pinned one (GNU tar could read members this check doesn't, see tar_tree).
+        with tarfile.open(bsp, "r:gz") as tf:
+            root, members = tar_tree(tf, top, bsp)
+            if tree_id(root).hex() != BSP["git_tree"]:
+                raise BuildError(f"BSP bundle: not the pinned git tree on second reading ({bsp})")
+            extract(tf, [(n, m) for n, m in members
+                         if any(n == b or n.startswith(b + "/") for b in BSP["members"])], src)
+    else:
+        run(["tar", "--force-local", "-xzf", str(Path(bsp).resolve()), "-C", str(src)] + BSP["members"], log)
     stale = src / "kernel/linux-4.1/include/config"
     if stale.is_dir() and not any(stale.iterdir()):
         stale.rmdir()  # the tarball's empty include/config would make the source tree look configured
@@ -459,9 +523,10 @@ def wireguard(work, source, install=False, allow_other=False, prefix_map=None, s
         shutil.rmtree(top)
     top.mkdir()
     log = top / "build.log"
-    log.write_text("")
-    run(["tar", "-xf", str(Path(source).resolve()), "-C", str(top)], log)  # .tar.xz (zx2c4) or .tar.gz (GitHub tag)
+    new_log(log)
     tree = top / WIREGUARD["top"]
+    with tarfile.open(source) as tf:  # .tar.xz (zx2c4) or .tar.gz (GitHub tag); nothing outside its top directory
+        extract(tf, tar_tree(tf, WIREGUARD["top"], source)[1], tree)
     digest = tree_digest(tree)
     if digest != WIREGUARD["tree"]:
         raise BuildError(f"wireguard-linux-compat tree digest {digest} != pinned {WIREGUARD['tree']}")
@@ -500,7 +565,7 @@ def lag_module(work, which, install=False, allow_other=False):
     module_dir = top / "src"
     module_dir.mkdir(parents=True)
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     kernel = work / "bsp/kernel/linux-4.1"
     if which == "bonding":
         source = work / "bsp" / spec["bsp_dir"]
@@ -557,7 +622,7 @@ def wl_sta(work, install=False, allow_other=False):
     module_dir = top / "src"
     module_dir.mkdir(parents=True)
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     for f in sorted((WL_STA["package"] / "src").iterdir()):
         if f.suffix in (".c", ".h"):
             shutil.copyfile(f, module_dir / f.name)
@@ -623,7 +688,7 @@ def crypto_pcrypt(work, install=False, allow_other=False):
     tree, module_dir = top / "tree", top / "src"
     log = top / "build.log"
     top.mkdir()
-    log.write_text("")
+    new_log(log)
     for rel in spec["sources"]:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(kernel / rel, tree / rel)
@@ -758,7 +823,7 @@ def crypto_arm_asm(work, dl_dirs, install=False, allow_other=False):
     module_dir = top / "src"
     module_dir.mkdir(parents=True)
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     for rel, dest in spec["sources"].items():
         shutil.copyfile(kernel / rel, module_dir / dest)
     ghash_armv4_source(dl_dirs, module_dir)
@@ -815,7 +880,7 @@ def ipsec_kmods(work, which, install=False, allow_other=False):
         shutil.rmtree(top)
     top.mkdir()
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     if which == "ipsec-modes":
         groups = [([name], subdir) for name, (subdir, _) in spec["modules"].items()]
     else:
@@ -965,7 +1030,7 @@ def ipt_nat6(work, install=False, allow_other=False, stock_modules=(), ct_overla
     (tree / spec["bsp_dir"]).mkdir(parents=True)
     module_dir.mkdir()
     log = top / "build.log"
-    log.write_text("")
+    new_log(log)
     for name in spec["sources"]:
         shutil.copyfile(kernel / spec["bsp_dir"] / name, tree / spec["bsp_dir"] / name)
     patches = sorted((spec["package"] / "patches").glob("*.patch"))
@@ -1000,7 +1065,7 @@ def ipt_nat6(work, install=False, allow_other=False, stock_modules=(), ct_overla
         (tdir / "Makefile").write_text(spec["twin_makefile"])
         write_ct_overlay(kernel, tdir, ct_overlay)
         tlog = top / "twins.log"
-        tlog.write_text("")
+        new_log(tlog)
         tmap = [(f"{tdir}/", "net/ipv4/netfilter/"), (work / "overlay", "/build/overlay"), (kernel, "/build/linux-4.1")]
         built = {name: build_module(work, tdir, name, tmap, tlog, stock_deps=False)["module"] for name in spec["twins"]}
         if ct_overlay:

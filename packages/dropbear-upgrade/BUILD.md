@@ -18,10 +18,10 @@
   scripts/licence-notices.py write --dl DL --package dropbear-upgrade
   ```
 
-- Differences from the stock program that show: `MaxAuthTries` allows one more try than its number; logins are written to the system log (the stock one logs nothing);
-  SHA-1 is gone (`ssh-rsa` signatures, `hmac-sha1`, the old Diffie-Hellman groups), so clients from before about 2018
-  can't connect; `-c`, `-m` and the help texts list other algorithms; a new ECDSA host key is P-384, not P-256, and
-  `dropbearkey` leaves its public half beside it (`.pub`).
+- Differences from the stock program that show: `MaxAuthTries` allows one more try than its number; logins are written
+  to the system log (the stock one logs nothing); SHA-1 is gone (`ssh-rsa` signatures, `hmac-sha1`, the old
+  Diffie-Hellman groups), so clients from before about 2018 can't connect; `-c`, `-m` and the help texts list other
+  algorithms; a new ECDSA host key is P-384, not P-256, and `dropbearkey` leaves its public half beside it (`.pub`).
 - The health check reverts too when an instance can't start with the stock version either (two enabled sections for
   the same port).
 - Test: `tests/dropbear-upgrade/run.py --rootfs ROOTFS [--rootfs22 ROOTFS]` (the firmware's own opkg and shell).

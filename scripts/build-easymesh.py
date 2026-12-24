@@ -155,8 +155,18 @@ def tree_digest(root):
     return hashlib.sha256("".join(sorted(lines)).encode()).hexdigest()
 
 
+def no_follow(path, flags):
+    # a log is never written through a symbolic link (the patch log sits beside OUT, in a directory that exists)
+    return os.open(path, flags | os.O_NOFOLLOW, 0o666)
+
+
+def new_log(log):
+    with open(log, "w", opener=no_follow):
+        pass
+
+
 def run(cmd, log=None, cwd=None, env=None, stdin=None):
-    out = open(log, "a") if log else subprocess.DEVNULL
+    out = open(log, "a", opener=no_follow) if log else subprocess.DEVNULL
     try:
         r = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, stdin=stdin, stdout=out, stderr=subprocess.STDOUT)
     finally:
@@ -233,7 +243,7 @@ def patch(top, p, log, strict=True):
     """strict: no fuzz or offset (our diffs). The layer's patches apply with offsets; the digests check the result."""
     r = subprocess.run(["patch", "-p1", "-d", str(top), "--forward", "--batch", "--no-backup-if-mismatch", "-r", "-",
                         "-i", str(p)], capture_output=True, text=True, env=clean_env())   # LC_ALL=C: the checks read its words
-    with open(log, "a") as h:
+    with open(log, "a", opener=no_follow) as h:
         h.write(f"$ patch {p.name}\n{r.stdout}{r.stderr}")
     if r.returncode or (strict and ("fuzz" in r.stdout or "offset" in r.stdout)):
         raise BuildError(f"{p.name} does not apply cleanly to {top}; see {log}")
@@ -259,7 +269,7 @@ def source(dl, out):
         raise BuildError(f"{out} is not empty")
     out.mkdir(parents=True, exist_ok=True)
     log = out.parent / (out.name + ".patch.log")
-    log.write_text("")
+    new_log(log)
     for name in SOURCES:
         export(name, dl, out / name)
     before, after = series()
@@ -373,7 +383,7 @@ def build(dl, toolchain, work, prefix=None, out=None, install=False):
                     **BUILD_ENV)
     b = EM / "build"
     log = work / "build.log"
-    log.write_text("")
+    new_log(log)
     run(["bash", b / "make-spike.sh", work / "src", work / "spike"], log, env=env)
     run(["bash", b / "build-iopsys.sh", work / "src", work / "out"], log, env=env)
     run(["bash", b / "build-mapagent.sh", work / "out"], log, env=env)

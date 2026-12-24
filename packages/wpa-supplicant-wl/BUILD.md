@@ -23,13 +23,14 @@ scripts/licence-notices.py write --dl DL --package wpa-supplicant-wl
   |---|---|
   | `0001` | registers the backend |
   | `0002` | `wpa_passphrase` reads the passphrase from a pipe |
-  | `0003` | a join that no access point answered is not counted toward the temporary disable; it is tried again after 1, 2, 4, 8, 16 and then every 30 s. A refused join, a failed key handshake and a failed SAE exchange still count |
+  | `0003` | a join that no access point answered is not counted toward the temporary disable (below) |
   | `0004` | upstream `f12d55ff` (w1.fi advisory 2026-3): NULL pointer dereference on an SAE H2E commit |
   | `0005` | upstream `de5e73a0` (advisory 2026-2): a PMKSA entry must belong to the same network and key management |
   | `0006` | upstream `63acf6ea8`: a freed anti-clogging token kept after a malformed H2E token request |
 
-  `wl-sta-uplink` writes one network and leaves H2E off, so 0004 to 0006 are not reachable with it. They are here for
-  a configuration of your own.
+  With 0003, a join that no access point answered is tried again after 1, 2, 4, 8, 16 and then every 30 s. A refused
+  join, a failed key handshake and a failed SAE exchange still count. `wl-sta-uplink` writes one network and leaves H2E
+  off, so 0004 to 0006 are not reachable with it. They are here for a configuration of your own.
 - **Configuration** (`src/wpa_supplicant.config`): WPA2-PSK and SAE, control interface, file debug. No EAP, no PMKSA
   cache, no test options.
 - **OpenSSL on these routers:** NEON code runs on one of the two cores only and a crashing program reboots the router.
@@ -44,11 +45,9 @@ scripts/licence-notices.py write --dl DL --package wpa-supplicant-wl
   ```
 
 - **Licences:** BSD-3-Clause (wpa_supplicant, the backend, patches 0001-0003), OpenSSL and SSLeay (libcrypto), MIT
-  (musl), GPL-3.0-or-later (the maintainer scripts). `wpa_supplicant-NOTICE` holds the leading comment of every
-  compiled file, as some name other copyright holders; the build fails when the list no longer matches what it compiled.
+  (musl), GPL-3.0-or-later (the maintainer scripts). `wpa_supplicant-NOTICE` holds the leading comment of every compiled
+  file, as some name other copyright holders; the build fails when the list no longer matches what it compiled.
 - **Package:** installs three programs and starts nothing. An upgrade with a supplicant running says that the old
   binary stays in use until its service restarts.
-- **What has run:** these binaries on a DJA0231 (its 5 GHz radio joined another access point with WPA2-PSK and with
-  SAE), and version 2.11-7 on a DJA0230 with `kmod-wl-sta` (WPA2-PSK and SAE, joins and rejoins).
 
 Test: `tests/wpa-supplicant-wl/run.py --rootfs ROOTFS`.

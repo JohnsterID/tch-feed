@@ -20,7 +20,7 @@ the order of the 10 October 2026 build that shipped in every tch-feed-keyring so
 bytes (06c881af…, 54,992 bytes). CMake's own order links the same objects in another order (a different layout,
 80eabbc1…); -g3 changes only the debug sections, which strip removes.
 
-Host requirements: python3, tar, gzip; nothing is run on a router.
+Host requirements: python3; nothing is run on a router.
 
 Usage:
   build-usign.py --work WORK --toolchain TOOLCHAIN --source usign-c4c72b1b….tar.gz [--install]
@@ -71,8 +71,8 @@ def build(work, source, toolchain_dir, install=False):
     top.mkdir()
     log = top / "build.log"
     log.write_text("")
-    BWT.run(["tar", "-xzf", Path(source).resolve(), "-C", top], log)
     tree = top / USIGN["top"]
+    BWT.extract_tree(source, tree, USIGN["top"])   # only its tree, not beside build.log
     if not tree.is_dir():
         raise BuildError(f"{source}: no {USIGN['top']}/ (expected GitHub's archive of {USIGN['commit']})")
     digest = BWT.tree_digest(tree)

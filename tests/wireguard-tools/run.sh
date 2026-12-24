@@ -107,8 +107,10 @@ EOF
   cat > "$W/stubs/ubus" <<'EOF'
 #!/bin/sh
 echo "ubus $*" >> /tmp/rec.log
-# netifd: `network.interface down/up` runs the handler's teardown and setup (here synchronously)
+# netifd: `network.interface down/up` runs the handler's teardown and setup (here synchronously; in netifd's
+# environment, not the caller's: the handler's retry runs with INCLUDE_ONLY=1)
 if [ "$1 $2" = "call network.interface" ]; then
+	unset INCLUDE_ONLY
 	i=$(echo "$4" | sed -n 's/.*"interface": *"\([^"]*\)".*/\1/p')
 	case "$3" in
 	down) (cd /lib/netifd/proto && ./wireguard.sh wireguard teardown "$i" "$(cat /tmp/.data)" "$i") ;;
@@ -140,8 +142,8 @@ since() { awk -v t0="$(cat "$1")" -v t1="$(el)" "BEGIN { printf \"%.1f\", t1 - t
 waitfor() { n=$1; shift; while [ $n -gt 0 ]; do eval "$*" && return 0; sleep 1; n=$((n - 1)); done; return 1; }
 T0=$(cut -d" " -f1 /proc/uptime)
 ./wireguard.sh wireguard setup wg0 "$1" wg0; echo "setup_rc=$? setup_s=$(el)" >> /tmp/out
-p=$(cat /tmp/wireguard/wg0.retry.pid 2>/dev/null)
-echo "pending=$(cat /tmp/wireguard/wg0.pending 2>/dev/null | wc -l) retry=$([ -n "$p" ] && [ -d /proc/$p ] && echo running || echo none)" >> /tmp/out
+p=$(cat /var/run/wireguard-netifd/wg0.retry.pid 2>/dev/null)
+echo "pending=$(cat /var/run/wireguard-netifd/wg0.pending 2>/dev/null | wc -l) retry=$([ -n "$p" ] && [ -d /proc/$p ] && echo running || echo none)" >> /tmp/out
 '"$5" sh "$DATA" > "$W/sandbox.log" 2>&1
     cp "$W/tmp/rec.log" "${WGT_LOGS:-$T}/rec-$1.log" 2>/dev/null; cp "$W/tmp/out" "${WGT_LOGS:-$T}/out-$1.txt" 2>/dev/null
     echo "  $1: $(tr '\n' ' ' < "$W/tmp/out")"
@@ -172,7 +174,7 @@ echo "pending=$(cat /tmp/wireguard/wg0.pending 2>/dev/null | wc -l) retry=$([ -n
   hscen resolves-later "$HANDLER" "" "$NAMEPEER" '
 el > /tmp/t0; echo "192.0.2.7 vpn.example.net" >> /etc/hosts
 waitfor 30 "grep -q resetup_done /tmp/out"; echo "resolved_s=$(since /tmp/t0)" >> /tmp/out
-echo "after_pending=$(cat /tmp/wireguard/wg0.pending 2>/dev/null | wc -l) after_retry=$(ls /tmp/wireguard/wg0.retry.pid 2>/dev/null | wc -l)" >> /tmp/out'
+echo "after_pending=$(cat /var/run/wireguard-netifd/wg0.pending 2>/dev/null | wc -l) after_retry=$(ls /var/run/wireguard-netifd/wg0.retry.pid 2>/dev/null | wc -l)" >> /tmp/out'
   ok "resolves later: endpoint set" "$(ep $P1)" "192.0.2.7:51820"
   ok "resolves later: keepalive" "$(ka $P1)" 25
   ok "resolves later: by the first retry (<= 8 s; $(outv resolved_s) s)" "$(le "$(outv resolved_s)" 8 && echo y)" y
