@@ -398,17 +398,22 @@ hold() {
     while kill -0 "$1" 2>/dev/null; do kill -0 "$2" 2>/dev/null || { kill -CONT "$1" 2>/dev/null; break; }; sleep 1; done
     rm -rf "$3"' wg-postinst-hold "$1" $$ "$_ht" || { rm -rf "$_ht"; return 1; }
   _hw=0
-  until watched "$1"; do
+  until watched "$1" "$_ht"; do
     [ "$_hw" -lt 5 ] || { rm -rf "$_ht"; return 1; }
     sleep 1; _hw=$((_hw + 1))
   done
   kill -STOP "$1" 2>/dev/null
 }
-# watched PID: hold's watcher for PID runs (by its command line; not start-stop-daemon's own process before its exec)
+# watched PID DIR: hold's watcher for PID runs, the one this hold started: the process named in DIR/pid (written there by
+# start-stop-daemon -m, in the daemon's own process before its exec; DIR is this run's mktemp -d, root's alone), root's,
+# its command line the watcher's (not start-stop-daemon's own before that exec). Not any process whose arguments merely
+# read as the watcher's (CodeRabbit's twenty-sixth review): one the hold took for it would leave PID stopped if the
+# installer were cut short then. No PID file (start-stop-daemon couldn't write it, as on a full tmpfs): not held
 watched() {
-  for _wp in /proc/[0-9]*; do
-    case "$(tr '\0' ' ' 2>/dev/null < "$_wp/cmdline")" in *start-stop-daemon*) ;; *" wg-postinst-hold $1 $$ "*) return 0 ;; esac
-  done
+  _wp=$(cat "$2/pid" 2>/dev/null)
+  case "$_wp" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "/proc/$_wp/status" 2>/dev/null)" = 0 ] || return 1
+  case "$(tr '\0' ' ' 2>/dev/null < "/proc/$_wp/cmdline")" in *start-stop-daemon*) return 1 ;; *" wg-postinst-hold $1 $$ $2 "*) return 0 ;; esac
   return 1
 }
 # keptoff IF LINK: a previous retry of IF's older link was stopped asleep on LINK, this handler's (see ours): 0 when

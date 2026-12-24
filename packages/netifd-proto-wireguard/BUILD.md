@@ -266,10 +266,13 @@
   answer comes before its daemon has started, and a retry that never ran (its fork or exec failed) left the peers it
   was handed with no retry, the record paid. Now the interface is set up again instead. The handover also looks for a
   retry of its own by its command line before it starts one, as a full tmpfs may have kept its PID file from being
-  written (the independent review); only a process of root's, in a session of its own, counts. A retry is held only once the hold's watcher is found running (by its command
-  line, looked for through `/proc` for about 5 s; `start-stop-daemon -b` puts it in a session of its own);
-  otherwise (`mktemp -d` fails on a tmpfs out of inodes, or the watcher never starts) it is taken as busy, and the
-  interface set up again: before, a fallback subshell in the installer's group, which a kill of that group ended,
+  written (the independent review); only a process of root's, in a session of its own, counts. A retry is held only once the hold's watcher is found running (looked for for
+  about 5 s; `start-stop-daemon -b` puts it in a session of its own). Since round 26 (CodeRabbit) that is the process
+  named in the PID file `start-stop-daemon -m` writes for it in the hold's own `mktemp -d` directory, root's, with the
+  watcher's command line; before, any process whose arguments read as the watcher's counted, and one taken for it
+  while the real watcher never started left the retry stopped when the installer was then cut short. Otherwise
+  (`mktemp -d` fails on a tmpfs out of inodes, the watcher never starts, or its PID file can't be written) the retry is
+  taken as busy, and the interface set up again: before, a fallback subshell in the installer's group, which a kill of that group ended,
   left the retry stopped. With no link as the run looked and the PID file still there, the restart is NEW also when a
   second previous retry was stopped beside it: each previous handler's retry removes that file before its own `down`,
   so none sent one, and an `ifdown` beside a busy second retry stays down (the independent review; before, any second

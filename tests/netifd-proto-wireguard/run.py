@@ -159,6 +159,17 @@ exec /bin/busybox readlink "$@"
 if [ -f /tmp/.ssddown ]; then case " $* " in *" wg-postinst-restart "*)
 	rm -f /tmp/.ssddown; echo "--- the operator's ifdown (before the restart's worker)" >> /tmp/rec.log
 	ubus call network.interface down '{ "interface": "wg0" }'; rm -rf /sys/class/net/wg0 /tmp/.link-wg0 /tmp/.wgstate-wg0 ;; esac; fi
+# MODE=holdnopid (round 26): the hold's watcher starts, but no PID file is written for it (as when start-stop-daemon -m
+# can't write one on a full tmpfs): its -m left out
+if [ -f /tmp/.hnopid ]; then case " $* " in *" wg-postinst-hold "*)
+	for a; do shift; [ "$a" = -m ] || set -- "$@" "$a"; done
+	echo "--- the hold's watcher started without its PID file" >> /tmp/rec.log ;; esac; fi
+# MODE=holdspoof (round 26): as holdnostart, and an unrelated process carries the watcher's arguments (its directory
+# too), reparented to init as the watcher would be; it writes no PID file there
+if [ -f /tmp/.hspoof ]; then case " $* " in *" wg-postinst-hold "*)
+	rm -f /tmp/.hspoof; while [ "$#" -gt 0 ] && [ "$1" != -c ]; do shift; done; shift 2
+	( sh -c 'sleep 30; :' "$@" </dev/null >/dev/null 2>&1 & )
+	echo "--- the hold's watcher answered for, never started; an unrelated process with its arguments: $*" >> /tmp/rec.log; exit 0 ;; esac; fi
 # MODE=holdnostart (round 25): start-stop-daemon answers 0 for the hold's watcher, which never starts (as when its fork
 # or exec fails after the answer: -b answers before its daemon has started)
 if [ -f /tmp/.hnostart ]; then case " $* " in *" wg-postinst-hold "*)
@@ -1021,8 +1032,8 @@ case "$MODE" in oursdown) ;; scanpre|scanpost|dirgone|dirnew|opgone|midup|scando
 # (link 12), its configuration now with P1 as a dial-in peer (its endpoint_host removed): no retry of its own
 # succres: the configuration unchanged, and P1's name resolving at that setup (203.0.113.5): no retry of its own either;
 # the name gives 203.0.113.6 afterwards (another address of it)
-case "$MODE" in succres|oursbusy|oursdown|oursother|oursother2|oursfail|oursfail2|oursrep|oursrepcut|oursrepcut2|ourscut|ourscut2|ourscutdown|ourscutdown2|ourscutrep|convfail|holdwake2|keepcut|keepcut2|keepcut3|holdkill|holdkill2|holdnostart) echo "peer.example 203.0.113.5" > /tmp/.resolve ;; esac
-case "$MODE" in successor|succres|oursbusy|oursdown|oursother|oursother2|oursfail|oursfail2|oursrep|oursrepcut|oursrepcut2|ourscut|ourscut2|ourscutdown|ourscutdown2|ourscutrep|convfail|holdwake2|keepcut|keepcut2|keepcut3|holdkill|holdkill2|holdnostart) ./wireguard.sh wireguard setup wg0 '{"private_key":"PRIVKEY","listen_port":51820}' wg0 >/dev/null 2>&1
+case "$MODE" in succres|oursbusy|oursdown|oursother|oursother2|oursfail|oursfail2|oursrep|oursrepcut|oursrepcut2|ourscut|ourscut2|ourscutdown|ourscutdown2|ourscutrep|convfail|holdwake2|keepcut|keepcut2|keepcut3|holdkill|holdkill2|holdnopid|holdnostart|holdspoof) echo "peer.example 203.0.113.5" > /tmp/.resolve ;; esac
+case "$MODE" in successor|succres|oursbusy|oursdown|oursother|oursother2|oursfail|oursfail2|oursrep|oursrepcut|oursrepcut2|ourscut|ourscut2|ourscutdown|ourscutdown2|ourscutrep|convfail|holdwake2|keepcut|keepcut2|keepcut3|holdkill|holdkill2|holdnopid|holdnostart|holdspoof) ./wireguard.sh wireguard setup wg0 '{"private_key":"PRIVKEY","listen_port":51820}' wg0 >/dev/null 2>&1
 	echo "--- successor set up: ifindex $(cat /sys/class/net/wg0/ifindex)" >> /tmp/rec.log; : > /tmp/.succ-done ;; esac
 # MODE=oursother (round 21, second independent review): the PID file's retry asleep (the default); a second previous
 # retry of wg0 that only its command line names (orphaned, output /dev/null), which checked its link (11) before wg0 was
@@ -1045,7 +1056,7 @@ case "$MODE" in successor|succres|oursbusy|oursdown|oursother|oursother2|oursfai
 # ourscut, and setting a keepalive alone fails in the run again. oursrepcut, oursrepcut2 (the third review): as oursrep
 # (oursrepcut2: the retry found by its command line), the installer cut at its restart (its first do_restart), after
 # the failed repair; then the operator takes wg0 down, and the postinst is run again
-case "$MODE" in oursfail|oursfail2|oursrep|oursrepcut|oursrepcut2|ourscut|ourscut2|ourscutdown|ourscutdown2|ourscutrep|convfail|keepcut|keepcut2|keepcut3|holdkill|holdkill2|holdnostart) wg set wg0 peer P1 endpoint 203.0.113.5:51820 persistent-keepalive 0
+case "$MODE" in oursfail|oursfail2|oursrep|oursrepcut|oursrepcut2|ourscut|ourscut2|ourscutdown|ourscutdown2|ourscutrep|convfail|keepcut|keepcut2|keepcut3|holdkill|holdkill2|holdnopid|holdnostart|holdspoof) wg set wg0 peer P1 endpoint 203.0.113.5:51820 persistent-keepalive 0
 	echo "--- the previous retry's round on link 12: P1 set, keepalive 0, setting it again failed" >> /tmp/rec.log ;; esac
 case "$MODE" in oursrep|oursrepcut|oursrepcut2|convfail) : > /tmp/.wg-ka-fail ;; esac
 # MODE=convfail (round 23): as oursrep, and the restart's worker can't turn the record into a restart (a directory in place
@@ -1063,8 +1074,12 @@ case "$MODE" in handcut|handend|handowefail) : > /tmp/.handcut ;; esac
 [ "$MODE" = handowefail ] && : > /tmp/.howefail
 # MODE=holdkill2 (round 24): as holdkill, and the hold's watcher can't be started in a session of its own (see run_postinst)
 [ "$MODE" = holdkill2 ] && : > /tmp/.hmkfail
+# MODE=holdnopid (round 26): as holdkill2, and the watcher starts but has no PID file (the stub above)
+[ "$MODE" = holdnopid ] && : > /tmp/.hnopid
 # MODE=holdnostart (round 25): as holdkill, and the hold's watcher, answered for by start-stop-daemon, never starts
 [ "$MODE" = holdnostart ] && : > /tmp/.hnostart
+# MODE=holdspoof (round 26): as holdnostart, and an unrelated process with the watcher's arguments runs (the stub above)
+[ "$MODE" = holdspoof ] && : > /tmp/.hspoof
 # MODE=handnostart (round 25): nohostroute 1, P1 pending (the default): the handover's start-stop-daemon answers 0, and
 # its retry never starts (the stub above)
 [ "$MODE" = handnostart ] && : > /tmp/.nostart
@@ -1209,9 +1224,9 @@ case "$MODE" in ourscut|ourscut2|ourscutdown|ourscutdown2|ourscutrep|oursrepcut|
 [ "$MODE" = stopcut2 ] && { rm -rf /sys/class/net/wg0 /tmp/.link-wg0; echo "--- the operator's ifdown; the retry's sleep ends meanwhile" >> /tmp/rec.log; sleep 62
 	sh /tmp/postinst >> /tmp/postinst.out 2>&1; echo "--- postinst (again) rc=$?" >> /tmp/rec.log
 	echo "--- retry state after the second run: $(sed -n 's/^State:[[:space:]]*//p' /proc/$old/status 2>/dev/null)" >> /tmp/rec.log; kill -CONT $old; }
-[ "$MODE" = holdkill2 ] && { sleep 5; echo "--- retry state 5 s after the kill: $(sed -n 's/^State:[[:space:]]*//p' /proc/$old/status 2>/dev/null)" >> /tmp/rec.log
+case "$MODE" in holdkill2|holdnopid) ;; *) false ;; esac && { sleep 5; echo "--- retry state 5 s after the kill: $(sed -n 's/^State:[[:space:]]*//p' /proc/$old/status 2>/dev/null)" >> /tmp/rec.log
 	sh /tmp/postinst > /tmp/postinst.out 2>&1; echo "--- postinst (again) rc=$?" >> /tmp/rec.log; sed 's/^/  out2: /' /tmp/postinst.out >> /tmp/rec.log; }
-[ "$MODE" = holdnostart ] && { sleep 5; echo "--- retry state 5 s after the run (or the kill): $(sed -n 's/^State:[[:space:]]*//p' /proc/$old/status 2>/dev/null)" >> /tmp/rec.log; kill -CONT $old; }
+case "$MODE" in holdnostart|holdspoof) ;; *) false ;; esac && { sleep 5; echo "--- retry state 5 s after the run (or the kill): $(sed -n 's/^State:[[:space:]]*//p' /proc/$old/status 2>/dev/null)" >> /tmp/rec.log; kill -CONT $old; }
 [ "$MODE" = holdkill ] && { sleep 5; echo "--- retry state 5 s after the kill: $(sed -n 's/^State:[[:space:]]*//p' /proc/$old/status 2>/dev/null)" >> /tmp/rec.log; kill -CONT $old; }
 [ "$MODE" = holdstall ] && { sleep 15; echo "--- retry state 15 s after the cut: $(sed -n 's/^State:[[:space:]]*//p' /proc/$old/status 2>/dev/null)" >> /tmp/rec.log; kill -CONT $old; }
 [ "$MODE" = stopcut ] && { sleep 12; echo "--- retry state 12 s after the cut: $(sed -n 's/^State:[[:space:]]*//p' /proc/$old/status 2>/dev/null)" >> /tmp/rec.log; kill -CONT $old; }
@@ -1267,7 +1282,7 @@ sed 's/^/  out: /' /tmp/postinst.out >> /tmp/rec.log
 case "$MODE" in keeplock|keepnolock) true ;; *) false ;; esac && [ -f /tmp/.karace.run ] && { n=0; while [ ! -f /tmp/.setup-done ] && [ $n -lt 40 ]; do sleep 1; n=$((n+1)); done; echo "--- the operator's ifup: ifindex $(cat /sys/class/net/wg0/ifindex)" >> /tmp/rec.log; }
 [ "$MODE" = keeprace ] && { n=0; while [ ! -f /tmp/.setup-done ] && [ $n -lt 40 ]; do sleep 1; n=$((n+1)); done; echo "--- the operator's ifup: ifindex $(cat /sys/class/net/wg0/ifindex)" >> /tmp/rec.log; }
 case "$MODE" in oursbusy|oursdown) sleep 5 ;; oursother|oursother2) sleep 10 ;; esac
-case "$MODE" in cutset|fastother|showfail|keepfail|keeprace|keeplock|keepnolock|oursbusy|oursother|oursother2|oursfail|oursfail2|oursrep|oursrepcut|oursrepcut2|ourscut|ourscut2|ourscutdown|ourscutdown2|ourscutrep|convfail|holdwake2|keepcut|keepcut2|keepcut3|holdkill2|holdnostart) sed 's/^/  wgstate-postinst: /' /tmp/.wgstate-wg0 >> /tmp/rec.log ;; esac
+case "$MODE" in cutset|fastother|showfail|keepfail|keeprace|keeplock|keepnolock|oursbusy|oursother|oursother2|oursfail|oursfail2|oursrep|oursrepcut|oursrepcut2|ourscut|ourscut2|ourscutdown|ourscutdown2|ourscutrep|convfail|holdwake2|keepcut|keepcut2|keepcut3|holdkill2|holdnopid|holdnostart|holdspoof) sed 's/^/  wgstate-postinst: /' /tmp/.wgstate-wg0 >> /tmp/rec.log ;; esac
 sleep 1
 [ "$MODE" = instcut ] && sleep 3
 # netifd acts on the last request: after a 'down' with no 'up' after it, its teardown deletes the link
@@ -1355,7 +1370,7 @@ def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink
         open(os.path.join(tmp, "postinst"), "w").write(t[:h] + "  [ -f /tmp/.kocut ] && { rm -f /tmp/.kocut; echo \"--- the installer "
                                                       "was cut after the failed repair, before the restart\" >> /tmp/rec.log; kill -9 $$; }\n" + t[h:])
         open(os.path.join(tmp, ".kocut"), "w").write("")
-    if mode in ("holdkill", "holdkill2", "holdnostart"):
+    if mode in ("holdkill", "holdkill2", "holdnostart", "holdspoof", "holdnopid"):
         # (the kill: at the start of keptoff, the retry held; every process of the installer's, its subshells too, as a
         # kill of its whole process group)
         t = open(os.path.join(tmp, "postinst")).read()
@@ -1370,6 +1385,7 @@ def run_postinst(rootfs, handler, postinst, usrbin, nohostroute, workdir, nolink
         h = t.index("\nstop() {\n") + len("\nstop() {\n")
         open(os.path.join(tmp, "postinst"), "w").write(t[:h] + "  [ -f /tmp/.stopstall ] && { rm -f /tmp/.stopstall; echo \"--- the "
                                                       "installer stalls 14 s after the STOP, before the TERM; the retry's sleep ends\" >> /tmp/rec.log; "
+                                                      "echo \"--- retry state at the stall: $(sed -n 's/^State:[[:space:]]*//p' /proc/$1/status)\" >> /tmp/rec.log; "
                                                       "kill $(pgrep -P \"$1\") 2>/dev/null; sleep 14; }\n" + t[h:])
     if mode in ("handcut", "handend", "handowefail"):
         # (the cut: once the handover has started this handler's retry, before its record goes)
@@ -1844,6 +1860,8 @@ def postinst_checks(nohostroute, rec, mode=""):
                  "(the case reached its point)", "--- postinst rc=0" in rec
                  and "--- the installer stalls 14 s after the STOP, before the TERM; the retry's sleep ends" in rec
                  and "--- legacy retry alive" not in rec and (mode == "holdwake" or "--- successor set up: ifindex 12" in rec)),
+                ("the retry is held (state T) at the stall: the hold found the watcher it started (round 26: by its PID file)",
+                 "--- retry state at the stall: T (stopped)" in rec),
                 ("the held retry isn't let go before its TERM while the installer runs: no 'down' of its own",
                  "--- the retry woke, resolved its name: its own down" not in rec),
                 ("the tunnel isn't left down: a link at the end, the link not torn down, nothing owed",
@@ -1898,6 +1916,16 @@ def postinst_checks(nohostroute, rec, mode=""):
                 ("the run again doesn't hand P1 over again (no retry started, P1's endpoint not set again), nothing owed",
                  not any(l.startswith("wg set wg0 peer P1 endpoint") for l in again)
                  and not any(l.startswith("--- new retry running") for l in rec) and "--- owed records: 0" in rec)]
+    if mode == "holdnopid":
+        # (round 26: the watcher runs, but without the PID file it isn't taken for this hold's: the retry is taken as busy)
+        return [("the hold's watcher started without its PID file: the retry isn't held, so the kill at the keepalive "
+                 "repair isn't reached; the postinst ran twice (the case reached its point)",
+                 "--- the hold's watcher started without its PID file" in rec and "--- postinst (again) rc=0" in rec
+                 and "--- the installer's process group was killed at the keepalive repair" not in rec),
+                ("the retry is never left stopped (not in state T after the run), and wg0 is set up again (down, up) as for a "
+                 "busy retry, nothing owed", any(l.startswith("--- retry state 5 s after the kill: ") for l in rec)
+                 and not any("retry state 5 s after the kill: T" in l for l in rec) and "--- legacy retry alive" not in rec
+                 and last[-2:] == ["down", "up"] and "--- owed records: 0" in rec)]
     if mode == "holdkill2":
         # (round 25: no hold without a watcher in a session of its own: the retry is taken as busy)
         return [("the hold's watcher can't be started (mktemp fails): the retry isn't held, so the kill at the keepalive "
@@ -1944,6 +1972,15 @@ def postinst_checks(nohostroute, rec, mode=""):
                 ("P1 isn't left without a retry: the interface is set up again instead (down, up; its setup starts a retry of "
                  "its own for P1), nothing owed", last[-2:] == ["down", "up"] and "--- owed records: 0" in rec
                  and not any("took over the peer endpoints" in l for l in rec))]
+    if mode == "holdspoof":
+        return [("the hold's watcher was answered for and never started, and an unrelated process carries its arguments "
+                 "(the case reached its point)",
+                 any(l.startswith("--- the hold's watcher answered for, never started; an unrelated process with its arguments: "
+                                  "wg-postinst-hold ") for l in rec)),
+                ("that process isn't taken for the watcher: 5 s after the run (or the kill of the installer's group) the retry "
+                 "isn't in state T",
+                 any(l.startswith("--- retry state 5 s after the run (or the kill): ") for l in rec)
+                 and not any("retry state 5 s after the run (or the kill): T" in l for l in rec))]
     if mode == "holdnostart":
         return [("the hold's watcher was answered for and never started (the case reached its point)",
                  "--- the hold's watcher answered for, never started" in rec),
@@ -2295,8 +2332,8 @@ def main():
                 "ourscutrep-1", "oursrepcut-1", "oursrepcut2-1", "holdstall-1", "protochg-0",
                 "convfail-1", "holdwake-0", "holdwake2-0", "keepcut-1", "keepcut2-1", "handcut-1", "rehandcut-1", "handrecfail-1",
                 "holdkill-1", "handend-1", "handdown-1", "predown-1",
-                "protoback-0", "handowefail-1", "holdkill2-1", "predowncut-1", "downcutdump-0", "shortdownother-0", "protoplain-0", "scanpre-1", "scanpost-1",
-                "otherdown-1", "otherdownlate-1", "protorecfail-0", "protorecfaildump-0", "handnostart-1", "holdnostart-1", "fastnolink-1", "fastdownstop-1", "spoof-1", "exitnow-1") + (
+                "protoback-0", "handowefail-1", "holdkill2-1", "holdnopid-1", "predowncut-1", "downcutdump-0", "shortdownother-0", "protoplain-0", "scanpre-1", "scanpost-1",
+                "otherdown-1", "otherdownlate-1", "protorecfail-0", "protorecfaildump-0", "handnostart-1", "holdnostart-1", "holdspoof-1", "fastnolink-1", "fastdownstop-1", "spoof-1", "exitnow-1") + (
                 # (points kept, BUILD.md rounds 20 and 24: run with --only, not in the suite)
                 ("downgap-0", "keepcut3-1", "upfaildump-0") if o.only else ()):
         name = ("postinst-legacy-" + key) if not key[0].isdigit() and key != "nolink" else ("postinst-legacy-retry-nohostroute-" + key)
